@@ -1,0 +1,77 @@
+//! Scan expander: one trace per scan (the generator's calls: gates, adders, captures and replays, run-time constant loads,
+//! measurements, a few macros, one event per residue program, calls of the classical layer) -> the scan's records.
+use super::opt_rns::{Cst, Form, Prog, Rns, Rtk, Term};
+use super::vm::{Block, Vm};
+use super::Row;
+use std::collections::{HashMap, VecDeque};
+use super::scan::{classical, Classical, Rd, NCONST, NFORMS};
+/// expand one scan trace; `out` receives the records in order; returns the next free measurement bit
+/// `zl`: local lane id that is 0 at every hit-test MCX of this scan (the adders' own clean carry-in lane), or -1: then the borrowed-lane V-chain is used
+/// lane T (635) switches: LAD_MZ = the AND ladder that feeds a hit test is uncomputed by measurement (its mirror image after the test);
+/// HYB = a plain adder / subtractor (no control, no carry-out) takes the lanes left clean by that uncompute as Gidney carry lanes;
+/// CINC_MZ = the clean carry lanes of `cinc_clean` are uncomputed by measurement.  All three are exact given the lanes they use are 0
+/// where the scan's own design has them 0 (the ladder accumulators: a Toffoli chain onto them computes the AND only if they are).
+pub const LAD_MZ: bool = true;
+pub const HYB: bool = true;
+pub const CINC_MZ: bool = true;
+/// an AND ladder: CCX(x0, x1, t0), CCX(t0, x2, t1), ..., each target fresh and used as a control by the next step
+fn is_ladder(up: &[(u16, u16, u16)], top: &[u16]) -> bool {
+    if up.len() < 2 { return false; }
+    for j in 0..up.len() { let (a, b, t) = up[j];
+        if up[..j].iter().any(|&(x, y, z)| z == t || x == t || y == t) { return false; }
+        if j > 0 { let p = up[j - 1].2; if a != p && b != p { return false; } } }
+    top.contains(&up[up.len() - 1].2)
+}
+/// `allow`: the measurement-based levers may change the number of records (false: the scan's records are those of the original expansion)
+pub fn run(trace: &[u8], bit0: u32, cls: &mut Classical, out: &mut dyn FnMut(Row), zl: i32, allow: bool) -> u32 {
+    let (lad_mz, hyb, cinc_mz) = (allow && LAD_MZ, allow && HYB, allow && CINC_MZ);
+    let mut rd = Rd { d: trace, p: 0, lists: Vec::new() }; let mut vm = Vm::new(out, bit0);
+    let mut blocks: Vec<Option<Block>> = Vec::new(); let mut rns: Option<Rns> = None;
+    // lanes that the scan's design holds at 0 here (only lanes just uncomputed by `mz`), the CCX run before a hit test, its pending mirror image
+    let mut clean: Vec<u16> = Vec::new(); let mut up: Vec<(u16, u16, u16)> = Vec::new(); let mut mirror: Vec<(u16, u16, u16)> = Vec::new();
+    loop { let op = rd.b();
+        if op != 3 { mirror.clear(); if op != 19 && op != 23 { up.clear(); } }
+        match op {
+            0 => break,
+            1 => { let t = rd.q(); clean.retain(|&l| l != t); vm.x(t); }
+            2 => { let c = rd.q(); let t = rd.q(); clean.retain(|&l| l != t); vm.cx(c, t); }
+            3 => { let a = rd.q(); let b = rd.q(); let t = rd.q();
+                if lad_mz && !vm.capturing() && mirror.last().map_or(false, |&(x, y, z)| z == t && ((x == a && y == b) || (x == b && y == a))) {
+                    mirror.pop(); vm.mz(a, b, t); if !clean.contains(&t) { clean.push(t); } }
+                else { if !mirror.is_empty() { mirror.clear(); up.clear(); } up.push((a, b, t)); clean.retain(|&l| l != t); vm.ccx(a, b, t); } }
+            4 | 5 => { let a = rd.lanes(); let b = rd.lanes(); let c0 = rd.q(); let ctrl = rd.lane(); let cout = rd.lane();
+                let anc: Vec<u16> = if hyb && !vm.capturing() && ctrl < 0 && cout < 0 { clean.iter().copied().filter(|l| !a.contains(l) && !b.contains(l) && *l != c0).collect() } else { Vec::new() };
+                if !anc.is_empty() { if op == 4 { vm.add_h(&a, &b, c0, &anc); } else { vm.sub_h(&a, &b, c0, &anc); } }
+                else if op == 4 { vm.add(&a, &b, c0, ctrl, cout); } else { vm.sub(&a, &b, c0, ctrl, cout); }
+                clean.retain(|l| !b.contains(l) && *l != c0 && (cout < 0 || *l != cout as u16)); }
+            6 | 7 => { let a = rd.lanes(); let b = rd.lanes(); let c0 = rd.q(); let flag = rd.q(); let ctrl = rd.lane(); clean.retain(|&l| l != flag && l != c0 && !b.contains(&l) && !a.contains(&l)); if op == 6 { vm.carry(&a, &b, c0, flag, ctrl); } else { vm.gt(&a, &b, c0, flag, ctrl); } }
+            8 => { clean.clear(); vm.cap_begin() }
+            9 => { clean.clear(); let b = vm.cap_end(); blocks.push(Some(b)); }
+            10 => { clean.clear(); let back = rd.v(); let rev = rd.b() != 0; let id = blocks.len() - 1 - back; let b = blocks[id].take().expect("replay of a finished block"); vm.play(&b, rev); if !rev { blocks[id] = Some(b); } }
+            11 => { clean.clear(); let li = rd.list(); let ii = rd.list(); let ctl = rd.lane(); let lanes: Vec<u16> = rd.lists[li].iter().map(|&x| x as u16).collect(); vm.krt(&lanes, &rd.lists[ii], ctl); }
+            12 => { let q = rd.q(); clean.retain(|&l| l != q); vm.hmr(q); }
+            13 => { let m = rd.v(); let q = rd.q(); vm.zif(m, q); }
+            14 => { let m = rd.v(); let a = rd.q(); let b = rd.q(); vm.czif(m, a, b); }
+            15 => { clean.clear(); classical(&mut rd, cls, &mut vm) }
+            16 => { let r = rd.lanes(); clean.retain(|l| !r.contains(l)); vm.xs(&r); }
+            17 => { let ctl = rd.q(); let r = rd.lanes(); clean.retain(|l| !r.contains(l)); vm.fan(ctl, &r); }
+            18 => { clean.clear(); let ctl = rd.q(); let c = rd.lanes(); let anc = rd.lanes(); if cinc_mz { vm.cinc_clean_mz(ctl, &c, &anc); } else { vm.cinc_clean(ctl, &c, &anc); } }
+            19 | 23 => { let top = rd.lanes(); let acc = rd.q(); let d = rd.lanes(); let kg = zl >= 0 && top.len() >= 8;
+                if lad_mz && !vm.capturing() && is_ladder(&up, &top) && !up.iter().any(|&(_, _, t)| t == acc || d.contains(&t) || (kg && t == zl as u16)) { mirror = std::mem::take(&mut up); } else { up.clear(); }
+                clean.retain(|&l| l != acc && !top.contains(&l) && !d.contains(&l) && !(kg && l == zl as u16));
+                if op == 19 { if kg { vm.mcx_neg_kg(&top, acc, zl as u16); } else { vm.mcx_neg(&top, acc, &d); } } else if kg { vm.mcx_kg(&top, acc, zl as u16); } else { vm.mcx(&top, acc, &d); } }
+            20 => { clean.clear(); let k = rd.v(); let c0 = rd.q(); let f = rd.q(); let ext = rd.q(); let sigma = rd.lane(); let scr = rd.lanes(); let scrx = rd.lanes(); let lk = rd.lanes(); let m = rd.v();
+                rns = Some(Rns { k, c0, f, ext, sigma, scr, scrx, lk, m, l: 0, free: Vec::new(), gar: HashMap::new(), rtq: VecDeque::new() }); }
+            22 => { vm.next_bit = rd.v() as u32; }
+            21 => { clean.clear(); let kind = rd.v(); let l = rd.v() as u32; let h = rd.lanes(); let free = rd.lanes();
+                let mut forms = Vec::new(); for _ in 0..NFORMS[kind] { let nt = rd.v(); let mut terms = Vec::new(); for _ in 0..nt { let r = rd.lanes(); let coef = rd.v() as u32; let sig = rd.b() != 0; terms.push(Term { r, coef, sig }); }
+                    let k0 = match rd.b() { 0 => Cst::None, 1 => Cst::Num(rd.v() as u32), _ => Cst::Rt }; let lazy = rd.b() != 0; forms.push(Form { terms, k0, lazy }); }
+                let c: Vec<Cst> = (0..NCONST[kind]).map(|_| match rd.b() { 0 => Cst::None, 1 => Cst::Num(rd.v() as u32), _ => Cst::Rt }).collect(); let raw = rd.lanes(); let sig = rd.b() != 0;
+                let nq = rd.v(); let mut rtq = VecDeque::new(); for _ in 0..nq { let n = rd.v(); let mut e = Vec::new(); for _ in 0..n { let li = rd.list(); let neg = rd.b() != 0; e.push(Rtk { ids: rd.lists[li].clone(), neg }); } rtq.push_back(e); }
+                let r = rns.as_mut().expect("residue program before its setup"); r.l = l; r.free = free; r.gar.clear(); r.rtq = rtq;
+                r.prog(&mut vm, &h, &Prog { kind, forms, c, raw, sig }); }
+            _ => panic!("scan trace: event {}", op),
+        } }
+    assert!(rd.p == trace.len() && !vm.capturing(), "scan trace end");
+    vm.next_bit
+}
