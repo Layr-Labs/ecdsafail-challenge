@@ -403,7 +403,11 @@ pub fn exact_final_pass(ops: Vec<Op>) -> Vec<Op> {
     ops
 }
 
-pub fn hold_pass(ops: Vec<Op>) -> Vec<Op> {
+pub fn hold_pass(ops: Vec<Op>) -> Vec<Op> { hold_pass_mode(ops, false, false) }
+
+pub fn hold_pass_loans_flat(ops: Vec<Op>) -> Vec<Op> { hold_pass_mode(ops, true, true) }
+
+fn hold_pass_mode(ops: Vec<Op>, flat: bool, late: bool) -> Vec<Op> {
     let (nq, nb) = dims(&ops);
     let regs = registers(&ops);
     let mut dcs = dup_candidates(&ops, nq, nb, &regs);
@@ -420,7 +424,12 @@ pub fn hold_pass(ops: Vec<Op>) -> Vec<Op> {
             Err(f) => { for l in f { banned.insert(l); } }
         }
     }
-    match s1 { Some(s) => holds(s, nq), None => holds(ops, nq) }
+    if flat || late {
+        let (r, nh) = match s1 { Some(s) => holds_impl(s, nq, flat, late), None => holds_impl(ops.clone(), nq, flat, late) };
+        if nh > 0 { r } else { ops }
+    } else {
+        match s1 { Some(s) => holds(s, nq), None => holds(ops, nq) }
+    }
 }
 
 fn holds(ops: Vec<Op>, cap: usize) -> Vec<Op> { holds_impl(ops, cap, false, false).0 }
