@@ -6152,13 +6152,14 @@
     (let ((jbit (lambda (j) (if (< j 5) (vector-ref qb (+ 6 j)) (vector-ref qb 10))))
           (u    (make-vector 9 (lf-lin-zero))))
       (vector-set! u 0 (lf-lin-xor (vector-ref n-vec 0) (jbit 0)))
+      (vector-set! u 8 s)
       (let loop-u ((j 1) (e (lf-ar-and! c ar (vector-ref n-vec 0) (jbit 0))))
-        (when (< j 9)
+        (when (< j 8)
           (let ((nj (nbit j))
                 (jj (jbit j)))
             (vector-set! u j (lf-lin-xor (lf-lin-xor nj jj) e))
             (loop-u (+ j 1)
-                    (if (< j 8) (lf-ar-maj! c ar nj jj e) e)))))
+                    (if (< j 7) (lf-ar-maj! c ar nj jj e) e)))))
       ;; H = n - s on hw = 10 bits (ONLY 2 ANDs! borrow stays in bits 0..2)
       (let* ((h  (make-vector 10 (lf-lin-zero)))
              (z0 (lf-ar-and! c ar (lf-lin-not (vector-ref n-vec 0)) s))
@@ -7822,7 +7823,7 @@
          ;; Open-2 held-carry (oc1 + oc2) in reverse y15-open when Stage 2 still fits 1-chunk & Add 2 doesn't gain a chunk!
          (k12-o2    (if (and *lf-held-m01* secp? (pp-streaming? c) (not lowq?) (= n-shed 0) (>= n 64)
                              (>= (- n top-w chunk-cmp) (+ mw 2))
-                             (>= (+ chunk-cap 1) (+ 9 (* 2 top-w) chunk-cmp 62 (- mw 8)))
+                             (>= (+ chunk-cap 1) (+ 9 (* 2 top-w) chunk-cmp 61 (- mw 8)))
                              (or (>= (- chunk-cap 2 top-w (if use-kp? 18 0)) (- n top-w chunk-cmp 2))
                                  (< (- chunk-cap 2 (if use-kp? 18 0)) (- n top-w 2))))
                         chunk-cmp
@@ -7840,7 +7841,7 @@
          (nt-vec    (vector (lf-lin-w s0) (lf-lin-w s1) (lf-lin-w s2)))
          (st1-live  (- (if lowq? 8 (+ 9 top-w (if (> k12-o2 0) (+ top-w k12-o2) 0))) shed-tot))
          (fcap      (if secp?
-                        (let ((slack (- (+ chunk-cap 1) st1-live (if use-kp? 62 62))))
+                        (let ((slack (- (+ chunk-cap 1) st1-live (if use-kp? 61 61))))
                           (if (>= slack (- mw 10)) (- mw 8) (max 10 slack)))
                         (max 16 (- (+ chunk-cap shed-tot) (if lowq? 82 (if use-kp? 106 103))))))
          (ar-lo     (lf-make-arena))
@@ -8010,10 +8011,11 @@
                          (uv  (make-vector 9 (lf-lin-zero)))
                          (ec  (lf-ar-and! c ar-hi n0 (jb 0))))
                     (vector-set! uv 0 (lf-lin-xor n0 (jb 0)))
+                    (vector-set! uv 8 (nb 9))
                     (let lp-u ((i 1))
-                      (when (< i 9)
+                      (when (< i 8)
                         (vector-set! uv i (lf-lin-xor (lf-lin-xor (nb i) (jb i)) ec))
-                        (when (< i 8)
+                        (when (< i 7)
                           (set! ec (lf-ar-maj! c ar-hi (nb i) (jb i) ec)))
                         (lp-u (+ i 1))))
                     (let* ((sv  (vector-ref nv 9))
@@ -8210,11 +8212,12 @@
         (let ((jbit (lambda (j) (if (< j 5) (vector-ref qb (+ 6 j)) (vector-ref qb 10))))
               (u    (make-vector 9 (lf-lin-zero))))
           (vector-set! u 0 (lf-lin-xor (vector-ref q-vec 0) (jbit 0)))
+          (vector-set! u 8 s)
           (let loop-u ((j 1) (e (lf-ar-and! c ar (vector-ref q-vec 0) (jbit 0))))
-            (when (< j 9)
+            (when (< j 8)
               (let ((nj (nbit j)) (jj (jbit j)))
                 (vector-set! u j (lf-lin-xor (lf-lin-xor nj jj) e))
-                (loop-u (+ j 1) (if (< j 8) (lf-ar-maj! c ar nj jj e) e)))))
+                (loop-u (+ j 1) (if (< j 7) (lf-ar-maj! c ar nj jj e) e)))))
           (let ((addA (make-vector 11 (lf-lin-zero))))
             (vector-set! addA 0 (vector-ref qb 4))
             (vector-set! addA 1 (vector-ref qb 5))
@@ -11426,25 +11429,36 @@
    (base 56 on rev & late fwd, matches upstream Y15_WIN=56!). Respects explicit overrides."
   (let ((base *lf-fold-window*)
         (R    (lf-R st)))
-    (if (and *lf-use-fw-bands* (= (lf-n st) 256) (= base 57))
-        (let ((d (if rev?
-                     (cond
-                       ((= t 0)         -3)
-                       ((<= t 57)        0)
-                       ((<= t 67)        1)
-                       ((<= t (- R 17))  0)
-                       ((<= t (- R 8))  -1)
-                       ((<= t (- R 4))  -4)
-                       (else            -5))
-                     (cond
-                       ((= t 0)         -3)
-                       ((<= t 48)        2)
-                       ((<= t (- R 17)) -1)
-                       ((<= t (- R 8))  -2)
-                       ((<= t (- R 4))  -4)
-                       (else            -5)))))
-          (+ base d))
-        base)))
+    (cond
+      ((and *lf-use-fw-bands* (= (lf-n st) 256) (= base 57))
+       (let ((d (if rev?
+                    (cond
+                      ((= t 0)         -3)
+                      ((<= t 57)        0)
+                      ((<= t 67)        1)
+                      ((<= t (- R 17))  0)
+                      ((<= t (- R 8))  -1)
+                      ((<= t (- R 4))  -4)
+                      (else            -5))
+                    (cond
+                      ((= t 0)         -3)
+                      ((<= t 48)        2)
+                      ((<= t (- R 17))  0)
+                      ((<= t (- R 8))  -1)
+                      ((<= t (- R 4))  -4)
+                      (else            -5)))))
+         (+ base d)))
+      ;; Exact algebraic e<=3 & SL_N2 tail fold-window band for base=58:
+      ;;   t=0 (1 add, e<=3 -> -4 shift bits vs 3 adds + e<=5): 54
+      ;;   t=114..121 (SL_N2 2 adds, e<=5 -> -1 shift bit):     57
+      ;;   t=122..124 (SL_N2 2 adds, e<=3 -> -3 shift bits):    55
+      ((and *lf-use-fw-bands* (= (lf-n st) 256) (= base 58))
+       (cond
+         ((= t 0)         54)
+         ((>= t (- R 3))  55)
+         ((>= t 114)      57)
+         (else            58)))
+      (else base))))
 
 (define (lf-a2-w-at t)
   (let* ((tbl (if *lf-mixed-m3* *lf-secp256k1-a2-m23-steps* *lf-secp256k1-a2-steps*))
@@ -12463,7 +12477,7 @@
                                   (lf-tight-add-cap st) (lf-tight-fold-cap st)
                                   (< rm 46)))))))))
 
-(define *lf-w2-min-rm* 100)
+(define *lf-w2-min-rm* 99)
 
 (define (lf-dispatch-pay-rev! c st t T-rg S-rg T-wv S-wv s0 s1 s2 k1 k2 k3 n p pm? . opt-sf2)
   (let ((sf2 (if (pair? opt-sf2) (car opt-sf2) #f))
@@ -12532,11 +12546,11 @@
                                    fw fk (lf-adaptive-chunk-cap st #f) ck))
            ((eq? tier 'y15-open)
             ;; Joint minimum-dynamic-T planner over top-shed (3 Q, 2 T) + oc-shed (1..top-w, 1 T/Q)
-            ;; against exact w2_native Stage-2 slack (62 Q fixed, ul = mw - 8 bits)!
+            ;; against exact w2_native Stage-2 slack (61 Q fixed, ul = mw - 8 bits)!
             (let* ((top-w  (min fk (- n fw 4)))
                    (mw     (min fw (- n top-w 2)))
                    (ul     (- mw 8))
-                   (base-s (- rm (+ 9 top-w 62)))
+                   (base-s (- rm (+ 9 top-w 61)))
                    (best-n 0)
                    (best-c 1e9))
               (if secp?
