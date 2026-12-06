@@ -6148,7 +6148,7 @@
           (vector-set! qb i (lf-lin-xor (lf-lin-xor ni nim2) d))
           (loop-q (+ i 1)
                   (if (< i 10) (lf-ar-maj! c ar (lf-lin-not ni) nim2 d) d)))))
-    ;; U = n + (Q >> 6) on uw = 9 bits (8 ANDs total!)
+    ;; U = n + (Q >> 6) on uw = 9 bits (7 ANDs total; exact top-bit u[8] = s!)
     (let ((jbit (lambda (j) (if (< j 5) (vector-ref qb (+ 6 j)) (vector-ref qb 10))))
           (u    (make-vector 9 (lf-lin-zero))))
       (vector-set! u 0 (lf-lin-xor (vector-ref n-vec 0) (jbit 0)))
@@ -11443,15 +11443,11 @@
                     (cond
                       ((= t 0)         -3)
                       ((<= t 48)        2)
-                      ((<= t (- R 17))  0)
-                      ((<= t (- R 8))  -1)
+                      ((<= t (- R 17)) -1)
+                      ((<= t (- R 8))  -2)
                       ((<= t (- R 4))  -4)
                       (else            -5)))))
          (+ base d)))
-      ;; Exact algebraic e<=3 & SL_N2 tail fold-window band for base=58:
-      ;;   t=0 (1 add, e<=3 -> -4 shift bits vs 3 adds + e<=5): 54
-      ;;   t=114..121 (SL_N2 2 adds, e<=5 -> -1 shift bit):     57
-      ;;   t=122..124 (SL_N2 2 adds, e<=3 -> -3 shift bits):    55
       ((and *lf-use-fw-bands* (= (lf-n st) 256) (= base 58))
        (cond
          ((= t 0)         54)
