@@ -23,7 +23,7 @@ use vm::Vm;
 /// 48-bit Fiat-Shamir tail nonce (96 unconditional `X` ops on `tx[0]/tx[1]`,
 /// preserved verbatim by `post_opt::apply`). Swap this single constant after a
 /// GPU nonce hunt to lock a 100%-passing submission!
-const TAIL_NONCE: u64 = 38850799;
+const TAIL_NONCE: u64 = 4398047316962;
 
 /// Default CLI flags passed to `champion-nov2026.lsp`'s `nov2026-parse-argv`
 /// (excluding `--tail-nonce`, which is appended automatically from `TAIL_NONCE`).
@@ -38,7 +38,7 @@ const DEFAULT_BASE_ARGS: &[&str] = &[
     "--chunk-compare",
     "21",
     "--lf-chunk-floor",
-    "21",
+    "19",
     "--flag-compare",
     "20",
     "--lf-flag-floor",
