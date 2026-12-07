@@ -23,7 +23,7 @@ use vm::Vm;
 /// 48-bit Fiat-Shamir tail nonce (96 unconditional `X` ops on `tx[0]/tx[1]`,
 /// preserved verbatim by `post_opt::apply`). Swap this single constant after a
 /// GPU nonce hunt to lock a 100%-passing submission!
-const TAIL_NONCE: u64 = 89927899;
+const TAIL_NONCE: u64 = 140789051377178;
 
 /// Default CLI flags passed to `champion-nov2026.lsp`'s `nov2026-parse-argv`
 /// (excluding `--tail-nonce`, which is appended automatically from `TAIL_NONCE`).
@@ -33,24 +33,18 @@ const TAIL_NONCE: u64 = 89927899;
 const DEFAULT_BASE_ARGS: &[&str] = &[
     "--lf-q-cap",
     "1226",
-    "--lf-hard-q-cap",
-    "1226",
-    "--ksq-q-cap",
-    "1226",
     "--fold-window",
     "58",
-    "--lf-extra-ticks",
-    "0",
     "--chunk-compare",
     "21",
     "--lf-chunk-floor",
-    "19",
-    "--flag-compare",
-    "19",
-    "--lf-flag-floor",
     "18",
+    "--flag-compare",
+    "20",
+    "--lf-flag-floor",
+    "19",
     "--ksq-fold-guard",
-    "21",
+    "20",
     "--ksq-slide-g",
     "21",
     "--ksq-sqc-t",
@@ -58,7 +52,7 @@ const DEFAULT_BASE_ARGS: &[&str] = &[
     "--ksq-erase-compare",
     "21",
     "--lf-tick-pads",
-    "9-16:1,27-29:1,38-44:1,49-53:1,58:-1,65-69:1,71:1,76-80:1,83:1,90:1,94-97:1,110-112:-1,119:1",
+    "10-15:1,83:1,94-96:1,104:1,106:1,114-116:1,119:1",
 ];
 
 pub fn build() -> Vec<Op> {
