@@ -20,6 +20,7 @@ pub fn embedded_lsp(path: &str) -> Option<(&'static str, &'static str)> {
         "pingpong-gcd.lsp" => Some(("pingpong-gcd.lsp", include_str!("lsp/pingpong-gcd.lsp"))),
         "y15-onefold.lsp" => Some(("y15-onefold.lsp", include_str!("lsp/y15-onefold.lsp"))),
         "leapfrog-gcd.lsp" => Some(("leapfrog-gcd.lsp", include_str!("lsp/leapfrog-gcd.lsp"))),
+        "skywalk-gcd.lsp" => Some(("skywalk-gcd.lsp", include_str!("lsp/skywalk-gcd.lsp"))),
         "karatsuba-square.lsp" => Some((
             "karatsuba-square.lsp",
             include_str!("lsp/karatsuba-square.lsp"),
