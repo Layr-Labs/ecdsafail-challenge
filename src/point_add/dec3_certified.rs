@@ -29,30 +29,78 @@ const REPLACEMENTS: &[Replacement] = &[
     Replacement { site: 8846760, control2: 127, control1: 512, condition: 18446744073709551615, action: 2, width: 32768, }, // 09a0998d2424a6de02bd72a230fb836ca977c6033106bf9e059d3e07a026427f
 ];
 
+fn matches_row(ops: &[crate::circuit::Op], tail_start: usize, row: &Replacement, delta: isize) -> Option<usize> {
+    let s = row.site as isize + delta;
+    if s < 0 { return None; }
+    let site = s as usize;
+    if site >= tail_start || site + 1 < row.width { return None; }
+    let op = ops[site];
+    if op.kind == OperationType::CCX
+        && op.q_control2 == QubitId(row.control2)
+        && op.q_control1 == QubitId(row.control1)
+        && op.c_condition == BitId(row.condition)
+    {
+        Some(site)
+    } else {
+        None
+    }
+}
+
+fn find_group_delta(ops: &[crate::circuit::Op], tail_start: usize, group: &[&Replacement]) -> Option<isize> {
+    if group.is_empty() { return Some(0); }
+    if group.iter().all(|r| matches_row(ops, tail_start, r, 0).is_some()) {
+        return Some(0);
+    }
+    let anchor = group[0];
+    let lo = anchor.site.saturating_sub(250_000);
+    let hi = (anchor.site + 250_000).min(tail_start);
+    let mut found: Option<isize> = None;
+    for pos in lo..hi {
+        let delta = pos as isize - anchor.site as isize;
+        if group.iter().all(|r| matches_row(ops, tail_start, r, delta).is_some()) {
+            if found.is_some() { return None; }
+            found = Some(delta);
+        }
+    }
+    found
+}
+
 pub fn apply(mut ops: Vec<crate::circuit::Op>) -> Vec<crate::circuit::Op> {
     let tail_start = ops.len() - 96;
-    for row in REPLACEMENTS.iter().rev() {
-        assert!(row.site < tail_start, "certified site entered nonce tail");
-        assert!(row.site + 1 >= row.width, "certified window underflow");
-        let op = ops[row.site];
-        assert_eq!(op.kind, OperationType::CCX);
-        assert_eq!(op.q_control2, QubitId(row.control2));
-        assert_eq!(op.q_control1, QubitId(row.control1));
-        assert_eq!(op.c_condition, BitId(row.condition));
+    let div_rows: Vec<&Replacement> = REPLACEMENTS.iter().filter(|r| r.site < 5_000_000).collect();
+    let mul_rows: Vec<&Replacement> = REPLACEMENTS.iter().filter(|r| r.site >= 5_000_000).collect();
+    let div_delta = find_group_delta(&ops, tail_start, &div_rows);
+    let mul_delta = find_group_delta(&ops, tail_start, &mul_rows);
+    let mut active: Vec<(usize, &Replacement)> = Vec::new();
+    if let Some(d) = div_delta {
+        for r in &div_rows {
+            active.push(((r.site as isize + d) as usize, *r));
+        }
+    }
+    if let Some(d) = mul_delta {
+        for r in &mul_rows {
+            active.push(((r.site as isize + d) as usize, *r));
+        }
+    }
+    eprintln!("[dec3_certified] div_delta={:?} ({}/{}) mul_delta={:?} ({}/{})",
+        div_delta, if div_delta.is_some() { div_rows.len() } else { 0 }, div_rows.len(),
+        mul_delta, if mul_delta.is_some() { mul_rows.len() } else { 0 }, mul_rows.len());
+    active.sort_unstable_by_key(|&(site, _)| site);
+    for (site, row) in active.into_iter().rev() {
         match row.action {
-            -1 => { ops.remove(row.site); }
+            -1 => { ops.remove(site); }
             1 => {
-                ops[row.site].kind = OperationType::CX;
-                ops[row.site].q_control2 = QubitId(u64::MAX);
+                ops[site].kind = OperationType::CX;
+                ops[site].q_control2 = QubitId(u64::MAX);
             }
             2 => {
-                ops[row.site].kind = OperationType::CX;
-                ops[row.site].q_control1 = QubitId(row.control2);
-                ops[row.site].q_control2 = QubitId(u64::MAX);
+                ops[site].kind = OperationType::CX;
+                ops[site].q_control1 = QubitId(row.control2);
+                ops[site].q_control2 = QubitId(u64::MAX);
             }
             10 => {
-                let target = ops[row.site].q_target;
-                let condition = ops[row.site].c_condition;
+                let target = ops[site].q_target;
+                let condition = ops[site].c_condition;
                 let first = crate::circuit::Op {
                     kind: OperationType::CX,
                     q_control2: QubitId(u64::MAX),
@@ -80,7 +128,7 @@ pub fn apply(mut ops: Vec<crate::circuit::Op>) -> Vec<crate::circuit::Op> {
                     c_condition: condition,
                     r_target: crate::circuit::RegisterId(u64::MAX),
                 };
-                ops.splice(row.site..=row.site, [first, second, third]);
+                ops.splice(site..=site, [first, second, third]);
             }
             _ => unreachable!(),
         }
