@@ -1680,30 +1680,30 @@ struct AffineBasis {
     e1: u64,
     n_cand: usize,
     nb: usize,
-    b0: [u64; 32],
-    b1: [u64; 32],
-    comb: [u64; 32],
-    piv: [usize; 32],
+    b0: [u64; 65],
+    b1: [u64; 65],
+    comb: [u128; 65],
+    piv: [usize; 65],
 }
 
 impl AffineBasis {
     fn build(eff: &U1024, qs: &[U1024], cand_q: &[usize]) -> Option<Self> {
         let eff_bits = eff.popcnt();
         if eff_bits < 96 { return None; }
-        let n_cand = cand_q.len().min(28).min((eff_bits - 64) as usize);
+        let n_cand = cand_q.len().min(64).min((eff_bits - 64) as usize);
         if n_cand == 0 { return None; }
         let mut k0 = 5; while k0 < 16 && eff.0[k0] == 0 { k0 += 1; }
         if k0 >= 16 { return None; }
         let mut k1 = k0 + 1; while k1 < 16 && eff.0[k1] == 0 { k1 += 1; }
         let (e0, e1) = (eff.0[k0], if k1 < 16 { eff.0[k1] } else { 0 });
-        let (mut b0, mut b1, mut comb, mut piv) = ([0u64; 32], [0u64; 32], [0u64; 32], [0usize; 32]);
+        let (mut b0, mut b1, mut comb, mut piv) = ([0u64; 65], [0u64; 65], [0u128; 65], [0usize; 65]);
         let mut nb = 1usize; b0[0] = e0; b1[0] = e1; comb[0] = 1;
         piv[0] = if e0 != 0 { e0.trailing_zeros() as usize } else { 64 + e1.trailing_zeros() as usize };
         for i in 0..n_cand {
             let (mut v0, mut v1, mut cm) = (
                 qs[cand_q[i]].0[k0] & e0,
                 if k1 < 16 { qs[cand_q[i]].0[k1] & e1 } else { 0 },
-                1u64 << (i + 1),
+                1u128 << (i + 1),
             );
             for j in 0..nb {
                 let pb = piv[j];
@@ -1719,7 +1719,7 @@ impl AffineBasis {
         let (mut r0, mut r1, mut used) = (
             target.0[self.k0] & self.e0,
             if self.k1 < 16 { target.0[self.k1] & self.e1 } else { 0 },
-            0u64,
+            0u128,
         );
         for j in 0..self.nb {
             let pb = self.piv[j];
@@ -1790,7 +1790,15 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
     let mut lht = vec![(0u64, 0usize, 0usize, U1024::zero()); lmask + 1];
     let mut qver = vec![0u32; nq];
     let mut last_zread = vec![0usize; nq];
-    let (mut recent_q, mut recent_pos, mut recent_len, mut recent_wr) = ([0usize; 32], vec![-1i8; nq], 0usize, 0usize);
+    let wide_basis=super::probe("basis");
+    let capacity=if wide_basis {64} else {32};
+    let basis_width=if wide_basis {64} else {28};
+    let deep=super::probe("deep");
+    let deep_uncomp=super::probe("uncomp");
+    let allow_uncomp = !super::probe("pure_affine");
+    let retry=super::probe("retry");
+    let budget=super::probe("budget");
+    let (mut recent_q, mut recent_pos, mut recent_len, mut recent_wr) = ([0usize; 64], vec![-1i8; nq], 0usize, 0usize);
 
     let (mut stk, mut cur) = (Vec::new(), U1024::ones());
     struct SatCand {
@@ -1873,18 +1881,18 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                 let et_aft = eff.and(&t_aft);
                 let d = stk.len() + usize::from(o.c_condition != NO_BIT);
 
-                if d <= 1 && c1 != t && c2 != t && c1 != c2 {
+                if (d <= 1 || deep) && c1 != t && c2 != t && c1 != c2 {
                     let mut rlist_built = false;
                     let mut rlist: Vec<usize> = Vec::new();
                     let mut abasis: Option<AffineBasis> = None;
                     let ensure_basis = |rlist_built: &mut bool, rlist: &mut Vec<usize>, abasis: &mut Option<AffineBasis>| {
                         if !*rlist_built {
                             *rlist_built = true;
-                            rlist.reserve(28);
+                            rlist.reserve(basis_width);
                             if !qs[c1].is_zero() && !qs[c1].is_ones() { rlist.push(c1); }
                             if c2 != c1 && !qs[c2].is_zero() && !qs[c2].is_ones() { rlist.push(c2); }
                             for ri in 0..recent_len {
-                                if rlist.len() >= 28 { break; }
+                                if rlist.len() >= basis_width { break; }
                                 let rq = recent_q[ri];
                                 if rq != t && rq != c1 && rq != c2 && !qs[rq].is_zero() && !qs[rq].is_ones() { rlist.push(rq); }
                             }
@@ -1896,7 +1904,7 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                     let mut cand_aff: Option<(u8, Vec<usize>, bool)> = None;
                     if ep.is_zero() || ep.eq(&eff) {
                         let c0 = u8::from(ep.eq(&eff) && !ep.is_zero());
-                        cand_aff = Some((c0, Vec::new(), false)); // skip expensive 2nd-chance on rare ep==0
+                        cand_aff = Some((c0, Vec::new(), retry)); // skip expensive 2nd-chance on rare ep==0
                     } else {
                         let np = p.not();
                         'awit: for (ci, cand) in [&p, &np].iter().enumerate() {
@@ -1966,7 +1974,7 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                     }
 
                     // (3) Fast uncompute-to-affine -> HMR + CZ (d <= 1)
-                    if !ep.is_zero() && !ep.eq(&eff) && !eff.and(&qs[t]).is_zero() {
+                    if allow_uncomp && (d <= 1 || deep_uncomp) && !ep.is_zero() && !ep.eq(&eff) && !eff.and(&qs[t]).is_zero() {
                         let mut cand_uncomp: Option<(u8, Vec<usize>)> = None;
                         if et_aft.is_zero() || et_aft.eq(&eff) {
                             cand_uncomp = Some((u8::from(et_aft.eq(&eff)), Vec::new()));
@@ -1999,11 +2007,11 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
         if o.q_target != NO_QUBIT && matches!(o.kind, K::X | K::CX | K::CCX | K::Swap) {
             let qt = o.q_target.0 as usize;
             if recent_pos[qt] < 0 {
-                if recent_len < 32 { recent_pos[qt] = recent_len as i8; recent_q[recent_len] = qt; recent_len += 1; }
+                if recent_len < capacity { recent_pos[qt] = recent_len as i8; recent_q[recent_len] = qt; recent_len += 1; }
                 else {
                     let ev = recent_q[recent_wr]; recent_pos[ev] = -1;
                     recent_q[recent_wr] = qt; recent_pos[qt] = recent_wr as i8;
-                    recent_wr = (recent_wr + 1) & 31;
+                    recent_wr = (recent_wr + 1) % capacity;
                 }
             }
         }
@@ -2034,6 +2042,7 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                         QKind::LoanAff => (350, 250, 12288, 1200, 1000, 32768),
                         QKind::UncompAff => (400, 400, 12288, 1800, 1500, 32768),
                     };
+                    let (g1,k1,b1,g2,k2,b2)=if budget {(4*g1,4*k1,4*b1,4*g2,4*k2,4*b2)} else {(g1,k1,b1,g2,k2,b2)};
                     let mut rc = prove_cone(&mut ctx, ops_ref, q_in_ref, b_in_ref, mp_ref, c.kind, c.site, c.c1, c.c2, c.t, c.c0, &c.aw, c.loan_pos, c.loan_q, g1, k1, b1);
                     if c.second_chance && (rc == -2 || rc == -1) {
                         rc = prove_cone(&mut ctx, ops_ref, q_in_ref, b_in_ref, mp_ref, c.kind, c.site, c.c1, c.c2, c.t, c.c0, &c.aw, c.loan_pos, c.loan_q, g2, k2, b2);
@@ -2144,6 +2153,10 @@ pub(super) fn apply_wave2a(mut ops: Vec<Op>) -> Vec<Op> {
     ops = pass_hoist_resets(ops);
     ops = cond_zero_fast(ops);
     ops = super::hold_pass::exact_final_pass(ops);
+    if super::probe("hold") {
+        let clock=std::time::Instant::now(); ops=super::hold_pass::hold_pass_loans_flat(ops);
+        eprintln!("hold loan wall {:.3}",clock.elapsed().as_secs_f64());
+    }
     ops = pass_swap_elide(ops);
     let (ops2, saved) = pass_mabsorb_multi(ops);
     ops = if saved > 0 { cond_zero_fast(ops2) } else { ops2 };

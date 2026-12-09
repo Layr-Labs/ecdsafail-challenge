@@ -740,3 +740,15 @@ pub(super) fn final_cap_cleanup(ops: Vec<Op>) -> Vec<Op> {
     assert_eq!(draws, out.iter().filter(|o| matches!(o.kind, K::R | K::Hmr)).count());
     out
 }
+
+/// Build an AND under its common read condition. The measured erase and its
+/// phase correction stay paired. The original measurement slots stay in order.
+pub(super) fn final_conditional_ands(ops: Vec<Op>) -> Vec<Op> {
+    let gates: Vec<L> = ops.iter().map(to_l).collect();
+    let (edits, counts, _) = plan_muf(&gates, "s", "");
+    if counts[3] == 0 {
+        return ops;
+    }
+    drop(ops);
+    edits.apply(&gates).iter().map(from_l).collect()
+}
