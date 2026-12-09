@@ -61,6 +61,7 @@ struct PhaseRow {
 }
 
 pub struct FastSink {
+    audit: WireAudit,
     layout: Vec<Option<LayoutEntry>>,
     freed_layout: Vec<Option<usize>>,
     next_q: u64,
@@ -103,6 +104,7 @@ pub struct FastSink {
 impl FastSink {
     fn new(interner: &mut Interner, count_only: bool) -> Self {
         Self {
+            audit: WireAudit::new(),
             layout: Vec::with_capacity(65536),
             freed_layout: Vec::with_capacity(65536),
             next_q: 0,
@@ -149,6 +151,7 @@ impl FastSink {
         if self.layout.len() <= idx {
             self.layout.resize_with(idx + 1, || None);
         }
+        self.audit.layout(self.count,sym,&entry,true);
         self.layout[idx] = Some(entry);
     }
 
@@ -156,7 +159,7 @@ impl FastSink {
     fn take_layout(&mut self, sym: SymbolId) -> Option<LayoutEntry> {
         let idx = sym.0 as usize;
         if idx < self.layout.len() {
-            self.layout[idx].take()
+            let e=self.layout[idx].take();if let Some(ref v)=e{self.audit.layout(self.count,sym,v,false);}e
         } else {
             None
         }
@@ -220,7 +223,7 @@ impl FastSink {
 
     #[inline]
     fn note_alloc(&mut self, delta: u64) {
-        self.active_q += delta;
+        self.active_q += delta;self.audit_peak();
         let cur_next_q = self.next_q;
         if self.active_q > self.peak_active_q {
             self.peak_active_q = self.active_q;
@@ -505,6 +508,7 @@ impl Vm {
 
     pub fn install_fast_stream_sink(&mut self) {
         let table: &[(&str, NativeFnId)] = &[
+            ("wire-state!",NativeFnId::FastSinkPhaseEnter),
             ("make-stream-sink", NativeFnId::FastMakeStreamSink),
             ("gate-x!", NativeFnId::FastGateX),
             ("gate-z!", NativeFnId::FastGateZ),
@@ -891,6 +895,7 @@ impl Vm {
                 return Ok(Value::Void);
             }
             NativeFnId::FastWAllocWire => {
+                self.audit_origin(self.stack[arg_start+1].clone());
                 self.stack.truncate(truncate_to);
                 let sym = self.interner.intern_fresh_anon();
                 self.fast_sink.as_mut().unwrap().do_alloc(sym, 1);
@@ -2266,6 +2271,7 @@ impl Vm {
                 Ok(Value::Void)
             }
             NativeFnId::FastWAllocWire => {
+                self.audit_origin(args[1].clone());
                 let sym = self.interner.intern_fresh_anon();
                 self.fast_sink.as_mut().unwrap().do_alloc(sym, 1);
                 Ok(Value::Wire(sym, 0))
@@ -3321,12 +3327,14 @@ impl Vm {
                 Ok(rep)
             }
             NativeFnId::FastSinkPhaseEnter => {
+                if args.len()>1{return self.wire_state(&args)}
                 let pname = match &args[0] {
                     Value::Str(s) => (**s).clone(),
                     Value::Sym(id) => self.interner.resolve(*id).to_string(),
                     other => other.display_str(&self.interner, false),
                 };
                 let s = self.fast_sink.as_mut().unwrap();
+                writeln!(s.audit.scopes,"{}\t{}\t+\t{}",s.audit.seq,s.count,pname).unwrap();
                 s.phase_stack.push(PhaseFrame {
                     name: pname,
                     start_ops: s.count,
@@ -3343,6 +3351,7 @@ impl Vm {
             NativeFnId::FastSinkPhaseLeave => {
                 let s = self.fast_sink.as_mut().unwrap();
                 if let Some(fr) = s.phase_stack.pop() {
+                    writeln!(s.audit.scopes,"{}\t{}\t-\t{}",s.audit.seq,s.count,fr.name).unwrap();
                     let d_ccx = s.kind_counts[OperationType::CCX as usize] - fr.start_ccx;
                     let d_ccz = s.kind_counts[OperationType::CCZ as usize] - fr.start_ccz;
                     let d_hmr = s.kind_counts[OperationType::Hmr as usize] - fr.start_hmr;
@@ -3883,3 +3892,5 @@ fn as_u64(v: &Value) -> Result<u64, String> {
         )),
     }
 }
+
+include!("wire_trace.rs");
