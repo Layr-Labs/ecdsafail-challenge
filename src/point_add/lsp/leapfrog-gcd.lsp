@@ -1300,7 +1300,11 @@
                  (vector-set! out idx (mk '#(8 8 7 6 5) (tp-at idx))))
                (loop-e (+ j 1))))
            ;; Final tick R-1 (+ tp when in [tpf..tpt))
-           (vector-set! out (- R 1) (mk (vector-ref base-tbl (- R0 1)) (tp-at (- R 1)))))
+           (vector-set! out (- R 1)
+             (mk (if (or (> *lf-tail-forced* 0) (and (< *lf-target-q-cap* 1210) (lf-lowq-bit? 7)))
+                     '#(6 6 5 4 4)
+                     (vector-ref base-tbl (- R0 1)))
+                 (tp-at (- R 1)))))
          out))
       ((= n 256)
        (let* ((R0  (vector-length *lf-secp256k1-e3-widths*))
@@ -1347,9 +1351,18 @@
    For small primes, A-ticks are 1..R-2."
   (and (>= emax 5) (>= t 1)
        (cond
-         ((>= R 125) (<= t 121))
+         ((>= R 125) (<= t (if (and (< *lf-target-q-cap* 1210) (lf-lowq-bit? 0))
+                               (if (lf-lowq-bit? 5) 113 107)
+                               121)))
          ((and *lf-mixed-m3* (>= R 115)) (<= t (- R 4)))
          (else (< (+ t 1) R)))))
+
+(define (lf-lowq-bit? k)
+  (not (= 0 (remainder (quotient *dbg-lowq-mask* (expt 2 k)) 2))))
+
+(define (lf-nostrip-tick? t R n emax)
+  (and (= n 256) (>= emax 5) (>= R 125) (< *lf-target-q-cap* 1210) (lf-lowq-bit? 1)
+       (>= t (- R (if (lf-lowq-bit? 6) 1 2)))))
 
 (define (lf-tick-nf t R n emax)
   "Number of forced steps on tick t:
@@ -1358,7 +1371,7 @@
      - 2 otherwise."
   (cond
     ((and (= t (- R 1)) (= n 256) (>= emax 5))
-     (max 0 (min 2 *lf-tail-forced*)))
+     (max 0 (min 2 (if (and (< *lf-target-q-cap* 1210) (lf-lowq-bit? 7)) 2 *lf-tail-forced*))))
     ((and *lf-mixed-m3* (= n 256) (>= emax 5) (>= R 115) (< R 125)
           (>= t *lf-secp256k1-m23-split*))
      3)
@@ -1402,12 +1415,13 @@
       ((< t 31)  (min base 18))
       ((< t 44)  (min base 19))
       ((< t 57)  (min base 18))
-      ((< t 84)  (min base 19))
-      ((< t (- R 31)) (min base 15))
-      ((< t (- R 20)) (min base 13))
-      ((< t (- R 15)) (min base 11))
-      ((< t (- R 9))  (min base 9))
-      (else      (min base 7)))))
+      ((< t 84)  (min base (if (and (< *lf-target-q-cap* 1205) (= t 83)) 17 19)))
+      ((< t (- R 31)) (min base (if (and (< *lf-target-q-cap* 1205) (>= t 91)) 12 15)))
+      ((< t (- R 25)) (min base (if (< *lf-target-q-cap* 1205) 9 13)))
+      ((< t (- R 20)) (min base (if (and (>= *lf-target-q-cap* 1210) (< *lf-target-q-cap* 1212)) 7 13)))
+      ((< t (- R 15)) (min base (if (and (< *lf-target-q-cap* 1205) (lf-lowq-bit? 5)) 7 (if (and (>= *lf-target-q-cap* 1210) (< *lf-target-q-cap* 1212)) 7 11))))
+      ((< t (- R 9))  (min base (if (and (< *lf-target-q-cap* 1205) (lf-lowq-bit? 5)) (if (>= t 113) 5 6) (if (and (>= *lf-target-q-cap* 1210) (< *lf-target-q-cap* 1212)) 6 9))))
+      (else      (min base (if (and (< *lf-target-q-cap* 1205) (lf-lowq-bit? 5)) (if (>= t 122) 0 (if (>= t 120) 2 4)) (if (and (>= *lf-target-q-cap* 1210) (< *lf-target-q-cap* 1212)) 5 7)))))))
 
 ;;; ══════════════════════════════════════════════════════════════════
 ;;; 4. Seed-Half / Unseed-Half + Walk State + `(3, 1)` Triple Record
@@ -2460,7 +2474,7 @@
   ;; Exact calibrated bind81_recipe.txt constants for pure Q62:
   ;;   div: W_PK_TICK_DIV=101, W_PK_THETA_DIV=26 (n=50, k=5, pad=6)
   ;;   mul: W_PK_TICK_MUL=89,  W_PK_THETA_MUL=23 (n=44, k=5, pad=9)
-  (if (eq? dir 'mul) (cons 89 23) (cons 101 26)))
+  (if (eq? dir 'mul) (if (and (< *lf-target-q-cap* 1210) (lf-lowq-bit? 2)) (cons 83 21) (cons 89 23)) (cons 101 26)))
 
 (define (lf-pk-cells st t skip)
   (let ((rht   (lf-rec-ht st))
@@ -3086,16 +3100,20 @@
    lf-barrel-bits-xor-e5! completely -> -3.4k dyn T across div+mul!).
    Falls back to unitary `lf-choice-xor!` in sim.lsp accumulator mode."
   (let* ((mh-lin (if (pair? opt-args) (car opt-args) #f))
-         (k-outs (if (and (pair? opt-args) (pair? (cdr opt-args))) (cadr opt-args) #f)))
+         (a1-r   (if (pair? opt-args) (cdr opt-args) '()))
+         (k-outs (if (pair? a1-r) (car a1-r) #f))
+         (a2-r   (if (pair? a1-r) (cdr a1-r) '()))
+         (anch-t (if (pair? a2-r) (car a2-r) #f)))
     (cond
       ((not (pp-streaming? c))
-       (lf-choice-xor! c tr br out emax spent-lin w1-L mh-lin k-outs))
+       (lf-choice-xor! c tr br out emax spent-lin w1-L mh-lin k-outs anch-t))
       ((not k-outs)
        ;; Single-wire erase (legacy callers)
        (let* ((m       (vector-length tr))
               (vtop    (+ emax 1))
-              (lo      (max 0 (- m 1 w1-L)))
-              (len     (- (- m 1) lo))
+              (wb      (lf-w1-window-bounds anch-t m w1-L))
+              (lo      (car wb))
+              (len     (cdr wb))
               (use-w1? (and (not mh-lin) (> w1-L 0) (> len 1) (>= lo vtop)))
               (mbit    (pp-alloc-bit! c)))
          (w-hmr! c out mbit)
@@ -3168,8 +3186,9 @@
               (k3      (vector-ref k-outs 2))
               (m       (vector-length tr))
               (vtop    (+ emax 1))
-              (lo      (max 0 (- m 1 w1-L)))
-              (len     (- (- m 1) lo))
+              (wb      (lf-w1-window-bounds anch-t m w1-L))
+              (lo      (car wb))
+              (len     (cdr wb))
               (use-w1? (and (not mh-lin) (> w1-L 0) (> len 1) (>= lo vtop)))
               (ms2     (pp-alloc-bit! c))
               (mk1     (pp-alloc-bit! c))
@@ -3638,7 +3657,7 @@
         ;; minimizes min(cmp-bits, phi) at ZERO extra Q (lead-hi <= chunk-cap, tail <= chunk-cap + 1)!
         (let* ((y28-on?  (and *lf-y28-ht* *lf-y28-key*))
                (c-last   (+ chunk-cap 1))
-               (c-mid    (max 8 (- chunk-cap 1)))
+               (c-mid    (max 2 (- chunk-cap 1)))
                (lead-hi  (if (and (not y28-on?) (<= m (+ (* 2 chunk-cap) 1)))
                              (max 1 (- m c-last))
                              #f))
@@ -4050,7 +4069,7 @@
          (rs6-tau (if (and (pair? opt-tau) (car opt-tau)) (car opt-tau) 0))
          (cap-now (lambda (pad)
                     (if (eq? rail-cap 'auto)
-                        (if (< (lf-n st) 64) 999 (max 16 (min 256 (- (lf-room st) pad))))
+                        (if (< (lf-n st) 64) 999 (max 2 (min 256 (- (lf-room st) pad))))
                         rail-cap)))
          (R      (lf-R st))
          (n      (lf-n st))
@@ -4060,7 +4079,7 @@
          (is-a2? (lf-a2-tick? t R emax))
          ;; For t <= 100 (W >= 59, lead-hi <= 25), low chunk bits never sign-extend -> windowed rcmp!
          ;; For t > 100, exact (#f) compare guarantees 0 phase ties on small/parked rails!
-         (rcmp   (if (and (>= n 64) (<= t (- R 25))) (lf-chunk-cmp-at st t) #f))
+         (rcmp   (if (and (>= n 64) (<= t (if (< *lf-target-q-cap* 1215) 55 (- R 25)))) (lf-chunk-cmp-at st t) #f))
          (ti     (remainder t 2))
          (si-r   (- 1 ti))
          (r-tgt  (lf-rail-vec st ti))
@@ -4083,20 +4102,21 @@
                      ((>= nf 2) (lf-alloc-tape-slot! c st "lf-s1-"))
                      (else      #f)))
            (e-sf2  (if (>= nf 3) (lf-alloc-tape-slot! c st "lf-sf2-") #f))
+           (nostr? (lf-nostrip-tick? t R n emax))
            (e-s2   (lf-alloc-tape-slot! c st "lf-s2-"))
-           (e-k1   (lf-alloc-tape-slot! c st "lf-k1-"))
-           (e-k2   (lf-alloc-tape-slot! c st "lf-k2-"))
+           (e-k1   (if nostr? #f (lf-alloc-tape-slot! c st "lf-k1-")))
+           (e-k2   (if nostr? #f (lf-alloc-tape-slot! c st "lf-k2-")))
            (s0     (if e-s0 (car e-s0) #f))
            (s1     (if e-s1 (car e-s1) #f))
            (sf2    (if e-sf2 (car e-sf2) #f))
            (s2     (car e-s2))
-           (k1     (car e-k1))
-           (k2     (car e-k2)))
+           (k1     (if e-k1 (car e-k1) #f))
+           (k2     (if e-k2 (car e-k2) #f)))
       (vector-set! (lf-tape st) t (vector e-s0 e-s1 e-s2 e-k1 e-k2 e-sf2))
       (let* ((tick-em  (if is-a2? 5 3))
              (w1-L     (if (and *lf-use-w1* (>= n 64)) (lf-yp8-win-at t R) 0))
              (last-f   (- nf 1))
-             (use-mid? (and (not seedp?) (> w1-L 0) (>= nf 2) (>= nch (+ tick-em 3))))
+             (use-mid? (and (not seedp?) (not nostr?) (> w1-L 0) (>= nf 2) (>= nch (+ tick-em 3)) (< t (if (and (< *lf-target-q-cap* 1212) (lf-lowq-bit? 4)) (if (< *lf-target-q-cap* 1210) 100 114) R))))
              (mid-res  (+ w1-L 8))
              (k3       #f))
         (cond
@@ -4224,8 +4244,8 @@
                 fsteps)
               ;; Resize both rails to choice width nch
               (lf-resize-both! c st nch))))
-        ;; Non-mid ticks (t=0, t=124, small primes): open k3 & run lf-choice-xor! now
-        (unless use-mid?
+        ;; Non-mid ticks (t=0, t=124, small primes): open k3 & run lf-choice-xor! now (skipped on nostr?)
+        (unless (or use-mid? nostr?)
           (set! k3 (if is-a2? (lf-rec-open! c st t k2) #f))
           (let* ((sp-pair  (if is-a2? (lf-rec-spent! c st t) (cons (lf-lin-zero) (lambda () #t))))
                  (spent    (car sp-pair))
@@ -4264,10 +4284,22 @@
                  (lf-free-1q-vec! c be)
                  (lf-free-1q-vec! c te))))
             (sp-done)))
-        ;; Bit-0-parked choice add-halve (skip redundant t-ex/b-ex when nb < nch -> -1 T & -2 Q!)
+        ;; Bit-0-parked choice add-halve (or plain forced step when nostr?!)
         (let ((tr (w-slice r-tgt 1 nch))
               (br (w-slice r-src 1 nch)))
           (cond
+            (nostr?
+             (let ((m (- nch 1)))
+               (w-cx! c (vector-ref tr 0) s2)
+               (w-cx! c (vector-ref br 0) s2)
+               (set! *lf-y28-key* (+ (* t 4) 3))
+               (lf-walk-add-capped! c s2 br tr #t (cap-now 0) rcmp)
+               (set! *lf-y28-key* #f)
+               (w-rotate-down! c tr)
+               (w-x!  c (vector-ref tr (- m 1)))
+               (w-cx! c (vector-ref tr (- m 2)) (vector-ref tr (- m 1)))
+               (when (< nb nch)
+                 (lf-resize-rail! c st ti nb))))
             ((< nb nch)
              (set! *lf-y28-key* (+ (* t 4) 3))
              (lf-choice-add-halve-parked-noext! c s2 br tr (cap-now 0) rcmp)
@@ -4328,8 +4360,8 @@
          (s1     (if e-s1 (car e-s1) #f))
          (sf2    (if e-sf2 (car e-sf2) #f))
          (s2     (car (vector-ref tv 2)))
-         (k1     (car (vector-ref tv 3)))
-         (k2     (car (vector-ref tv 4)))
+         (k1     (if (vector-ref tv 3) (car (vector-ref tv 3)) #f))
+         (k2     (if (vector-ref tv 4) (car (vector-ref tv 4)) #f))
          (k3-ent (if is-a2? (lf-rec-consume-rev! c st t) #f)))
     (list s0 s1 s2 k1 k2 k3-ent sf2)))
 
@@ -4345,7 +4377,7 @@
          (nb     (vector-ref row (- rl 1)))
          (cap-now (lambda (pad)
                     (if (eq? rail-cap 'auto)
-                        (if (< (lf-n st) 64) 999 (max 16 (min 256 (- (lf-room st) pad))))
+                        (if (< (lf-n st) 64) 999 (max 2 (min 256 (- (lf-room st) pad))))
                         rail-cap)))
          (R      (lf-R st))
          (n      (lf-n st))
@@ -4353,7 +4385,7 @@
          (nf     (lf-tick-nf t R n emax))
          (is-a2? (lf-a2-tick? t R emax))
          ;; For t <= R-25, low chunk bits never sign-extend -> windowed rcmp!
-         (rcmp   (if (and (>= n 64) (<= t (- R 25))) (lf-chunk-cmp-at st t) #f))
+         (rcmp   (if (and (>= n 64) (<= t (if (< *lf-target-q-cap* 1215) 55 (- R 25)))) (lf-chunk-cmp-at st t) #f))
          (ti     (remainder t 2))
          (si-r   (- 1 ti))
          (r-tgt  (lf-rail-vec st ti))
@@ -4373,14 +4405,29 @@
          (seedp? (and (= t 0) *lf-seedp-active*))
          (f4?    (lf-r123-f4-ok? nf n0 n1 nch))
          (last-f (- nf 1))
-         (use-mid? (and k-fast? (not seedp?) (> w1-L 0) (>= nf 2) (>= nch (+ tick-em 3))))
+         (use-mid? (and k-fast? (not seedp?) k1 (> w1-L 0) (>= nf 2) (>= nch (+ tick-em 3)) (< t (if (and (< *lf-target-q-cap* 1212) (lf-lowq-bit? 4)) (if (< *lf-target-q-cap* 1210) 100 114) R))))
          (mid-res (+ w1-L 6))
          (ms2    #f))
     ;; Restore rails to post-barrel widths (ti -> nb, si-r -> nch)
     (lf-resize-rail! c st ti nb)
     (lf-resize-rail! c st si-r nch)
-    (let ((br (w-slice r-src 1 nch)))
+    (let ((br (w-slice r-src 1 nch))
+          (nostr? (not k1)))
       (cond
+        (nostr?
+         (when (< nb nch) (lf-resize-rail! c st ti nch))
+         (let ((tr (w-slice r-tgt 1 nch))
+               (m  (- nch 1)))
+           (w-cx! c (vector-ref tr (- m 2)) (vector-ref tr (- m 1)))
+           (w-rotate-up! c tr)
+           (w-x!  c (vector-ref tr 0))
+           (w-x!  c s2)
+           (set! *lf-y28-key* (+ (* t 4) 3))
+           (lf-walk-add-capped! c s2 br tr #f (cap-now 0) rcmp)
+           (set! *lf-y28-key* #f)
+           (w-x!  c s2)
+           (w-cx! c (vector-ref br 0) s2)
+           (w-cx! c (vector-ref tr 0) s2)))
         ((< nb nch)
          ;; Re-allocate clean |0> wire at r-tgt[nb] (exact inverse of free after rotate-down!)
          (let* ((dnb (+ nb (lf-r0-shift st)))
@@ -4442,7 +4489,8 @@
           (set! ms2 (pp-alloc-bit! c))
           (w-hmr! c s2 ms2)
           (lf-free-tape-slot! c st (vector-ref tv-cur 2)))
-        (begin
+        (unless (not k1)
+          (begin
           (let* ((sp-pair (if is-a2? (lf-rec-spent! c st t) (cons (lf-lin-zero) (lambda () #t))))
                  (spent   (car sp-pair))
                  (sp-done (cdr sp-pair))
@@ -4459,7 +4507,7 @@
                  (lf-choice-phase-erase! c tr br s2 tick-em spent 0 mh k-outs)
                  (lf-ar-pop-to! c arm 0)))
               ((>= nch need-w)
-               (lf-choice-phase-erase! c tr br s2 tick-em spent w1-L #f k-outs))
+               (lf-choice-phase-erase! c tr br s2 tick-em spent w1-L #f k-outs t))
               (else
                (let* ((pad (- need-w nch))
                       (te  (lf-alloc-1q-vec! c "lf-cer-t-" pad))
@@ -4471,7 +4519,7 @@
                      (w-cx! c (vector-ref tr (- m 1)) (vector-ref te i))
                      (w-cx! c (vector-ref br (- m 1)) (vector-ref be i))
                      (loop (+ i 1))))
-                 (lf-choice-phase-erase! c trp brp s2 tick-em spent w1-L #f k-outs)
+                 (lf-choice-phase-erase! c trp brp s2 tick-em spent w1-L #f k-outs t)
                  (let loop ((i (- pad 1)))
                    (when (>= i 0)
                      (w-cx! c (vector-ref tr (- m 1)) (vector-ref te i))
@@ -4481,7 +4529,7 @@
                  (lf-free-1q-vec! c te))))
             (sp-done))
           (when (and (not k-fast?) k3-ent)
-            (lf-free-tape-slot! c st k3-ent))))
+            (lf-free-tape-slot! c st k3-ent)))))
     ;; Undo forced steps in exact reverse order (skipped at t=0 when LFG_SEEDP is active!)
     (unless seedp?
       (if f4?
@@ -4669,8 +4717,8 @@
     (let ((tv (vector-ref (lf-tape st) t)))
       (vector-set! (lf-tape st) t #f)
       (unless k-fast?
-        (lf-free-tape-slot! c st (vector-ref tv 4))
-        (lf-free-tape-slot! c st (vector-ref tv 3)))
+        (when (vector-ref tv 4) (lf-free-tape-slot! c st (vector-ref tv 4)))
+        (when (vector-ref tv 3) (lf-free-tape-slot! c st (vector-ref tv 3))))
       (unless use-mid?
         (lf-free-tape-slot! c st (vector-ref tv 2)))
       (if seedp?
@@ -11143,9 +11191,8 @@
               (w-x! c sign))))
         (w-cx! c ov parity)
         (w-cx! c sign parity)
-        (lf-cmp-lt-erase-1q! c ov (w-slice target (- n fk) n)
-                                  (w-slice source (- n fk) n) #f)
-        (lf-free-1q! c ov)
+        (lf-cmp-lt-erase-capped-1q! c ov (w-slice target (- n fk) n)
+                                    (w-slice source (- n fk) n) #f (max 4 add-cap))
         (w-cx-all! c sign target)
         (pp-finish-halving-pm! c target parity)))))
 
@@ -11208,9 +11255,8 @@
         (w-cx! c add-out d-out)
         (w-free-wire! c d-out)
         ;; Erase add_out via windowed phase compare
-        (lf-cmp-lt-erase-1q! c add-out (w-slice target (- n fk) n)
-                                       (w-slice source (- n fk) n) #f)
-        (lf-free-1q! c add-out)
+        (lf-cmp-lt-erase-capped-1q! c add-out (w-slice target (- n fk) n)
+                                    (w-slice source (- n fk) n) #f (max 4 add-cap))
         (w-cx-all! c sign target)))))
 
 (define (lf-cmod-barrel-pm! c k1 k2 k3 target n p fw cmp-win chunk-cap inverse?)
@@ -11308,9 +11354,71 @@
     (lf-lin-add-into-acc! c addv sl (lf-lin-zero) chunk-cap cmp-win)
     (unless sign-add? (w-x-all! c sl))))
 
+(define (lf-crot-by4! c ctrl target inverse?)
+  "Controlled cyclic rotate of n-bit vector `target` (n divisible by 4) down by 4 (up if inverse?=#t)."
+  (let* ((n (vector-length target))
+         (m (quotient n 4)))
+    (let lp-r ((r 0))
+      (when (< r 4)
+        (if inverse?
+            (let lp-u ((j (- m 2)))
+              (when (>= j 0)
+                (w-cswap! c ctrl (vector-ref target (+ r (* 4 j))) (vector-ref target (+ r (* 4 (+ j 1)))))
+                (lp-u (- j 1))))
+            (let lp-d ((j 0))
+              (when (< j (- m 1))
+                (w-cswap! c ctrl (vector-ref target (+ r (* 4 j))) (vector-ref target (+ r (* 4 (+ j 1)))))
+                (lp-d (+ j 1)))))
+        (lp-r (+ r 1))))))
+
+(define (lf-cmod-shift4-k3! c k3 target n p fw cmp-win chunk-cap inverse?)
+  "Ultra-low-Q conditional 2^(-4) / 2^(+4) controlled on single bit k3 (ONLY 5 arena wires!)."
+  (when inverse?
+    (lf-crot-by4! c k3 target #t))
+  (let* ((ar    (lf-make-arena))
+         (lk3   (lf-lin-w k3))
+         (m0    (lf-ar-and! c ar lk3 (lf-lin-w (vector-ref target 0))))
+         (m1    (lf-ar-and! c ar lk3 (lf-lin-w (vector-ref target 1))))
+         (m2    (lf-ar-and! c ar lk3 (lf-lin-w (vector-ref target 2))))
+         (m3    (lf-ar-and! c ar lk3 (lf-lin-w (vector-ref target 3))))
+         (mk4   (lf-arena-mark ar))
+         (t4-l  (lf-lin-w (vector-ref target 4)))
+         (m-v   (vector m0 m1 m2 m3))
+         (m-hi  (vector m1 m2 m3))
+         (cc    (max 2 (min 28 chunk-cap))))
+    (lf-add-shifted-m! c target m-v 32 fw inverse? cc cmp-win)
+    (lf-add-shifted-m! c target m-v 10 fw inverse? cc cmp-win)
+    (lf-add-shifted-m! c target m-v  6 fw (not inverse?) cc cmp-win)
+    (let* ((c5   (lf-ar-and! c ar (if inverse? t4-l (lf-lin-not t4-l)) m0))
+           (ul   (- fw 5))
+           (add5 (make-vector ul (lf-lin-zero)))
+           (sl   (w-slice target 5 fw)))
+      (let loop ((i 0))
+        (when (and (< i (vector-length m-hi)) (< i ul))
+          (vector-set! add5 i (vector-ref m-hi i))
+          (loop (+ i 1))))
+      (unless inverse? (w-x-all! c sl))
+      (lf-lin-add-into-acc! c add5 sl c5 cc cmp-win)
+      (unless inverse? (w-x-all! c sl)))
+    (lf-ar-pop-to! c ar mk4)
+    (lf-lin-xor-into! c m0 (vector-ref target 4))
+    (lf-ar-pop-to! c ar 0))
+  (unless inverse?
+    (lf-crot-by4! c k3 target #f)))
+
 (define (lf-cmod-barrel-ultralow! c k1 k2 k3 target n p fw cmp-win chunk-cap inverse?)
   "Ultra-low-Q pseudo-Mersenne conditional 2^(-e) / 2^(+e) for secp256k1 (c-1 = 2^32 + 1024 - 64 + 16).
-   Uses ONLY 7-8 arena wires + chunk-cap carries (total <= 16 ancillas at e<=5, <= 12 at e<=3!)."
+   Uses ONLY 7-8 arena wires + chunk-cap carries (total <= 16 ancillas at e<=5, <= 12 at e<=3!).
+   When k3 is present and chunk-cap < 8 (tight Q<=1205), splits into (k1,k2,#f) + k3-shift4 (<= 5 arena wires!)."
+  (if (and k3 (< chunk-cap 8))
+      (if inverse?
+          (begin
+            (lf-cmod-shift4-k3!       c k3 target n p fw cmp-win chunk-cap #t)
+            (lf-cmod-barrel-ultralow! c k1 k2 #f target n p fw cmp-win chunk-cap #t))
+          (begin
+            (lf-cmod-barrel-ultralow! c k1 k2 #f target n p fw cmp-win chunk-cap #f)
+            (lf-cmod-shift4-k3!       c k3 target n p fw cmp-win chunk-cap #f)))
+  (begin
   (when inverse?
     (lf-pay-rot! c k1 k2 k3 target #t))
   (let* ((ar    (lf-make-arena))
@@ -11328,7 +11436,7 @@
                     (lf-lin-zero)))
          (m-v   (if k3 (vector m0 m1 m2 m3 m4) (vector m0 m1 m2)))
          (m-hi  (if k3 (vector m1 m2 m3 m4) (vector m1 m2)))
-         (cc    (max 8 (min 28 (- chunk-cap 1)))))
+         (cc    (max 2 (min 28 (if k3 (- chunk-cap 2) chunk-cap)))))
     ;; (c - 1) = +2^4 - 2^6 + 2^10 + 2^32.
     ;; Forward subtracts m*(c-1): -2^4, +2^6, -2^10, -2^32.
     ;; Reverse adds     m*(c-1): +2^4, -2^6, +2^10, +2^32.
@@ -11355,22 +11463,24 @@
     ;; Pop m0..m3 and gates while target[0..3] is untouched!
     (lf-ar-pop-to! c ar 0))
   (unless inverse?
-    (lf-pay-rot! c k1 k2 k3 target #f)))
+    (lf-pay-rot! c k1 k2 k3 target #f)))))
 
 (define (lf-pay-tight-pm-fwd! c T-wv S-wv s0 s1 s2 k1 k2 k3 n p fw fk chunk-k add-cap fold-cap ultralow?)
   "Tight low-Q forward tick: 3 chunked add-halves + chunked cmod-barrel-pm."
   (lf-replay-add-halve-tight! c s0 S-wv T-wv p fw fk chunk-k add-cap fold-cap)
   (lf-replay-add-halve-tight! c s1 S-wv T-wv p fw fk chunk-k add-cap fold-cap)
   (lf-replay-add-halve-tight! c s2 S-wv T-wv p fw fk chunk-k add-cap fold-cap)
-  (if ultralow?
-      (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw chunk-k fold-cap #f)
-      (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw chunk-k fold-cap #f)))
+  (when k1
+    (if ultralow?
+        (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw chunk-k fold-cap #f)
+        (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw chunk-k fold-cap #f))))
 
 (define (lf-pay-tight-pm-rev! c T-wv S-wv s0 s1 s2 k1 k2 k3 n p fw fk chunk-k add-cap fold-cap ultralow?)
   "Tight low-Q reverse tick: chunked cmod-barrel-pm inverse + 3 chunked double-adds."
-  (if ultralow?
-      (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw chunk-k fold-cap #t)
-      (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw chunk-k fold-cap #t))
+  (when k1
+    (if ultralow?
+        (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw chunk-k fold-cap #t)
+        (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw chunk-k fold-cap #t)))
   (for-each
     (lambda (si)
       (w-x! c si)
@@ -11408,6 +11518,8 @@
     ((not *lf-n2-from*) R)
     ((integer? *lf-n2-from*)
      (if (and (> *lf-n2-from* ahead) (< *lf-n2-from* R)) *lf-n2-from* R))
+    ((and pm? (>= n 64) (>= emax 5) (>= R 125) (> (- R 17) ahead) (< *lf-target-q-cap* 1210) (lf-lowq-bit? 0))
+     (if (lf-lowq-bit? 5) (- R 11) (- R 17)))
     ((and pm? (>= n 64) (>= emax 5) (>= R 125) (> (- R 6) ahead))
      (- R 6))
     ((and pm? *lf-mixed-m3* (>= n 64) (>= emax 5) (>= R 115) (> (- R 3) ahead))
@@ -11564,19 +11676,19 @@
 (define (lf-tight-add-cap st)
   "Carry-chunk cap for 256-bit add inside tight-pm (only add-out + prev/next = 3 wires live!)."
   (let ((room (- (lf-room st) 3)))
-    (max 10 (min 128 room))))
+    (max 2 (min 128 room))))
 
 (define (lf-tight-fold-cap st)
-  "Carry-chunk cap for 57-bit fold inside tight-pm (5 flag wires + 6 scratch = 11 wires live!)."
-  (let ((room (- (lf-room st) 11)))
-    (max 8 (min 64 room))))
+  "Carry-chunk cap for 57-bit fold inside tight-pm (6 live flag wires in double-add, 5 in add-halve)."
+  (let ((room (- (lf-room st) 6)))
+    (max 2 (min 64 room))))
 
 (define (lf-fused-rail-cap st)
   "Compute carry cap for fused-pass rail adds so active qubits never exceed Q cap."
   (if (< (lf-n st) 64)
       999
       (let ((room (- (lf-room st) 5)))
-        (max 16 (min 256 room)))))
+        (max 4 (min 256 room)))))
 
 (define (lf-cond-mod-negate-chunked! c ctrl val p fw chunk-cap cmp-win)
   "Chunked pseudo-Mersenne conditional negate (~x - (f-1) on [0..fw)) using <= chunk-cap
@@ -11676,15 +11788,29 @@
           (vector-set! r0 i #f)
           (set-lf-active! st (- (lf-active st) 1)))
         (loop (+ i 1))))
-    r0-tags))
+    (let ((vf-saved (lf-vfree st))
+          (do-vf?   (and (< *lf-target-q-cap* 1210) (lf-lowq-bit? 3))))
+      (when (and do-vf? (pair? vf-saved))
+        (for-each (lambda (w)
+                    (set! *lf-loan-pool* (cons w *lf-loan-pool*))
+                    (set! *lf-loan-orig* (cons w *lf-loan-orig*)))
+                  vf-saved)
+        (set-lf-vfree! st '())
+        (set-lf-active! st (- (lf-active st) (length vf-saved))))
+      (cons r0-tags (if do-vf? vf-saved '())))))
 
-(define (lf-restore-terminal-both! c st r0-tags)
+(define (lf-restore-terminal-both! c st tags-pair)
   "Exact inverse of lf-loan-terminal-both!."
   (when (not (= (length *lf-loan-pool*) (length *lf-loan-orig*)))
     (error "lf-restore-terminal-both!: leaked loaned R[0] wires"
            (list (length *lf-loan-pool*) (length *lf-loan-orig*))))
   (set! *lf-loan-pool* '())
   (set! *lf-loan-orig* '())
+  (let ((r0-tags  (car tags-pair))
+        (vf-saved (cdr tags-pair)))
+    (when (pair? vf-saved)
+      (set-lf-vfree! st vf-saved)
+      (set-lf-active! st (+ (lf-active st) (length vf-saved))))
   (let* ((r0  (lf-r0 st))
          (w0  (lf-w0 st))
          (sg0 (vector-ref r0 (- w0 1))))
@@ -11696,7 +11822,7 @@
           (vector-set! r0 i w)
           (set-lf-active! st (+ (lf-active st) 1))))
       r0-tags))
-  (lf-restore-terminal-r1! c st))
+  (lf-restore-terminal-r1! c st)))
 
 (define (lf-endpoint! c st P0 P1 p direction mode . opt-args)
   "At terminal state R[0], R[1] in {+1, -1}:
@@ -11716,8 +11842,8 @@
          (fw        (if (and (= n 256) (= (- (- (pp-pow2 n) p) 1) (+ (pp-pow2 32) 976)))
                         54
                         (min n *lf-fold-window*)))
-         (ecap      (min fw (max 12 (- (lf-room st) 2))))
-         (ecmp      (min *lf-chunk-compare* (max 16 (- (lf-room st) 2)))))
+         (ecap      (min fw (max 4 (- (lf-room st) 2))))
+         (ecmp      (min *lf-chunk-compare* (max 4 (- (lf-room st) 2)))))
     (unless loaned? (lf-loan-terminal-r1! c st))
     (cond
       ((and (eq? direction 'div) div-phrot pm?)
@@ -12429,9 +12555,10 @@
                  (bcap (max 8 (min (- fw 4) (- (lf-room st) 17)))))
              (when s0 (lf-replay-add-halve-tight! c s0 S-wv T-wv p fw fk ck acap fcap))
              (lf-replay-add-halve-tight! c s2 S-wv T-wv p fw fk ck acap fcap)
-             (if (and (not k3) (>= (lf-room st) 25))
-                 (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw ck bcap #f)
-                 (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw ck fcap #f)))))
+             (when k1
+               (if (and (not k3) (>= (lf-room st) 25))
+                   (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw ck bcap #f)
+                   (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw ck fcap #f))))))
       ((not pm?)
        (lf-pay-exact-fwd! c T-rg S-rg T-wv S-wv s0 s1 s2 k1 k2 k3 n p))
       (else
@@ -12439,9 +12566,10 @@
               (secp? (and (= n 256) (= (- (expt 2 256) p) (+ (expt 2 32) 977))))
               (tier  (if secp?
                          (cond
+                           ((not k1)                                     'tight-pm)
                            ((and (= t 0) (not k3) (>= rm 100))           'p3-t0-one)
                            ((and (>= rm (if k3 31 30)) (>= rm (+ 9 fk))) 'y15-open)
-                           ((>= rm 27)                                   'y15-ultra-micro)
+                           ((>= rm 31)                                   'y15-ultra-micro)
                            (else                                         'tight-pm))
                          (lf-pay-tier st #f))))
          (cond
@@ -12550,9 +12678,10 @@
            (let ((acap (lf-tight-add-cap st))
                  (fcap (lf-tight-fold-cap st))
                  (bcap (max 8 (min (- fw 4) (- (lf-room st) 17)))))
-             (if (and (not k3) (>= (lf-room st) 25))
-                 (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw ck bcap #t)
-                 (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw ck fcap #t))
+             (when k1
+               (if (and (not k3) (>= (lf-room st) 25))
+                   (lf-cmod-barrel-pm!       c k1 k2 k3 T-wv n p fw ck bcap #t)
+                   (lf-cmod-barrel-ultralow! c k1 k2 k3 T-wv n p fw ck fcap #t)))
              (w-x! c s2)
              (lf-replay-double-add-tight! c s2 S-wv T-wv p fw fk ck acap fcap)
              (w-x! c s2)
@@ -12568,13 +12697,14 @@
        (let* ((rm      (lf-room st))
               (secp?   (and (= n 256) (= (- (expt 2 256) p) (+ (expt 2 32) 977))))
               (tier    (cond
+                         ((not k1) 'tight-pm)
                          ((= t 0) (if (and secp? (not k3) (>= rm 100)) 'p3-t0-one
                                       (if (and secp? (>= rm 74)) 'rev-direct-open 'tight-pm)))
                          ((and secp? (>= rm *lf-w2-min-rm*)) 'y15-open)
                          ((and (not secp?) (>= rm 96)) 'y15-open)
                          ((and secp? (>= rm 29)) 'rev-direct-open)
-                         ((and secp? (>= rm 27)) 'rev-direct-split2)
-                         ((and secp? (< rm 27))  'tight-pm)
+                         ((and secp? (>= rm 29)) 'rev-direct-split2)
+                         ((and secp? (< rm 29))  'tight-pm)
                          (else (lf-pay-tier st #t)))))
          (cond
            ((eq? tier 'p3-t0-one)
@@ -12908,7 +13038,8 @@
                    (lf-phase-leave!)
                    (let ((loan-tags  (lf-loan-terminal-both! c st))
                          (div-phrot? (and (pp-streaming? c) pm?
-                                          (not (lf-a2-tick? (- R 1) R emax)))))
+                                          (not (lf-a2-tick? (- R 1) R emax))
+                                          (not (lf-nostrip-tick? (- R 1) R n emax)))))
                      (lf-phase-enter! "lf-fwd-pay-tail")
                      (let ((ip-open (make-hash-table)))
                        (let loop-pt ((t n2))
@@ -12927,8 +13058,8 @@
                                     (s1     (if (vector-ref tv 1) (car (vector-ref tv 1)) #f))
                                     (sf2    (if (and (> (vector-length tv) 5) (vector-ref tv 5)) (car (vector-ref tv 5)) #f))
                                     (s2     (car (vector-ref tv 2)))
-                                    (k1     (car (vector-ref tv 3)))
-                                    (k2-raw (car (vector-ref tv 4)))
+                                    (k1     (if (vector-ref tv 3) (car (vector-ref tv 3)) #f))
+                                    (k2-raw (if (vector-ref tv 4) (car (vector-ref tv 4)) #f))
                                     (k3     (if ip-k2? (car (hash-table-ref (lf-rec-ht st) t)) #f))
                                     (k2     (if ip-k2? (hash-table-ref (lf-cell-ht st) t) k2-raw))
                                     (ti     (remainder t 2))
@@ -13026,8 +13157,8 @@
                                     (s1     (if (vector-ref tv 1) (car (vector-ref tv 1)) #f))
                                     (sf2    (if (and (> (vector-length tv) 5) (vector-ref tv 5)) (car (vector-ref tv 5)) #f))
                                     (s2     (car (vector-ref tv 2)))
-                                    (k1     (car (vector-ref tv 3)))
-                                    (k2-raw (car (vector-ref tv 4)))
+                                    (k1     (if (vector-ref tv 3) (car (vector-ref tv 3)) #f))
+                                    (k2-raw (if (vector-ref tv 4) (car (vector-ref tv 4)) #f))
                                     (k3     (if ip-k2? (car (hash-table-ref (lf-rec-ht st) t)) #f))
                                     (k2     (if ip-k2? (hash-table-ref (lf-cell-ht st) t) k2-raw))
                                     (ti     (remainder t 2))
