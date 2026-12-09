@@ -12441,7 +12441,7 @@
                          (cond
                            ((and (= t 0) (not k3) (>= rm 100))           'p3-t0-one)
                            ((and (>= rm (if k3 31 30)) (>= rm (+ 9 fk))) 'y15-open)
-                           ((>= rm 27)                                   'y15-ultra-micro)
+                           ((>= rm 31)                                   'y15-ultra-micro)
                            (else                                         'tight-pm))
                          (lf-pay-tier st #f))))
          (cond
@@ -12573,8 +12573,8 @@
                          ((and secp? (>= rm *lf-w2-min-rm*)) 'y15-open)
                          ((and (not secp?) (>= rm 96)) 'y15-open)
                          ((and secp? (>= rm 29)) 'rev-direct-open)
-                         ((and secp? (>= rm 27)) 'rev-direct-split2)
-                         ((and secp? (< rm 27))  'tight-pm)
+                         ((and secp? (>= rm 29)) 'rev-direct-split2)
+                         ((and secp? (< rm 29))  'tight-pm)
                          (else (lf-pay-tier st #t)))))
          (cond
            ((eq? tier 'p3-t0-one)
