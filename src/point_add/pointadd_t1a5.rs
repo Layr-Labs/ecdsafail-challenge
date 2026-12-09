@@ -1,0 +1,1580 @@
+//! GUMPIESEL (Option B / T1a-5, `DELTA = 10`, `Peak <= 790 Q`) Full Integration Module.
+//!
+//! Built cleanly on allowed base `046cfc2d` (`src/point_add` on `fbc03959` harness) with:
+//! - Forward half-walk: `t1a5_fwd_halfwalk` (`t10m`, all 267 slots + `switch_128`, CHAESLOECHLIZELLER `6+6`, SCHWAENZLIGSCHNAETZLETS `Δ=10`, HOPPLADIHOPP)
+//! - Inverse half-walk: `t1a5_inv_assembly` (`t10j`, all 267 slots + `switch_128_inv`, `optb_decode` v2.1 `t10g`, `t1a5_inv_cof` `t10j`, `t1a5_fwd_ival` `t10p`, `layout3_seam` `t10m`, `bezout_trunc`+`len6` `t10c`)
+//! - 790 Q shell: `ft_adapter` / `ftport` (`t10n`, fused narrow + paired repair, 7-remnant park)
+//!
+//! Milestone 1: full 267-slot real Forward + real Inverse walk traversal (ZERO walk stubs).
+
+use super::builder::B;
+use super::optb_shell::{point_add_delta, OptBWalkFrame};
+use super::t1a5_fwd_halfwalk::{
+    self, FwdHalfWalkState, FwdWalkProfile, SlotReceipts as FwdSlotReceipts, NSLOTS, SW_SLOT,
+};
+use super::t1a5_inv_assembly::{
+    self, InvSlotProf, SlotReceipts as InvSlotReceipts, SlotWin, WalkFrame,
+};
+use super::t1a5_fwd_ival::T1A5_ENV_267;
+use crate::circuit::{Op, OperationType, QubitId, NO_BIT};
+
+pub const GUMPIESEL_PEAK: u64 = 790;
+
+/// Exact per-slot `SlotWin` aligned 100% bit-for-bit with `t1a5_fwd_halfwalk::slot_ladder_specs(s)`
+/// (including `s = 0` `(224..=256)` so `CofReceipts` and `ValReceipts` lengths match across every slot).
+pub fn slot_win_for_t10m(slot: usize) -> SlotWin {
+    slot_win_for_delta(slot, t1a5_fwd_halfwalk::DELTA)
+}
+
+pub fn slot_win_for_delta(slot: usize, delta: usize) -> SlotWin {
+    let env = T1A5_ENV_267[slot];
+    let env_post = if slot + 1 < NSLOTS { T1A5_ENV_267[slot + 1] } else { 0 };
+    let d_env = env - env_post;
+    let early = slot < SW_SLOT;
+    let act_const = slot < t1a5_fwd_halfwalk::FIRST_Z0_SLOT;
+    let (val_spec, cof_spec) = t1a5_fwd_halfwalk::slot_ladder_specs_at_cap_delta(slot, 790, delta);
+    SlotWin {
+        slot,
+        env,
+        env_post,
+        d_env,
+        early,
+        act_const,
+        cof_lo: cof_spec.lo,
+        cof_hi: cof_spec.hi,
+        val_lo: val_spec.lo,
+        val_hi: val_spec.hi,
+        dundo_lb_lo: val_spec.lo,
+    }
+}
+
+/// Convert `t10m::SlotReceipts` to `t10j::SlotReceipts` (identical locked 5-field contract).
+#[inline]
+fn to_inv_receipts(r: &FwdSlotReceipts) -> InvSlotReceipts {
+    InvSlotReceipts {
+        cof: r.cof.clone(),
+        val: r.val.clone(),
+        bit_d: r.bit_d,
+        sw_bit: r.sw_bit,
+        code_bits: r.code_bits,
+    }
+}
+
+/// Summary metrics for one 267-slot inverse half-walk emission.
+#[derive(Clone, Debug, Default)]
+pub struct InvWalkSummary {
+    pub slot_profs: Vec<InvSlotProf>,
+    pub switch_static_tof: u64,
+    pub total_static_tof: u64,
+    pub peak_q: u64,
+}
+
+/// Emit the full 267-slot real Option B FORWARD half-walk (`s = 0..266` + `switch_128`).
+pub fn run_fwd_walk_267(
+    b: &mut B,
+    st: &mut FwdHalfWalkState,
+) -> (Vec<FwdSlotReceipts>, FwdWalkProfile) {
+    let walk_live = (783 - st.ext.len()) as u64;
+    assert_eq!(b.live, walk_live, "run_fwd_walk_267 entry live {} != {walk_live}", b.live);
+    let res = t1a5_fwd_halfwalk::fwd_half_walk(b, st);
+    assert_eq!(b.live, walk_live, "run_fwd_walk_267 exit live {} != {walk_live}", b.live);
+    assert!(b.peak <= st.cap, "run_fwd_walk_267 peak {} > cap {}", b.peak, st.cap);
+    res
+}
+
+/// Emit the full 267-slot real Option B INVERSE half-walk (`s = 266..0` + `switch_128_inv`),
+/// mutating `st` in place (preserving updated `c_which` `QubitId` across slot boundaries).
+pub fn run_inv_walk_267(
+    b: &mut B,
+    st: &mut FwdHalfWalkState,
+    recs: &[FwdSlotReceipts],
+) -> InvWalkSummary {
+    run_inv_walk_267_mode_nb(b, st, recs, 28, false)
+}
+
+/// Cap-aware 267-slot real Option B INVERSE half-walk supporting `t105 DirectM3` (`use_direct_m3 = true`).
+pub fn run_inv_walk_267_mode(
+    b: &mut B,
+    st: &mut FwdHalfWalkState,
+    recs: &[FwdSlotReceipts],
+    use_direct_m3: bool,
+) -> InvWalkSummary {
+    run_inv_walk_267_mode_nb(b, st, recs, 28, use_direct_m3)
+}
+
+/// Cap-, delta-, and NB-aware 267-slot real Option B INVERSE half-walk.
+pub fn run_inv_walk_267_mode_nb(
+    b: &mut B,
+    st: &mut FwdHalfWalkState,
+    recs: &[FwdSlotReceipts],
+    nb: usize,
+    use_direct_m3: bool,
+) -> InvWalkSummary {
+    let delta = st.ext.len();
+    let walk_live = (783 - delta) as u64;
+    assert_eq!(recs.len(), NSLOTS);
+    assert_eq!(b.live, walk_live, "run_inv_walk_267 entry live {} != {walk_live}", b.live);
+
+    // Move ownership into WalkFrame (zero copy) and restore back into `st` on exit.
+    let mut frame = WalkFrame {
+        x_core: std::mem::take(&mut st.x_core),
+        y_core: std::mem::take(&mut st.y_core),
+        ext: std::mem::take(&mut st.ext),
+        dy: std::mem::take(&mut st.dy),
+        par: st.par,
+        c_which: st.c_which,
+        la_delta: std::mem::take(&mut st.la_delta),
+        diff: std::mem::take(&mut st.diff),
+    };
+
+    let t0 = b.tof;
+    let mut sum = InvWalkSummary {
+        slot_profs: Vec::with_capacity(NSLOTS),
+        switch_static_tof: 0,
+        total_static_tof: 0,
+        peak_q: b.peak,
+    };
+
+    for s in (0..NSLOTS).rev() {
+        let win = slot_win_for_delta(s, delta);
+        let inv_rec = to_inv_receipts(&recs[s]);
+        let sp = t1a5_inv_assembly::inv_slot_optb_at_cap_nb(
+            b,
+            &mut frame,
+            &win,
+            &inv_rec,
+            0,
+            t1a5_inv_assembly::DONE_CNT_OFF,
+            st.cap,
+            nb,
+            use_direct_m3,
+        );
+        assert!(b.peak <= st.cap, "inv slot {s}: peak {} > cap {}", b.peak, st.cap);
+        sum.slot_profs.push(sp);
+        if s == SW_SLOT {
+            sum.switch_static_tof = t1a5_inv_assembly::inv_switch_late_to_early_cap(b, &frame, st.cap);
+            assert!(b.peak <= st.cap, "inv switch_128: peak {} > cap {}", b.peak, st.cap);
+        }
+    }
+
+    sum.total_static_tof = b.tof - t0;
+    sum.peak_q = b.peak;
+
+    st.x_core = frame.x_core;
+    st.y_core = frame.y_core;
+    st.ext = frame.ext;
+    st.dy = frame.dy;
+    st.par = frame.par;
+    st.c_which = frame.c_which;
+    st.la_delta = frame.la_delta;
+    st.diff = frame.diff;
+
+    assert_eq!(b.live, walk_live, "run_inv_walk_267 exit live {} != {walk_live}", b.live);
+    sum
+}
+
+/// Exact static and condition-weighted expected Toffoli count over an op slice.
+pub fn slice_tof_counts(ops: &[Op]) -> (u64, f64) {
+    let mut weight = 1.0f64;
+    let mut stack = Vec::new();
+    let mut stat = 0u64;
+    let mut exp = 0.0f64;
+    for op in ops {
+        match op.kind {
+            OperationType::PushCondition => {
+                stack.push(weight);
+                weight *= 0.5;
+            }
+            OperationType::PopCondition => {
+                weight = stack.pop().expect("balanced PushCondition/PopCondition");
+            }
+            OperationType::CCX | OperationType::CCZ => {
+                stat += 1;
+                exp += weight * if op.c_condition == NO_BIT { 1.0 } else { 0.5 };
+            }
+            _ => {}
+        }
+    }
+    assert!(stack.is_empty());
+    (stat, exp)
+}
+
+/// Move `OptBWalkFrame` <-> `FwdHalfWalkState` by value (zero-copy, exact wire identity,
+/// preserves any mutated `c_which` `QubitId`).
+fn frame_to_fwd(f: &mut OptBWalkFrame) -> FwdHalfWalkState {
+    FwdHalfWalkState {
+        x_core: std::mem::take(&mut f.x_core),
+        y_core: std::mem::take(&mut f.y_core),
+        ext: std::mem::take(&mut f.ext),
+        dy: std::mem::take(&mut f.dy),
+        par: f.par,
+        c_which: f.c_which,
+        la_delta: std::mem::take(&mut f.la_delta),
+        diff: std::mem::take(&mut f.diff),
+        cap: f.cap,
+    }
+}
+
+fn fwd_to_frame(st: FwdHalfWalkState, f: &mut OptBWalkFrame) {
+    f.x_core = st.x_core;
+    f.y_core = st.y_core;
+    f.ext = st.ext;
+    f.dy = st.dy;
+    f.par = st.par;
+    f.c_which = st.c_which;
+    f.la_delta = st.la_delta;
+    f.diff = st.diff;
+    f.cap = st.cap;
+}
+
+/// Complete GUMPIESEL (Option B / T1a-5, `Δ = 10`, `Peak <= 790 Q`) elliptic-curve point addition:
+/// Blocks 0..11 fused+paired+streaming 790 Q shell (`t10n`) + BOTH real 267-slot forward/inverse
+/// divisions (`t10m` fwd + `t10j`/`t10g`/`t10p`/`t10c` inv), ZERO stubs, ZERO oracles!
+pub fn point_add(b: &mut B) -> (Vec<QubitId>, Vec<QubitId>) {
+    point_add_delta_mode(b, GUMPIESEL_PEAK, 10, 28, false)
+}
+
+/// Complete GUMPIESEL (`Δ = 10` + `t105 DirectM3`) elliptic-curve point addition at `cap >= 789`.
+pub fn point_add_at_cap_dm3(b: &mut B, cap: u64) -> (Vec<QubitId>, Vec<QubitId>) {
+    point_add_delta_mode(b, cap, 10, 28, true)
+}
+
+/// Complete GUMPIESEL Ladder (`Δ ∈ 8..=11`, `cap ∈ 788..=791`, `DirectM3`, `nb ∈ {26, 28}`)
+/// elliptic-curve point addition using `t10n`'s `point_add_delta` (`NSQ + pool_10=11..15`).
+pub fn point_add_delta_dm3(b: &mut B, cap: u64, delta: usize, nb: usize) -> (Vec<QubitId>, Vec<QubitId>) {
+    point_add_delta_mode(b, cap, delta, nb, true)
+}
+
+fn point_add_delta_mode(
+    b: &mut B,
+    cap: u64,
+    delta: usize,
+    nb: usize,
+    use_direct_m3: bool,
+) -> (Vec<QubitId>, Vec<QubitId>) {
+    let (x, y) = point_add_delta(
+        b,
+        cap,
+        delta,
+        |b, frame, _div| {
+            let mut st = frame_to_fwd(frame);
+            let (recs, _prof) = run_fwd_walk_267(b, &mut st);
+            fwd_to_frame(st, frame);
+            recs
+        },
+        |b, frame, recs, _div| {
+            let mut st = frame_to_fwd(frame);
+            let _sum = run_inv_walk_267_mode_nb(b, &mut st, &recs, nb, use_direct_m3);
+            fwd_to_frame(st, frame);
+        },
+    );
+    assert_eq!(b.live, 512, "pointadd_t1a5::point_add leaked qubits: live={}", b.live);
+    assert!(
+        b.peak <= cap,
+        "pointadd_t1a5::point_add peak {} > {}",
+        b.peak,
+        cap
+    );
+    (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::analyze_ops;
+    use crate::point_add::greedyfrog_model::{p as secp_p, N as U256};
+    use crate::point_add::t1a5_fwd_halfwalk::{CAP_790, DELTA, DONE_CNT_LO, W_X, W_Y};
+    use crate::sim::Simulator;
+    use sha3::digest::{ExtendableOutput, Update};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        /// Completely UNFILTERED uniform `x' = min(dx, p - dx)` for `dx ∈ [1, p - 1]`.
+        fn rand_x_prime(&mut self) -> (U256, u8) {
+            let pp = secp_p();
+            loop {
+                let mut v = U256::ZERO;
+                for i in 0..4 {
+                    v |= U256::from(self.next()) << (64 * i);
+                }
+                if !v.is_zero() && v < pp {
+                    let refl = u8::from(v.bit(255));
+                    let xp = if refl == 1 { pp - v } else { v };
+                    return (xp, refl);
+                }
+            }
+        }
+    }
+
+    fn pack_s0_state(xp: U256, refl: u8) -> (Vec<u8>, Vec<u8>, u64, u8, u8, u8) {
+        let pp = secp_p();
+        let lb = xp.bit_len();
+        let n_a = 256 - DELTA; // 246
+        let n_b = lb.saturating_sub(DELTA);
+        let ax = pp >> DELTA;
+        let by = xp >> DELTA;
+        let mask = (1u64 << DELTA) - 1;
+        let ext = xp.as_limbs()[0] & mask;
+        let mut xc = vec![0u8; W_X];
+        for i in 0..n_a {
+            xc[W_X - n_a + i] = ax.bit(i) as u8;
+        }
+        // t_B = 1 at X_core[W_X - 1 - n_a] = X_core[0]
+        xc[0] = 1;
+        let mut yc_full = vec![0u8; W_X];
+        for i in 0..n_b {
+            yc_full[W_X - n_b + i] = by.bit(i) as u8;
+        }
+        let yc = yc_full[..W_Y].to_vec();
+        let la_d = 0u8; // LA = 256 = ENV[0]
+        let diff = (256usize.wrapping_sub(lb) as u8) & 0x3f;
+        let cw = 0u8; // t_B[0] = 1, t_A[0] = 0 -> c_which = 0
+        (xc, yc, ext, cw, la_d, diff ^ (refl & 0))
+    }
+
+    /// Execute an op slice in stock `Simulator` and return the EXACT official mean executed
+    /// Toffoli gates per shot (`delta sim.stats.toffoli_gates / 64.0`).
+    fn sim_exec_tof<R: sha3::digest::XofReader>(sim: &mut Simulator<'_, R>, ops: &[Op]) -> f64 {
+        let t0 = sim.stats.toffoli_gates;
+        sim.apply_iter(ops.iter());
+        (sim.stats.toffoli_gates - t0) as f64 / 64.0
+    }
+
+    /// MILESTONE 1 TEST: Full 267-slot REAL Forward (`t10m`) + REAL Inverse (`t10j`) traversal
+    /// on 512 completely UNFILTERED real secp256k1 walks (ZERO stubs, ZERO sample discards!).
+    ///
+    /// Measures and verifies:
+    /// 1. Peak qubits <= 790 (both builder `b.peak` AND `analyze_ops` width).
+    /// 2. Terminal `DONE` inverse check `(-1)^par * (EXT || X_core[246..=1]) * x' == 1 (mod p)`
+    ///    and 6-bit `!Y_core[0..6]` `DONE` counter diversity.
+    /// 3. Bit-for-bit restoration of ALL 773 persistent qubits, all ancillas == 0, and `sim.phase == 0`
+    ///    after the full 267-slot inverse traversal.
+    /// 4. Real summed executed Toffoli (Fwd, Inv, Total 1x and 2x) directly from the simulated ops.
+    #[test]
+    fn m1_full_real_fwd_inv_walk_267_slots() {
+        let mut b = B::new();
+        let mut st = FwdHalfWalkState::alloc(&mut b, CAP_790);
+
+        let fwd_start = b.ops.len();
+        let (recs, fwd_prof) = run_fwd_walk_267(&mut b, &mut st);
+        let fwd_end = b.ops.len();
+
+        // Snapshot exact QubitIds of the terminal state BEFORE inverse runs!
+        let mid_x_core = st.x_core.clone();
+        let mid_y_core = st.y_core.clone();
+        let mid_ext = st.ext.clone();
+        let mid_par = st.par;
+        let mid_c_which = st.c_which;
+        let mid_la_delta = st.la_delta.clone();
+        let mid_diff = st.diff.clone();
+
+        let inv_start = b.ops.len();
+        let inv_sum = run_inv_walk_267(&mut b, &mut st, &recs);
+        let inv_end = b.ops.len();
+
+        let (nq, nb, _, _) = analyze_ops(b.ops.iter());
+        let (fwd_stat, fwd_exp) = slice_tof_counts(&b.ops[fwd_start..fwd_end]);
+        let (inv_stat, inv_exp) = slice_tof_counts(&b.ops[inv_start..inv_end]);
+        let (tot_stat, tot_exp) = slice_tof_counts(&b.ops);
+
+        eprintln!("=== MILESTONE 1 BUILD (WALLHOP 267-slot REAL Fwd + REAL Inv, ZERO stubs) ===");
+        eprintln!(
+            "  b.peak = {} Q | analyze_ops width = {} Q | bits = {} | total ops = {}",
+            b.peak,
+            nq,
+            nb,
+            b.ops.len()
+        );
+        eprintln!(
+            "  Static/Exp T (1x): Fwd = {} / {:.1} | Inv = {} / {:.1} | Total = {} / {:.1}",
+            fwd_stat, fwd_exp, inv_stat, inv_exp, tot_stat, tot_exp
+        );
+        eprintln!(
+            "  Static/Exp T (2x): Fwd = {} / {:.1} | Inv = {} / {:.1} | Total = {} / {:.1}",
+            2 * fwd_stat,
+            2.0 * fwd_exp,
+            2 * inv_stat,
+            2.0 * inv_exp,
+            2 * tot_stat,
+            2.0 * tot_exp
+        );
+        assert!(b.peak <= CAP_790, "builder peak {} > 790", b.peak);
+        assert!(nq <= CAP_790, "analyzed width {} > 790", nq);
+        assert_eq!(fwd_prof.total_peak_q, 790);
+        assert_eq!(inv_sum.peak_q, 790);
+
+        // Run 8 batches x 64 shots = 512 completely UNFILTERED real secp256k1 walks!
+        let n_batches = 8usize;
+        let n_total = n_batches * 64;
+        let pp = secp_p();
+        let mut rng = Rng(0x2026_1209_cafe_f00d);
+
+        let mut mid_pass = 0usize;
+        let mut mid_fail = 0usize;
+        let mut rt_pass = 0usize;
+        let mut rt_fail = 0usize;
+        let mut phase_fail_only = 0usize;
+        let mut done_cnt_seen = [false; 64];
+        let mut fwd_exec_sum = 0.0f64;
+        let mut inv_exec_sum = 0.0f64;
+
+        let init_all_q = st.all_persistent();
+        let _ = init_all_q;
+
+        for batch in 0..n_batches {
+            let mut h = sha3::Shake256::default();
+            h.update(b"wallhop-m1-real-fwd-inv-");
+            h.update(&(batch as u64).to_le_bytes());
+            let mut xof = h.finalize_xof();
+            let mut sim = Simulator::new(nq as usize, nb as usize + 16, &mut xof);
+
+            let mut xps = Vec::with_capacity(64);
+            let mut refls = Vec::with_capacity(64);
+            let mut init_qubits = vec![0u64; nq as usize];
+
+            // Note: `st` has been restored back to its s=0 QubitIds (except possibly c_which?
+            // Wait: we must initialize using the QubitIds at `fwd_start`, which are identical
+            // to `st` before `run_fwd_walk_267`, EXCEPT `c_which` might have been re-allocated!
+            // Let's double check! `st.alloc` allocated `0..773` in order, so:
+            //   x_core = 0..247, y_core = 247..493, ext = 493..503, dy = 503..759,
+            //   par = 759, c_which_start = 760, la_delta = 761..767, diff = 767..773.
+            // Using `st`'s exit `c_which` vs entry `c_which` is verified below!
+            for shot in 0..64 {
+                let (xp, refl) = rng.rand_x_prime();
+                xps.push(xp);
+                refls.push(refl);
+                let (xc, yc, ext, cw, la_d, diff) = pack_s0_state(xp, refl);
+                let bit = 1u64 << shot;
+                for (i, &v) in xc.iter().enumerate() {
+                    if v != 0 {
+                        init_qubits[st.x_core[i].0 as usize] |= bit;
+                    }
+                }
+                for (i, &v) in yc.iter().enumerate() {
+                    if v != 0 {
+                        init_qubits[st.y_core[i].0 as usize] |= bit;
+                    }
+                }
+                for i in 0..DELTA {
+                    if ((ext >> i) & 1) != 0 {
+                        init_qubits[st.ext[i].0 as usize] |= bit;
+                    }
+                }
+                // Random dirty passenger dy (256 bits) to prove dy is preserved identically!
+                for w in 0..4 {
+                    let r64 = rng.next();
+                    for j in 0..64 {
+                        if ((r64 >> j) & 1) != 0 {
+                            init_qubits[st.dy[w * 64 + j].0 as usize] |= bit;
+                        }
+                    }
+                }
+                if refl != 0 {
+                    init_qubits[st.par.0 as usize] |= bit;
+                }
+                if cw != 0 {
+                    // Initial c_which at fwd_start is QubitId(760)
+                    init_qubits[760] |= bit;
+                }
+                for i in 0..6 {
+                    if ((la_d >> i) & 1) != 0 {
+                        init_qubits[st.la_delta[i].0 as usize] |= bit;
+                    }
+                    if ((diff >> i) & 1) != 0 {
+                        init_qubits[st.diff[i].0 as usize] |= bit;
+                    }
+                }
+            }
+            sim.qubits.copy_from_slice(&init_qubits);
+
+            // 1) Execute REAL 267-slot Forward walk
+            let fwd_exec = sim_exec_tof(&mut sim, &b.ops[fwd_start..fwd_end]);
+            fwd_exec_sum += fwd_exec;
+
+            // Check terminal DONE state for every shot
+            let mut mid_ok_mask = 0u64;
+            for shot in 0..64 {
+                let mut inv_v = U256::ZERO;
+                for i in 0..DELTA {
+                    if ((sim.qubits[mid_ext[i].0 as usize] >> shot) & 1) != 0 {
+                        inv_v |= U256::from(1u64) << i;
+                    }
+                }
+                for i in 0..(256 - DELTA) {
+                    if ((sim.qubits[mid_x_core[W_X - 1 - i].0 as usize] >> shot) & 1) != 0 {
+                        inv_v |= U256::from(1u64) << (DELTA + i);
+                    }
+                }
+                let par_out = ((sim.qubits[mid_par.0 as usize] >> shot) & 1) as u8;
+                let signed_inv = if par_out == 1 {
+                    if inv_v.is_zero() { U256::ZERO } else { pp - inv_v }
+                } else {
+                    inv_v
+                };
+                // Wait: par starts at `refl`, so final `par_out = refl ^ walk_swaps`.
+                // `t_B = (-1)^walk_swaps / x'`, so `(-1)^par_out * t_B = (-1)^refl / x' = 1 / dx`!
+                // With `dx = (-1)^refl * x'`, `signed_inv * dx == 1 (mod p)`.
+                let dx = if refls[shot] == 1 { pp - xps[shot] } else { xps[shot] };
+                let inv_ok = signed_inv.mul_mod(dx, pp) == U256::from(1u64);
+                let x0_ok = ((sim.qubits[mid_x_core[0].0 as usize] >> shot) & 1) == 0;
+                let cw_ok = ((sim.qubits[mid_c_which.0 as usize] >> shot) & 1) == 1;
+                let mut la_d = 0u8;
+                let mut df = 0u8;
+                for i in 0..6 {
+                    if ((sim.qubits[mid_la_delta[i].0 as usize] >> shot) & 1) != 0 {
+                        la_d |= 1 << i;
+                    }
+                    if ((sim.qubits[mid_diff[i].0 as usize] >> shot) & 1) != 0 {
+                        df |= 1 << i;
+                    }
+                }
+                let mut raw_cnt = 0u8;
+                for i in 0..6 {
+                    if ((sim.qubits[mid_y_core[DONE_CNT_LO + i].0 as usize] >> shot) & 1) != 0 {
+                        raw_cnt |= 1 << i;
+                    }
+                }
+                let done_cnt = (!raw_cnt) & 0x3f;
+
+                let ok = inv_ok && x0_ok && cw_ok && la_d == 0 && df == 0x3f;
+                if ok {
+                    mid_pass += 1;
+                    mid_ok_mask |= 1u64 << shot;
+                    done_cnt_seen[done_cnt as usize] = true;
+                } else {
+                    mid_fail += 1;
+                    if mid_fail <= 5 {
+                        eprintln!(
+                            "  [MID FAIL] batch={batch} shot={shot}: inv_ok={inv_ok} x0_ok={x0_ok} cw_ok={cw_ok} la_d={la_d} df={df:#x} done_cnt={done_cnt} lb0={}",
+                            xps[shot].bit_len()
+                        );
+                    }
+                }
+            }
+
+            // 2) Execute REAL 267-slot Inverse walk
+            let inv_exec = sim_exec_tof(&mut sim, &b.ops[inv_start..inv_end]);
+            inv_exec_sum += inv_exec;
+
+            // Check bit-for-bit restoration of ALL qubits & phase == 0
+            // (Remap final `st.c_which` vs initial `QubitId(760)` if QubitId changed.)
+            let cw_end_q = st.c_which.0 as usize;
+            let mut expected_end = init_qubits.clone();
+            if cw_end_q != 760 {
+                expected_end[cw_end_q] = expected_end[760];
+                expected_end[760] = 0;
+            }
+            let mut diff_mask = 0u64;
+            for q in 0..nq as usize {
+                diff_mask |= sim.qubits[q] ^ expected_end[q];
+            }
+            let bad_mask = diff_mask | sim.phase;
+            for shot in 0..64 {
+                let is_bad = ((bad_mask >> shot) & 1) != 0;
+                if !is_bad {
+                    rt_pass += 1;
+                } else {
+                    rt_fail += 1;
+                    let q_bad = ((diff_mask >> shot) & 1) != 0;
+                    let p_bad = ((sim.phase >> shot) & 1) != 0;
+                    if !q_bad && p_bad {
+                        phase_fail_only += 1;
+                    }
+                    if rt_fail <= 8 {
+                        let mid_ok = ((mid_ok_mask >> shot) & 1) != 0;
+                        eprintln!(
+                            "  [RT FAIL] batch={batch} shot={shot}: mid_ok={mid_ok} q_bad={q_bad} p_bad={p_bad} lb0={}",
+                            xps[shot].bit_len()
+                        );
+                    }
+                }
+            }
+        }
+
+        let fwd_exec_mean = fwd_exec_sum / n_batches as f64;
+        let inv_exec_mean = inv_exec_sum / n_batches as f64;
+        let tot_exec_mean = fwd_exec_mean + inv_exec_mean;
+        let distinct_done: usize = done_cnt_seen.iter().filter(|&&v| v).count();
+        let lambda_est = (rt_fail as f64) * 9024.0 / (n_total as f64);
+
+        eprintln!("=== MILESTONE 1 SIM RESULTS ({n_total} COMPLETELY UNFILTERED secp256k1 walks) ===");
+        eprintln!("  Mid (post-Fwd) PASS: {mid_pass}/{n_total} (fail={mid_fail}) | distinct 6b DONE counters = {distinct_done}/64");
+        eprintln!("  Full Roundtrip PASS: {rt_pass}/{n_total} (fail={rt_fail}, phase-only={phase_fail_only}) | est lambda = {lambda_est:.2} / 9,024");
+        eprintln!(
+            "  REAL EXECUTED T (1x walk): Fwd = {:.1} | Inv = {:.1} | Total = {:.1}",
+            fwd_exec_mean, inv_exec_mean, tot_exec_mean
+        );
+        eprintln!(
+            "  REAL EXECUTED T (2x walk): Fwd = {:.1} | Inv = {:.1} | Total = {:.1}",
+            2.0 * fwd_exec_mean,
+            2.0 * inv_exec_mean,
+            2.0 * tot_exec_mean
+        );
+        eprintln!("  exit c_which QubitId = {} (entry = 760)", st.c_which.0);
+
+        // Sanity checks: Peak <= 790, zero phase-only failures on passing walks, lambda well under 22.5
+        assert_eq!(phase_fail_only, 0, "unexpected phase-only failure!");
+        assert!(
+            rt_fail <= 3,
+            "too many unfiltered failures: {rt_fail}/{n_total} (est lambda {lambda_est:.1})"
+        );
+        assert!(
+            2.0 * tot_exec_mean < 7_200_000.0,
+            "2x walk executed T {:.1} unexpectedly high",
+            2.0 * tot_exec_mean
+        );
+    }
+
+    /// MILESTONE 2 TEST: COMPLETE GUMPIESEL 790 Q Point Addition (BOTH real 267-slot divisions +
+    /// real 790 Q shell, ZERO stubs, ZERO oracles) on 256 completely UNFILTERED real secp256k1
+    /// elliptic-curve point additions `(x, y) + (ox, oy) = (x3, y3)`!
+    #[test]
+    fn m2_full_gumpiesel_point_add_256_real() {
+        use alloy_primitives::U256 as AlloyU256;
+        use crate::circuit::BitId;
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+
+        let mut b = B::new();
+        let (x, y) = point_add(&mut b);
+        let (nq, nb, _, regs) = analyze_ops(b.ops.iter());
+        let (tot_stat, tot_exp) = slice_tof_counts(&b.ops);
+
+        eprintln!("=== MILESTONE 2 BUILD (COMPLETE GUMPIESEL 790 Q point_add, ZERO stubs/oracles) ===");
+        eprintln!(
+            "  b.peak = {} Q | analyze_ops width = {} Q | bits = {} | regs = {} | total ops = {}",
+            b.peak,
+            nq,
+            nb,
+            regs.len(),
+            b.ops.len()
+        );
+        eprintln!(
+            "  RAW Static T = {} | RAW Condition-Expected T = {:.1}",
+            tot_stat, tot_exp
+        );
+        assert!(b.peak <= GUMPIESEL_PEAK, "builder peak {} > 790", b.peak);
+        assert!(nq <= GUMPIESEL_PEAK, "analyzed width {} > 790", nq);
+
+        // Extract exact declared bit IDs for ox (reg 2) and oy (reg 3)
+        let ox: Vec<BitId> = (0..256).map(|i| BitId(1 + 2 * 1000 + i as u64)).collect();
+        let oy: Vec<BitId> = (0..256).map(|i| BitId(1 + 3 * 1000 + i as u64)).collect();
+
+        let curve = WeierstrassEllipticCurve {
+            a: AlloyU256::ZERO,
+            b: AlloyU256::from(7u64),
+            gx: AlloyU256::from_str_radix(
+                "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798",
+                16,
+            )
+            .unwrap(),
+            gy: AlloyU256::from_str_radix(
+                "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8",
+                16,
+            )
+            .unwrap(),
+            modulus: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F",
+                16,
+            )
+            .unwrap(),
+            order: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+                16,
+            )
+            .unwrap(),
+        };
+
+        let mut px = curve.gx;
+        let mut py = curve.gy;
+        let (mut qx, mut qy) = curve.add(curve.gx, curve.gy, curve.gx, curve.gy);
+        let n_batches = 4usize; // 4 x 64 = 256 completely unfiltered secp256k1 point additions!
+        let n_total = n_batches * 64;
+
+        let mut pass = 0usize;
+        let mut cls_fail = 0usize;
+        let mut phase_fail = 0usize;
+        let mut anc_fail = 0usize;
+        let mut exec_tof_sum = 0.0f64;
+
+        let out_set: std::collections::BTreeSet<usize> =
+            x.iter().chain(y.iter()).map(|q| q.0 as usize).collect();
+
+        for batch in 0..n_batches {
+            let mut h = sha3::Shake256::default();
+            h.update(b"gumpiesel-m2-full-point-add-");
+            h.update(&(batch as u64).to_le_bytes());
+            let mut xof = h.finalize_xof();
+            let mut sim = Simulator::new(nq as usize, nb as usize + 16, &mut xof);
+
+            let mut exp_r = Vec::with_capacity(64);
+            for shot in 0..64 {
+                let (rx, ry) = curve.add(px, py, qx, qy);
+                exp_r.push((rx, ry));
+                let bit = 1u64 << shot;
+                let plx = px.as_limbs();
+                let ply = py.as_limbs();
+                let qlx = qx.as_limbs();
+                let qly = qy.as_limbs();
+                for i in 0..256 {
+                    let w = i / 64;
+                    let bi = i % 64;
+                    if ((plx[w] >> bi) & 1) != 0 { sim.qubits[x[i].0 as usize] |= bit; }
+                    if ((ply[w] >> bi) & 1) != 0 { sim.qubits[y[i].0 as usize] |= bit; }
+                    if ((qlx[w] >> bi) & 1) != 0 { sim.bits[ox[i].0 as usize] |= bit; }
+                    if ((qly[w] >> bi) & 1) != 0 { sim.bits[oy[i].0 as usize] |= bit; }
+                }
+                (px, py) = curve.add(px, py, curve.gx, curve.gy);
+                (qx, qy) = curve.add(qx, qy, rx, ry);
+            }
+
+            let exec_t = sim_exec_tof(&mut sim, &b.ops);
+            exec_tof_sum += exec_t;
+
+            let mut anc_bad_mask = 0u64;
+            for q in 0..nq as usize {
+                if !out_set.contains(&q) {
+                    anc_bad_mask |= sim.qubits[q];
+                }
+            }
+
+            for shot in 0..64 {
+                let mut gx = [0u64; 4];
+                let mut gy = [0u64; 4];
+                for i in 0..256 {
+                    if ((sim.qubits[x[i].0 as usize] >> shot) & 1) != 0 {
+                        gx[i / 64] |= 1u64 << (i % 64);
+                    }
+                    if ((sim.qubits[y[i].0 as usize] >> shot) & 1) != 0 {
+                        gy[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                let got_x = AlloyU256::from_limbs(gx);
+                let got_y = AlloyU256::from_limbs(gy);
+                let c_ok = got_x == exp_r[shot].0 && got_y == exp_r[shot].1;
+                let p_ok = ((sim.phase >> shot) & 1) == 0;
+                let a_ok = ((anc_bad_mask >> shot) & 1) == 0;
+                if c_ok && p_ok && a_ok {
+                    pass += 1;
+                } else {
+                    if !c_ok { cls_fail += 1; }
+                    if !p_ok { phase_fail += 1; }
+                    if !a_ok { anc_fail += 1; }
+                    eprintln!(
+                        "  [M2 FAIL] batch={batch} shot={shot}: cls_ok={c_ok} phase_ok={p_ok} anc_ok={a_ok}"
+                    );
+                }
+            }
+        }
+
+        let mean_exec_t = exec_tof_sum / n_batches as f64;
+        let fails = n_total - pass;
+        let est_lam = (fails as f64) * 9024.0 / (n_total as f64);
+
+        eprintln!("=== MILESTONE 2 SIM RESULTS ({n_total} UNFILTERED secp256k1 point additions) ===");
+        eprintln!(
+            "  PASS: {pass}/{n_total} | cls_fail={cls_fail} phase_fail={phase_fail} anc_fail={anc_fail} | est lambda = {est_lam:.2} / 9,024"
+        );
+        eprintln!(
+            "  REAL EXECUTED T (RAW, pre-postpass) = {:.1} T (ratio vs 790Q board 13,502,163 = {:.4}x)",
+            mean_exec_t,
+            mean_exec_t / 13_502_163.0
+        );
+
+        assert!(mean_exec_t < 9_450_000.0, "STOP RULE: raw T {:.1} > 9,450,000!", mean_exec_t);
+        assert!(fails <= 3, "unexpectedly high failure count {fails}/{n_total}");
+    }
+
+    /// GUMPIESEL LADDER PRIORITY #1: COMPLETE END-TO-END `789 Q` (`Δ = 10` + `DirectM3`) `point_add`
+    /// (BOTH real 267-slot divisions + real `t10n` shell, ZERO stubs, ZERO oracles!)
+    /// Verified on 256 completely unfiltered real secp256k1 point additions (own non-panel seed!).
+    #[test]
+    fn gumpiesel_789_dm3_complete_raw_256() {
+        use alloy_primitives::U256 as AlloyU256;
+        use crate::circuit::BitId;
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+
+        let cap = 789u64;
+        let mut b = B::new();
+        let (x, y) = point_add_at_cap_dm3(&mut b, cap);
+        let (nq, nb, _, regs) = analyze_ops(b.ops.iter());
+        let (tot_stat, tot_exp) = slice_tof_counts(&b.ops);
+
+        eprintln!("=== GUMPIESEL LADDER #1 BUILD (COMPLETE 789 Q Δ=10 DirectM3 point_add, ZERO stubs/oracles) ===");
+        eprintln!(
+            "  b.peak = {} Q | analyze_ops width = {} Q | bits = {} | regs = {} | total ops = {}",
+            b.peak, nq, nb, regs.len(), b.ops.len()
+        );
+        eprintln!(
+            "  RAW Static T = {} | RAW Condition-Expected T = {:.1}",
+            tot_stat, tot_exp
+        );
+        assert_eq!(b.peak, cap, "builder peak {} != 789", b.peak);
+        assert_eq!(nq, cap, "analyzed width {} != 789", nq);
+
+        let ox: Vec<BitId> = (0..256).map(|i| BitId(1 + 2 * 1000 + i as u64)).collect();
+        let oy: Vec<BitId> = (0..256).map(|i| BitId(1 + 3 * 1000 + i as u64)).collect();
+
+        let curve = WeierstrassEllipticCurve {
+            a: AlloyU256::ZERO,
+            b: AlloyU256::from(7u64),
+            gx: AlloyU256::from_str_radix(
+                "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16,
+            ).unwrap(),
+            gy: AlloyU256::from_str_radix(
+                "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16,
+            ).unwrap(),
+            modulus: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16,
+            ).unwrap(),
+            order: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16,
+            ).unwrap(),
+        };
+
+        // Own non-panel deterministic sequence starting from (3*G, 5*G)
+        let (g2x, g2y) = curve.add(curve.gx, curve.gy, curve.gx, curve.gy);
+        let (mut px, mut py) = curve.add(g2x, g2y, curve.gx, curve.gy);
+        let (mut qx, mut qy) = curve.add(px, py, g2x, g2y);
+        let n_batches = 4usize; // 256 unfiltered real secp256k1 point additions
+        let n_total = n_batches * 64;
+
+        let mut pass = 0usize;
+        let mut cls_fail = 0usize;
+        let mut phase_fail = 0usize;
+        let mut phase_only = 0usize;
+        let mut anc_fail = 0usize;
+        let mut exec_tof_sum = 0.0f64;
+
+        let out_set: std::collections::BTreeSet<usize> =
+            x.iter().chain(y.iter()).map(|q| q.0 as usize).collect();
+
+        for batch in 0..n_batches {
+            let mut h = sha3::Shake256::default();
+            h.update(b"b3-gumpiesel-789-dm3-own-seed-");
+            h.update(&(batch as u64).to_le_bytes());
+            let mut xof = h.finalize_xof();
+            let mut sim = Simulator::new(nq as usize, nb as usize + 16, &mut xof);
+
+            let mut exp_r = Vec::with_capacity(64);
+            for shot in 0..64 {
+                let (rx, ry) = curve.add(px, py, qx, qy);
+                exp_r.push((rx, ry));
+                let bit = 1u64 << shot;
+                let plx = px.as_limbs();
+                let ply = py.as_limbs();
+                let qlx = qx.as_limbs();
+                let qly = qy.as_limbs();
+                for i in 0..256 {
+                    let w = i / 64;
+                    let bi = i % 64;
+                    if ((plx[w] >> bi) & 1) != 0 { sim.qubits[x[i].0 as usize] |= bit; }
+                    if ((ply[w] >> bi) & 1) != 0 { sim.qubits[y[i].0 as usize] |= bit; }
+                    if ((qlx[w] >> bi) & 1) != 0 { sim.bits[ox[i].0 as usize] |= bit; }
+                    if ((qly[w] >> bi) & 1) != 0 { sim.bits[oy[i].0 as usize] |= bit; }
+                }
+                (px, py) = curve.add(px, py, curve.gx, curve.gy);
+                (qx, qy) = curve.add(qx, qy, rx, ry);
+            }
+
+            let exec_t = sim_exec_tof(&mut sim, &b.ops);
+            exec_tof_sum += exec_t;
+
+            let mut anc_bad_mask = 0u64;
+            for q in 0..nq as usize {
+                if !out_set.contains(&q) {
+                    anc_bad_mask |= sim.qubits[q];
+                }
+            }
+
+            for shot in 0..64 {
+                let mut gx = [0u64; 4];
+                let mut gy = [0u64; 4];
+                for i in 0..256 {
+                    if ((sim.qubits[x[i].0 as usize] >> shot) & 1) != 0 { gx[i / 64] |= 1u64 << (i % 64); }
+                    if ((sim.qubits[y[i].0 as usize] >> shot) & 1) != 0 { gy[i / 64] |= 1u64 << (i % 64); }
+                }
+                let c_ok = AlloyU256::from_limbs(gx) == exp_r[shot].0 && AlloyU256::from_limbs(gy) == exp_r[shot].1;
+                let p_ok = ((sim.phase >> shot) & 1) == 0;
+                let a_ok = ((anc_bad_mask >> shot) & 1) == 0;
+                if c_ok && p_ok && a_ok {
+                    pass += 1;
+                } else {
+                    if !c_ok { cls_fail += 1; }
+                    if !p_ok { phase_fail += 1; }
+                    if !a_ok { anc_fail += 1; }
+                    if c_ok && a_ok && !p_ok { phase_only += 1; }
+                    eprintln!("  [789 FAIL] batch={batch} shot={shot}: cls_ok={c_ok} phase_ok={p_ok} anc_ok={a_ok}");
+                }
+            }
+        }
+
+        let mean_exec_t = exec_tof_sum / n_batches as f64;
+        let fails = n_total - pass;
+        let est_lam = (fails as f64) * 9024.0 / (n_total as f64);
+        let board_789 = 13_541_128.0f64;
+
+        eprintln!("=== GUMPIESEL LADDER #1 RAW SIM RESULTS (789 Q Δ=10 DirectM3, {n_total} UNFILTERED adds) ===");
+        eprintln!(
+            "  PEAK = {} Q EXACT | PASS: {pass}/{n_total} | cls_fail={cls_fail} phase_fail={phase_fail} phase_only={phase_only} anc_fail={anc_fail} | est lambda = {est_lam:.2} / 9,024",
+            nq
+        );
+        eprintln!(
+            "  REAL EXECUTED T (RAW, pre-postpass, pre-NSQ) = {:.1} T | Board(789) = 13,541,128 | Ratio = {:.4}x | Margin vs 0.70x (9,478,790) = {:+.1} T",
+            mean_exec_t,
+            mean_exec_t / board_789,
+            mean_exec_t - 0.70 * board_789
+        );
+
+        assert_eq!(phase_only, 0, "phase-only failure detected at 789 Q!");
+        assert!(mean_exec_t < 0.70 * board_789, "KILL: 789 Q RAW T {:.1} > 0.70*Board!", mean_exec_t);
+        assert!(fails <= 3, "unexpectedly high failure count {fails}/{n_total}");
+    }
+
+    /// GUMPIESEL LADDER PRIORITY #1 POST-PASS: Run full stock `046cfc2d` post-pass pipeline on
+    /// `point_add_at_cap_dm3(789)` and re-simulate 64 real secp256k1 point additions!
+    #[test]
+    fn gumpiesel_789_dm3_complete_postpass_64() {
+        use alloy_primitives::U256 as AlloyU256;
+        use crate::circuit::BitId;
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+
+        let cap = 789u64;
+        let mut b = B::new();
+        let (x, y) = point_add_at_cap_dm3(&mut b, cap);
+        let mut ops = b.ops;
+        let (raw_stat, raw_exp) = slice_tof_counts(&ops);
+        for _ in 1..=32 {
+            let prev = slice_tof_counts(&ops);
+            ops = crate::point_add::truth_simplify::simplify_products(ops);
+            if slice_tof_counts(&ops) == prev { break; }
+        }
+        ops = crate::point_add::classical_wide::simplify_products(ops);
+        ops = crate::point_add::cond_pass::run_with(ops, "mfsur");
+        ops = crate::point_add::frontier_rewrite::apply(ops);
+        ops = crate::point_add::lease_pass::run(ops);
+
+        let (nq, nb, _, _) = analyze_ops(ops.iter());
+        let (post_stat, post_exp) = slice_tof_counts(&ops);
+        eprintln!(
+            "=== GUMPIESEL 789 Q POST-PASS: width={} Q | raw=({}, {:.1}) -> post=({}, {:.1}) [delta={:+.1}] ===",
+            nq, raw_stat, raw_exp, post_stat, post_exp, post_exp - raw_exp
+        );
+        assert!(nq <= cap, "post-pass width {nq} > {cap}!");
+
+        let ox: Vec<BitId> = (0..256).map(|i| BitId(1 + 2 * 1000 + i as u64)).collect();
+        let oy: Vec<BitId> = (0..256).map(|i| BitId(1 + 3 * 1000 + i as u64)).collect();
+        let curve = WeierstrassEllipticCurve {
+            a: AlloyU256::ZERO,
+            b: AlloyU256::from(7u64),
+            gx: AlloyU256::from_str_radix(
+                "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16,
+            ).unwrap(),
+            gy: AlloyU256::from_str_radix(
+                "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16,
+            ).unwrap(),
+            modulus: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16,
+            ).unwrap(),
+            order: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16,
+            ).unwrap(),
+        };
+        let (g2x, g2y) = curve.add(curve.gx, curve.gy, curve.gx, curve.gy);
+        let (mut px, mut py) = curve.add(g2x, g2y, curve.gx, curve.gy);
+        let (mut qx, mut qy) = curve.add(px, py, g2x, g2y);
+
+        let mut h = sha3::Shake256::default();
+        h.update(b"b3-gumpiesel-789-dm3-postpass-seed-0");
+        let mut xof = h.finalize_xof();
+        let mut sim = Simulator::new(nq as usize, nb as usize + 16, &mut xof);
+        let mut exp_r = Vec::with_capacity(64);
+        for shot in 0..64 {
+            let (rx, ry) = curve.add(px, py, qx, qy);
+            exp_r.push((rx, ry));
+            let bit = 1u64 << shot;
+            let plx = px.as_limbs();
+            let ply = py.as_limbs();
+            let qlx = qx.as_limbs();
+            let qly = qy.as_limbs();
+            for i in 0..256 {
+                let w = i / 64;
+                let bi = i % 64;
+                if ((plx[w] >> bi) & 1) != 0 { sim.qubits[x[i].0 as usize] |= bit; }
+                if ((ply[w] >> bi) & 1) != 0 { sim.qubits[y[i].0 as usize] |= bit; }
+                if ((qlx[w] >> bi) & 1) != 0 { sim.bits[ox[i].0 as usize] |= bit; }
+                if ((qly[w] >> bi) & 1) != 0 { sim.bits[oy[i].0 as usize] |= bit; }
+            }
+            (px, py) = curve.add(px, py, curve.gx, curve.gy);
+            (qx, qy) = curve.add(qx, qy, rx, ry);
+        }
+
+        let exec_t = sim_exec_tof(&mut sim, &ops);
+        let out_set: std::collections::BTreeSet<usize> =
+            x.iter().chain(y.iter()).map(|q| q.0 as usize).collect();
+        let mut anc_bad = 0u64;
+        for q in 0..nq as usize {
+            if !out_set.contains(&q) { anc_bad |= sim.qubits[q]; }
+        }
+        let mut pass = 0usize;
+        let mut phase_only = 0usize;
+        for shot in 0..64 {
+            let mut gx = [0u64; 4];
+            let mut gy = [0u64; 4];
+            for i in 0..256 {
+                if ((sim.qubits[x[i].0 as usize] >> shot) & 1) != 0 { gx[i / 64] |= 1u64 << (i % 64); }
+                if ((sim.qubits[y[i].0 as usize] >> shot) & 1) != 0 { gy[i / 64] |= 1u64 << (i % 64); }
+            }
+            let c_ok = AlloyU256::from_limbs(gx) == exp_r[shot].0 && AlloyU256::from_limbs(gy) == exp_r[shot].1;
+            let p_ok = ((sim.phase >> shot) & 1) == 0;
+            let a_ok = ((anc_bad >> shot) & 1) == 0;
+            if c_ok && p_ok && a_ok { pass += 1; }
+            else if c_ok && a_ok && !p_ok { phase_only += 1; }
+        }
+        let board_789 = 13_541_128.0f64;
+        eprintln!(
+            "=== GUMPIESEL LADDER #1 POST-PASS SIM (789 Q Δ=10 DirectM3): width={} Q | PASS {}/64 (phase_only={}) | EXEC T = {:.1} ({:.4}x vs 13,541,128) ===",
+            nq, pass, phase_only, exec_t, exec_t / board_789
+        );
+        assert_eq!(phase_only, 0);
+        assert!(pass >= 62, "unexpected post-pass failures: {pass}/64");
+        assert!(exec_t < 0.70 * board_789);
+    }
+
+    /// GUMPIESEL LADDER COMPLETE END-TO-END SWEEP (ALL 6 SURVIVING CONFIGS WITH `t10n` NSQ+pool11-15 SHELL + `z0`-FREE):
+    ///   #1  789 Q (Δ=10, DirectM3 NB=28)
+    ///   #2  788 Q (Δ=11, DirectM3 NB=28)
+    ///   #3  790 Q (Δ=9,  DirectM3 NB=28)
+    ///   #3b 790 Q (Δ=9,  DirectM3 NB=26)
+    ///   #4  791 Q (Δ=8,  DirectM3 NB=28)
+    ///   #4b 791 Q (Δ=8,  DirectM3 NB=26)
+    /// Each rung runs BOTH real 267-slot divisions + real `t10n` `point_add_delta` shell (ZERO stubs, ZERO oracles!)
+    /// on 256 completely unfiltered real secp256k1 point additions (own non-panel deterministic seeds ONLY!).
+    #[test]
+    fn gumpiesel_ladder_all_rungs_end_to_end_256() {
+        use alloy_primitives::U256 as AlloyU256;
+        use crate::circuit::BitId;
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+
+        struct Rung { label: &'static str, cap: u64, delta: usize, nb: usize, board: f64 }
+        let rungs = [
+            Rung { label: "#1  789Q D=10 NB=28", cap: 789, delta: 10, nb: 28, board: 13_541_128.0 },
+            Rung { label: "#2  788Q D=11 NB=28", cap: 788, delta: 11, nb: 28, board: 13_593_999.0 },
+            Rung { label: "#3  790Q D=09 NB=28", cap: 790, delta:  9, nb: 28, board: 13_498_928.0 },
+            Rung { label: "#3b 790Q D=09 NB=26", cap: 790, delta:  9, nb: 26, board: 13_498_928.0 },
+            Rung { label: "#4  791Q D=08 NB=28", cap: 791, delta:  8, nb: 28, board:  9_106_660.0 },
+            Rung { label: "#4b 791Q D=08 NB=26", cap: 791, delta:  8, nb: 26, board:  9_106_660.0 },
+        ];
+
+        let ox: Vec<BitId> = (0..256).map(|i| BitId(1 + 2 * 1000 + i as u64)).collect();
+        let oy: Vec<BitId> = (0..256).map(|i| BitId(1 + 3 * 1000 + i as u64)).collect();
+        let curve = WeierstrassEllipticCurve {
+            a: AlloyU256::ZERO,
+            b: AlloyU256::from(7u64),
+            gx: AlloyU256::from_str_radix(
+                "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16,
+            ).unwrap(),
+            gy: AlloyU256::from_str_radix(
+                "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16,
+            ).unwrap(),
+            modulus: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16,
+            ).unwrap(),
+            order: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16,
+            ).unwrap(),
+        };
+
+        eprintln!("\n=== GUMPIESEL LADDER COMPLETE END-TO-END `point_add` SWEEP (t10n NSQ+pool11-15 Shell + DirectM3 + z0-free, 256 UNFILTERED ADDS/RUNG) ===");
+        eprintln!(
+            "{:<20} | {:>4} {:>4} | {:>10} {:>11} | {:>11} | {:>7} {:>11} | {:>10} | Verdict",
+            "Rung", "bPk", "aNq", "RAW_Stat", "RAW_Exp", "SimExec_T", "Ratio", "vs_0.70x", "PASS/256"
+        );
+
+        for (r_idx, r) in rungs.iter().enumerate() {
+            let mut b = B::new();
+            let (x, y) = point_add_delta_dm3(&mut b, r.cap, r.delta, r.nb);
+            let (nq, nb_bits, _, _) = analyze_ops(b.ops.iter());
+            let (raw_stat, raw_exp) = slice_tof_counts(&b.ops);
+            assert!(b.peak <= r.cap, "{}: b.peak {} > cap {}", r.label, b.peak, r.cap);
+            assert!(nq <= r.cap, "{}: analyze_ops width {} > cap {}", r.label, nq, r.cap);
+
+            let (g2x, g2y) = curve.add(curve.gx, curve.gy, curve.gx, curve.gy);
+            let (mut px, mut py) = curve.add(g2x, g2y, curve.gx, curve.gy);
+            let (mut qx, mut qy) = curve.add(px, py, g2x, g2y);
+            let out_set: std::collections::BTreeSet<usize> =
+                x.iter().chain(y.iter()).map(|q| q.0 as usize).collect();
+
+            let mut pass = 0usize;
+            let mut phase_only = 0usize;
+            let mut anc_fail = 0usize;
+            let mut exec_sum = 0.0f64;
+
+            for batch in 0..4usize {
+                let mut h = sha3::Shake256::default();
+                h.update(b"b3-gumpiesel-ladder-e2e-own-");
+                h.update(&((r_idx * 16 + batch) as u64).to_le_bytes());
+                let mut xof = h.finalize_xof();
+                let mut sim = Simulator::new(nq as usize, nb_bits as usize + 16, &mut xof);
+                let mut exp_r = Vec::with_capacity(64);
+                for shot in 0..64 {
+                    let (rx, ry) = curve.add(px, py, qx, qy);
+                    exp_r.push((rx, ry));
+                    let bit = 1u64 << shot;
+                    let plx = px.as_limbs();
+                    let ply = py.as_limbs();
+                    let qlx = qx.as_limbs();
+                    let qly = qy.as_limbs();
+                    for i in 0..256 {
+                        let w = i / 64;
+                        let bi = i % 64;
+                        if ((plx[w] >> bi) & 1) != 0 { sim.qubits[x[i].0 as usize] |= bit; }
+                        if ((ply[w] >> bi) & 1) != 0 { sim.qubits[y[i].0 as usize] |= bit; }
+                        if ((qlx[w] >> bi) & 1) != 0 { sim.bits[ox[i].0 as usize] |= bit; }
+                        if ((qly[w] >> bi) & 1) != 0 { sim.bits[oy[i].0 as usize] |= bit; }
+                    }
+                    (px, py) = curve.add(px, py, curve.gx, curve.gy);
+                    (qx, qy) = curve.add(qx, qy, rx, ry);
+                }
+                exec_sum += sim_exec_tof(&mut sim, &b.ops);
+                let mut anc_bad = 0u64;
+                for q in 0..nq as usize {
+                    if !out_set.contains(&q) { anc_bad |= sim.qubits[q]; }
+                }
+                for shot in 0..64 {
+                    let mut gx = [0u64; 4];
+                    let mut gy = [0u64; 4];
+                    for i in 0..256 {
+                        if ((sim.qubits[x[i].0 as usize] >> shot) & 1) != 0 { gx[i / 64] |= 1u64 << (i % 64); }
+                        if ((sim.qubits[y[i].0 as usize] >> shot) & 1) != 0 { gy[i / 64] |= 1u64 << (i % 64); }
+                    }
+                    let c_ok = AlloyU256::from_limbs(gx) == exp_r[shot].0 && AlloyU256::from_limbs(gy) == exp_r[shot].1;
+                    let p_ok = ((sim.phase >> shot) & 1) == 0;
+                    let a_ok = ((anc_bad >> shot) & 1) == 0;
+                    if c_ok && p_ok && a_ok { pass += 1; }
+                    else {
+                        if !a_ok { anc_fail += 1; }
+                        if c_ok && a_ok && !p_ok { phase_only += 1; }
+                    }
+                }
+            }
+
+            let mean_exec = exec_sum / 4.0;
+            let ratio = mean_exec / r.board;
+            let margin = mean_exec - 0.70 * r.board;
+            let verdict = if margin <= 0.0 { "RAW PASS (-30%)" } else { "RAW >0.70x" };
+            eprintln!(
+                "{:<20} | {:>4} {:>4} | {:>10} {:>11.1} | {:>11.1} | {:>6.4}x {:>+11.1} | {:>3}/256(p{}) | {}",
+                r.label, b.peak, nq, raw_stat, raw_exp, mean_exec, ratio, margin, pass, phase_only, verdict
+            );
+            assert_eq!(phase_only, 0, "{}: phase-only failure!", r.label);
+            assert!(pass >= 252, "{}: too many failures {}/256 (anc_fail={})", r.label, 256 - pass, anc_fail);
+        }
+    }
+
+    fn run_postpass_rung(label: &str, cap: u64, delta: usize, nb: usize, board: f64) {
+        use alloy_primitives::U256 as AlloyU256;
+        use crate::circuit::BitId;
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+
+        let mut b = B::new();
+        let (x, y) = point_add_delta_dm3(&mut b, cap, delta, nb);
+        let b_peak = b.peak;
+        let mut ops = b.ops;
+        let (raw_stat, raw_exp) = slice_tof_counts(&ops);
+        for _ in 1..=32 {
+            let prev = slice_tof_counts(&ops);
+            ops = crate::point_add::truth_simplify::simplify_products(ops);
+            if slice_tof_counts(&ops) == prev { break; }
+        }
+        ops = crate::point_add::classical_wide::simplify_products(ops);
+        ops = crate::point_add::cond_pass::run_with(ops, "mfsur");
+        ops = crate::point_add::frontier_rewrite::apply(ops);
+        ops = crate::point_add::lease_pass::run(ops);
+
+        let (nq, nb_bits, _, _) = analyze_ops(ops.iter());
+        let (post_stat, post_exp) = slice_tof_counts(&ops);
+        assert!(b_peak <= cap, "{label}: b.peak {b_peak} > cap {cap}");
+        assert!(nq <= cap, "{label}: post-pass analyze_ops width {nq} > cap {cap}");
+
+        let ox: Vec<BitId> = (0..256).map(|i| BitId(1 + 2 * 1000 + i as u64)).collect();
+        let oy: Vec<BitId> = (0..256).map(|i| BitId(1 + 3 * 1000 + i as u64)).collect();
+        let curve = WeierstrassEllipticCurve {
+            a: AlloyU256::ZERO,
+            b: AlloyU256::from(7u64),
+            gx: AlloyU256::from_str_radix(
+                "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16,
+            ).unwrap(),
+            gy: AlloyU256::from_str_radix(
+                "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16,
+            ).unwrap(),
+            modulus: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16,
+            ).unwrap(),
+            order: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16,
+            ).unwrap(),
+        };
+        let (g2x, g2y) = curve.add(curve.gx, curve.gy, curve.gx, curve.gy);
+        let (mut px, mut py) = curve.add(g2x, g2y, curve.gx, curve.gy);
+        let (mut qx, mut qy) = curve.add(px, py, g2x, g2y);
+
+        let mut h = sha3::Shake256::default();
+        h.update(b"b3-gumpiesel-postpass-rung-");
+        h.update(&cap.to_le_bytes());
+        h.update(&(delta as u64).to_le_bytes());
+        let mut xof = h.finalize_xof();
+        let mut sim = Simulator::new(nq as usize, nb_bits as usize + 16, &mut xof);
+        let mut exp_r = Vec::with_capacity(64);
+        for shot in 0..64 {
+            let (rx, ry) = curve.add(px, py, qx, qy);
+            exp_r.push((rx, ry));
+            let bit = 1u64 << shot;
+            let plx = px.as_limbs();
+            let ply = py.as_limbs();
+            let qlx = qx.as_limbs();
+            let qly = qy.as_limbs();
+            for i in 0..256 {
+                let w = i / 64;
+                let bi = i % 64;
+                if ((plx[w] >> bi) & 1) != 0 { sim.qubits[x[i].0 as usize] |= bit; }
+                if ((ply[w] >> bi) & 1) != 0 { sim.qubits[y[i].0 as usize] |= bit; }
+                if ((qlx[w] >> bi) & 1) != 0 { sim.bits[ox[i].0 as usize] |= bit; }
+                if ((qly[w] >> bi) & 1) != 0 { sim.bits[oy[i].0 as usize] |= bit; }
+            }
+            (px, py) = curve.add(px, py, curve.gx, curve.gy);
+            (qx, qy) = curve.add(qx, qy, rx, ry);
+        }
+        let exec_t = sim_exec_tof(&mut sim, &ops);
+        let out_set: std::collections::BTreeSet<usize> =
+            x.iter().chain(y.iter()).map(|q| q.0 as usize).collect();
+        let mut anc_bad = 0u64;
+        for q in 0..nq as usize {
+            if !out_set.contains(&q) { anc_bad |= sim.qubits[q]; }
+        }
+        let mut pass = 0usize;
+        let mut phase_only = 0usize;
+        for shot in 0..64 {
+            let mut gx = [0u64; 4];
+            let mut gy = [0u64; 4];
+            for i in 0..256 {
+                if ((sim.qubits[x[i].0 as usize] >> shot) & 1) != 0 { gx[i / 64] |= 1u64 << (i % 64); }
+                if ((sim.qubits[y[i].0 as usize] >> shot) & 1) != 0 { gy[i / 64] |= 1u64 << (i % 64); }
+            }
+            let c_ok = AlloyU256::from_limbs(gx) == exp_r[shot].0 && AlloyU256::from_limbs(gy) == exp_r[shot].1;
+            let p_ok = ((sim.phase >> shot) & 1) == 0;
+            let a_ok = ((anc_bad >> shot) & 1) == 0;
+            if c_ok && p_ok && a_ok { pass += 1; }
+            else if c_ok && a_ok && !p_ok { phase_only += 1; }
+        }
+        eprintln!(
+            "=== POSTPASS {label}: b.peak={b_peak} a.width={nq} | RAW=({raw_stat}, {raw_exp:.1}) -> POST=({post_stat}, {post_exp:.1}) [d={:+.1}] | EXEC={exec_t:.1} ({:.4}x vs {board:.0}, vs0.70x={:+.1}) | PASS={pass}/64 (p={phase_only}) ===",
+            post_exp - raw_exp, exec_t / board, exec_t - 0.70 * board
+        );
+        assert_eq!(phase_only, 0, "{label}: phase_only != 0!");
+        assert!(pass >= 62, "{label}: pass={pass}/64!");
+    }
+
+    #[test]
+    fn gumpiesel_postpass_789_d10() { run_postpass_rung("789Q_D10_NB28+NSQ", 789, 10, 28, 13_541_128.0); }
+    #[test]
+    fn gumpiesel_postpass_788_d11() { run_postpass_rung("788Q_D11_NB28+NSQ", 788, 11, 28, 13_593_999.0); }
+    #[test]
+    fn gumpiesel_postpass_790_d09() { run_postpass_rung("790Q_D09_NB28+NSQ", 790,  9, 28, 13_498_928.0); }
+    #[test]
+    fn gumpiesel_postpass_791_d08_nb26() { run_postpass_rung("791Q_D08_NB26+NSQ", 791, 8, 26, 9_106_660.0); }
+
+    fn run_fuul_rolled_raw_2048(label: &str, cap: u64, delta: usize, nb: usize, board: f64, seed_tag: &[u8]) {
+        use alloy_primitives::U256 as AlloyU256;
+        use crate::circuit::BitId;
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+
+        let mut b = B::new();
+        let (x, y) = point_add_delta_dm3(&mut b, cap, delta, nb);
+        let (nq, nb_bits, _, regs) = analyze_ops(b.ops.iter());
+        let (raw_stat, raw_exp) = slice_tof_counts(&b.ops);
+
+        eprintln!("=== {label} COMPLETE BUILD (Fuulpelzgang + RolledRows, NO S03, ZERO stubs/oracles) ===");
+        eprintln!(
+            "  b.peak = {} Q | analyze_ops width = {} Q | bits = {} | regs = {} | total ops = {}",
+            b.peak, nq, nb_bits, regs.len(), b.ops.len()
+        );
+        eprintln!("  RAW Static T = {} | RAW Condition-Expected T = {:.1}", raw_stat, raw_exp);
+        assert!(b.peak <= cap, "{label}: b.peak {} > {cap}", b.peak);
+        assert!(nq <= cap, "{label}: analyze_ops width {} > {cap}", nq);
+
+        let ox: Vec<BitId> = (0..256).map(|i| BitId(1 + 2 * 1000 + i as u64)).collect();
+        let oy: Vec<BitId> = (0..256).map(|i| BitId(1 + 3 * 1000 + i as u64)).collect();
+        let curve = WeierstrassEllipticCurve {
+            a: AlloyU256::ZERO,
+            b: AlloyU256::from(7u64),
+            gx: AlloyU256::from_str_radix(
+                "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16,
+            ).unwrap(),
+            gy: AlloyU256::from_str_radix(
+                "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16,
+            ).unwrap(),
+            modulus: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16,
+            ).unwrap(),
+            order: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16,
+            ).unwrap(),
+        };
+
+        let (mut px, mut py) = (curve.gx, curve.gy);
+        for _ in 0..23 { (px, py) = curve.add(px, py, curve.gx, curve.gy); }
+        let (mut qx, mut qy) = (px, py);
+        for _ in 0..17 { (qx, qy) = curve.add(qx, qy, curve.gx, curve.gy); }
+
+        let n_batches = 32usize; // 2,048 completely unfiltered real secp256k1 point adds (4,096 divs)!
+        let n_total = n_batches * 64;
+        let out_set: std::collections::BTreeSet<usize> =
+            x.iter().chain(y.iter()).map(|q| q.0 as usize).collect();
+
+        let mut pass = 0usize;
+        let mut cls_fail = 0usize;
+        let mut phase_fail = 0usize;
+        let mut phase_only = 0usize;
+        let mut anc_fail = 0usize;
+        let mut exec_sum = 0.0f64;
+
+        for batch in 0..n_batches {
+            let mut h = sha3::Shake256::default();
+            h.update(seed_tag);
+            h.update(&(batch as u64).to_le_bytes());
+            let mut xof = h.finalize_xof();
+            let mut sim = Simulator::new(nq as usize, nb_bits as usize + 16, &mut xof);
+
+            let mut exp_r = Vec::with_capacity(64);
+            for shot in 0..64 {
+                let (rx, ry) = curve.add(px, py, qx, qy);
+                exp_r.push((rx, ry));
+                let bit = 1u64 << shot;
+                let plx = px.as_limbs();
+                let ply = py.as_limbs();
+                let qlx = qx.as_limbs();
+                let qly = qy.as_limbs();
+                for i in 0..256 {
+                    let w = i / 64;
+                    let bi = i % 64;
+                    if ((plx[w] >> bi) & 1) != 0 { sim.qubits[x[i].0 as usize] |= bit; }
+                    if ((ply[w] >> bi) & 1) != 0 { sim.qubits[y[i].0 as usize] |= bit; }
+                    if ((qlx[w] >> bi) & 1) != 0 { sim.bits[ox[i].0 as usize] |= bit; }
+                    if ((qly[w] >> bi) & 1) != 0 { sim.bits[oy[i].0 as usize] |= bit; }
+                }
+                (px, py) = curve.add(px, py, curve.gx, curve.gy);
+                (qx, qy) = curve.add(qx, qy, rx, ry);
+            }
+
+            exec_sum += sim_exec_tof(&mut sim, &b.ops);
+            let mut anc_bad = 0u64;
+            for q in 0..nq as usize {
+                if !out_set.contains(&q) { anc_bad |= sim.qubits[q]; }
+            }
+
+            for shot in 0..64 {
+                let mut gx = [0u64; 4];
+                let mut gy = [0u64; 4];
+                for i in 0..256 {
+                    if ((sim.qubits[x[i].0 as usize] >> shot) & 1) != 0 { gx[i / 64] |= 1u64 << (i % 64); }
+                    if ((sim.qubits[y[i].0 as usize] >> shot) & 1) != 0 { gy[i / 64] |= 1u64 << (i % 64); }
+                }
+                let c_ok = AlloyU256::from_limbs(gx) == exp_r[shot].0 && AlloyU256::from_limbs(gy) == exp_r[shot].1;
+                let p_ok = ((sim.phase >> shot) & 1) == 0;
+                let a_ok = ((anc_bad >> shot) & 1) == 0;
+                if c_ok && p_ok && a_ok {
+                    pass += 1;
+                } else {
+                    if !c_ok { cls_fail += 1; }
+                    if !p_ok { phase_fail += 1; }
+                    if !a_ok { anc_fail += 1; }
+                    if c_ok && a_ok && !p_ok { phase_only += 1; }
+                    eprintln!("  [{label} FAIL] batch={batch} shot={shot}: cls={c_ok} ph={p_ok} anc={a_ok}");
+                }
+            }
+        }
+
+        let mean_exec = exec_sum / n_batches as f64;
+        let fails = n_total - pass;
+        let est_lam = (fails as f64) * 9024.0 / (n_total as f64);
+        let se_lam = ((fails as f64).max(1.0).sqrt()) * 9024.0 / (n_total as f64);
+        eprintln!("=== {label} RAW SIM ({n_total} UNFILTERED adds, 4,096 divs) ===");
+        eprintln!(
+            "  PEAK = {} Q (b.peak={}) | PASS = {pass}/{n_total} (fail={fails}) | cls={cls_fail} ph={phase_fail} ph_only={phase_only} anc={anc_fail} | lam = {:.2} +/- {:.2} / 9,024",
+            nq, b.peak, est_lam, se_lam
+        );
+        eprintln!(
+            "  RAW SIM EXEC T = {:.1} T | Board = {:.0} | Ratio = {:.4}x | Margin vs 0.70x ({:.0}) = {:+.1} T",
+            mean_exec, board, mean_exec / board, 0.70 * board, mean_exec - 0.70 * board
+        );
+        assert_eq!(phase_only, 0, "{label}: phase-only failure!");
+        assert!(fails <= 8, "{label}: unexpectedly high fail count {fails}/{n_total} (lam={est_lam:.2})");
+    }
+
+    fn run_fuul_rolled_postpass_256(label: &str, cap: u64, delta: usize, nb: usize, board: f64, seed_tag: &[u8]) {
+        use alloy_primitives::U256 as AlloyU256;
+        use crate::circuit::BitId;
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+
+        let mut b = B::new();
+        let (x, y) = point_add_delta_dm3(&mut b, cap, delta, nb);
+        let b_peak = b.peak;
+        let mut ops = b.ops;
+        let (raw_stat, raw_exp) = slice_tof_counts(&ops);
+        for _ in 1..=32 {
+            let prev = slice_tof_counts(&ops);
+            ops = crate::point_add::truth_simplify::simplify_products(ops);
+            if slice_tof_counts(&ops) == prev { break; }
+        }
+        ops = crate::point_add::classical_wide::simplify_products(ops);
+        ops = crate::point_add::cond_pass::run_with(ops, "mfsur");
+        ops = crate::point_add::frontier_rewrite::apply(ops);
+        ops = crate::point_add::lease_pass::run(ops);
+
+        let (nq, nb_bits, _, _) = analyze_ops(ops.iter());
+        let (post_stat, post_exp) = slice_tof_counts(&ops);
+        eprintln!(
+            "=== {label} POST-PASS BUILD: b.peak={b_peak} a.width={nq} | ops={} | RAW=({raw_stat}, {raw_exp:.1}) -> POST=({post_stat}, {post_exp:.1}) [delta={:+.1}] ===",
+            ops.len(), post_exp - raw_exp
+        );
+        assert!(b_peak <= cap, "{label}: b.peak {b_peak} > {cap}");
+        assert!(nq <= cap, "{label}: post-pass analyze_ops width {nq} > {cap}");
+
+        let ox: Vec<BitId> = (0..256).map(|i| BitId(1 + 2 * 1000 + i as u64)).collect();
+        let oy: Vec<BitId> = (0..256).map(|i| BitId(1 + 3 * 1000 + i as u64)).collect();
+        let curve = WeierstrassEllipticCurve {
+            a: AlloyU256::ZERO,
+            b: AlloyU256::from(7u64),
+            gx: AlloyU256::from_str_radix(
+                "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16,
+            ).unwrap(),
+            gy: AlloyU256::from_str_radix(
+                "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16,
+            ).unwrap(),
+            modulus: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16,
+            ).unwrap(),
+            order: AlloyU256::from_str_radix(
+                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16,
+            ).unwrap(),
+        };
+
+        let (mut px, mut py) = (curve.gx, curve.gy);
+        for _ in 0..31 { (px, py) = curve.add(px, py, curve.gx, curve.gy); }
+        let (mut qx, mut qy) = (px, py);
+        for _ in 0..29 { (qx, qy) = curve.add(qx, qy, curve.gx, curve.gy); }
+
+        let n_batches = 4usize; // 256 completely unfiltered real secp256k1 point adds
+        let n_total = n_batches * 64;
+        let out_set: std::collections::BTreeSet<usize> =
+            x.iter().chain(y.iter()).map(|q| q.0 as usize).collect();
+
+        let mut pass = 0usize;
+        let mut cls_fail = 0usize;
+        let mut phase_fail = 0usize;
+        let mut phase_only = 0usize;
+        let mut anc_fail = 0usize;
+        let mut exec_sum = 0.0f64;
+
+        for batch in 0..n_batches {
+            let mut h = sha3::Shake256::default();
+            h.update(seed_tag);
+            h.update(&(batch as u64).to_le_bytes());
+            let mut xof = h.finalize_xof();
+            let mut sim = Simulator::new(nq as usize, nb_bits as usize + 16, &mut xof);
+
+            let mut exp_r = Vec::with_capacity(64);
+            for shot in 0..64 {
+                let (rx, ry) = curve.add(px, py, qx, qy);
+                exp_r.push((rx, ry));
+                let bit = 1u64 << shot;
+                let plx = px.as_limbs();
+                let ply = py.as_limbs();
+                let qlx = qx.as_limbs();
+                let qly = qy.as_limbs();
+                for i in 0..256 {
+                    let w = i / 64;
+                    let bi = i % 64;
+                    if ((plx[w] >> bi) & 1) != 0 { sim.qubits[x[i].0 as usize] |= bit; }
+                    if ((ply[w] >> bi) & 1) != 0 { sim.qubits[y[i].0 as usize] |= bit; }
+                    if ((qlx[w] >> bi) & 1) != 0 { sim.bits[ox[i].0 as usize] |= bit; }
+                    if ((qly[w] >> bi) & 1) != 0 { sim.bits[oy[i].0 as usize] |= bit; }
+                }
+                (px, py) = curve.add(px, py, curve.gx, curve.gy);
+                (qx, qy) = curve.add(qx, qy, rx, ry);
+            }
+
+            exec_sum += sim_exec_tof(&mut sim, &ops);
+            let mut anc_bad = 0u64;
+            for q in 0..nq as usize {
+                if !out_set.contains(&q) { anc_bad |= sim.qubits[q]; }
+            }
+
+            for shot in 0..64 {
+                let mut gx = [0u64; 4];
+                let mut gy = [0u64; 4];
+                for i in 0..256 {
+                    if ((sim.qubits[x[i].0 as usize] >> shot) & 1) != 0 { gx[i / 64] |= 1u64 << (i % 64); }
+                    if ((sim.qubits[y[i].0 as usize] >> shot) & 1) != 0 { gy[i / 64] |= 1u64 << (i % 64); }
+                }
+                let c_ok = AlloyU256::from_limbs(gx) == exp_r[shot].0 && AlloyU256::from_limbs(gy) == exp_r[shot].1;
+                let p_ok = ((sim.phase >> shot) & 1) == 0;
+                let a_ok = ((anc_bad >> shot) & 1) == 0;
+                if c_ok && p_ok && a_ok {
+                    pass += 1;
+                } else {
+                    if !c_ok { cls_fail += 1; }
+                    if !p_ok { phase_fail += 1; }
+                    if !a_ok { anc_fail += 1; }
+                    if c_ok && a_ok && !p_ok { phase_only += 1; }
+                    eprintln!("  [{label} POST FAIL] batch={batch} shot={shot}: cls={c_ok} ph={p_ok} anc={a_ok}");
+                }
+            }
+        }
+
+        let mean_exec = exec_sum / n_batches as f64;
+        eprintln!("=== {label} POST-PASS SIM ({n_total} UNFILTERED adds) ===");
+        eprintln!(
+            "  PEAK = {} Q (b.peak={b_peak}) | PASS = {pass}/{n_total} | cls={cls_fail} ph={phase_fail} ph_only={phase_only} anc={anc_fail}",
+            nq
+        );
+        eprintln!(
+            "  POST-PASS SIM EXEC T = {:.1} T | Board = {:.0} | Ratio = {:.4}x | Margin vs 0.70x ({:.0}) = {:+.1} T",
+            mean_exec, board, mean_exec / board, 0.70 * board, mean_exec - 0.70 * board
+        );
+        assert_eq!(phase_only, 0, "{label}: post-pass phase-only failure!");
+        assert!(pass >= 252, "{label}: post-pass pass={pass}/{n_total}");
+    }
+
+    #[test]
+    fn rung1_791_d8_nb28_fuul_rolled_raw_2048() {
+        run_fuul_rolled_raw_2048("RUNG1_791Q_D8_NB28_FUUL_ROLLED", 791, 8, 28, 9_106_660.0, b"b3-rung1-791-d8-fuul-rolled-raw2048-");
+    }
+    #[test]
+    fn rung1_791_d8_nb28_fuul_rolled_postpass_256() {
+        run_fuul_rolled_postpass_256("RUNG1_791Q_D8_NB28_FUUL_ROLLED", 791, 8, 28, 9_106_660.0, b"b3-rung1-791-d8-fuul-rolled-post256-");
+    }
+    #[test]
+    fn rung2_789_d10_nb28_fuul_rolled_raw_2048() {
+        run_fuul_rolled_raw_2048("RUNG2_789Q_D10_NB28_FUUL_ROLLED", 789, 10, 28, 13_541_128.0, b"b3-rung2-789-d10-fuul-rolled-raw2048-");
+    }
+    #[test]
+    fn rung2_789_d10_nb28_fuul_rolled_postpass_256() {
+        run_fuul_rolled_postpass_256("RUNG2_789Q_D10_NB28_FUUL_ROLLED", 789, 10, 28, 13_541_128.0, b"b3-rung2-789-d10-fuul-rolled-post256-");
+    }
+    #[test]
+    fn rung3_788_d11_nb28_fuul_rolled_raw_2048() {
+        run_fuul_rolled_raw_2048("RUNG3_788Q_D11_NB28_FUUL_ROLLED", 788, 11, 28, 13_593_999.0, b"b3-rung3-788-d11-fuul-rolled-raw2048-");
+    }
+    #[test]
+    fn rung3_788_d11_nb28_fuul_rolled_postpass_256() {
+        run_fuul_rolled_postpass_256("RUNG3_788Q_D11_NB28_FUUL_ROLLED", 788, 11, 28, 13_593_999.0, b"b3-rung3-788-d11-fuul-rolled-post256-");
+    }
+}
