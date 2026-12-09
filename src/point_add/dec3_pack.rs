@@ -11,8 +11,8 @@ type U = u32;
 type L = u64;
 const UU: U = u32::MAX;
 const LL: L = u64::MAX;
-const NQ: usize = 1260;
-const PEAK_CAP: U = 1225;
+const NQ: usize = 1600;
+const PEAK_CAP: U = 1359;
 
 static EDITS: &[u8] = include_bytes!("dec3/full.edits");
 
@@ -186,18 +186,10 @@ struct Frame {
     enclosing: U,
 }
 
-pub fn apply(ops: Vec<Op>, div_shift: i64, mul_shift: i64) -> Vec<Op> {
+pub fn apply(ops: Vec<Op>) -> Vec<Op> {
     let cap = PEAK_CAP;
-    assert!((512..=1260).contains(&cap));
-    let mut edits = read_edits(EDITS);
-    if div_shift != 0 || mul_shift != 0 {
-        eprintln!("[dec3_pack] shifting edits: div={:+} mul={:+}", div_shift, mul_shift);
-        for e in &mut edits {
-            let d = if e.start < 6_000_000 { div_shift } else { mul_shift };
-            e.start = (e.start as i64 + d) as U;
-            e.end = (e.end as i64 + d) as U;
-        }
-    }
+    assert!((512..=1600).contains(&cap));
+    let edits = read_edits(EDITS);
     let n = ops.len();
     let mut prog: Vec<Gate> = Vec::with_capacity(n + 100000);
     let mut j = 0usize;
