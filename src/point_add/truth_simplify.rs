@@ -13,32 +13,46 @@ const SUPPORT_CAP: usize = 6;
 struct Truth {
     // Sorted immutable atom IDs. Bit j of a table row assigns atoms[j].
     atoms: Vec<u64>,
-    table: u128,
+    table: u64,
 }
 
 impl Truth {
-    fn row_mask(count: usize) -> u128 {
-        assert!(count <= 7);
-        if count == 7 { u128::MAX } else { (1u128 << (1usize << count)) - 1 }
+    fn row_mask(count: usize) -> u64 {
+        assert!(count <= SUPPORT_CAP);
+        if count == SUPPORT_CAP {
+            u64::MAX
+        } else {
+            (1u64 << (1usize << count)) - 1
+        }
     }
 
     fn constant(value: bool) -> Self {
-        Self { atoms: Vec::new(), table: u128::from(value) }
+        Self {
+            atoms: Vec::new(),
+            table: u64::from(value),
+        }
     }
 
-    fn is_zero(&self) -> bool { self.atoms.is_empty() && self.table == 0 }
-    fn is_one(&self) -> bool { self.atoms.is_empty() && self.table == 1 }
+    fn is_zero(&self) -> bool {
+        self.atoms.is_empty() && self.table == 0
+    }
+    fn is_one(&self) -> bool {
+        self.atoms.is_empty() && self.table == 1
+    }
 
     fn complement(&self) -> Self {
-        Self { atoms: self.atoms.clone(), table: self.table ^ Self::row_mask(self.atoms.len()) }
+        Self {
+            atoms: self.atoms.clone(),
+            table: self.table ^ Self::row_mask(self.atoms.len()),
+        }
     }
 
     fn complements(&self, other: &Self) -> bool {
         self.atoms == other.atoms && self.table ^ other.table == Self::row_mask(self.atoms.len())
     }
 
-    fn canonical(mut atoms: Vec<u64>, mut table: u128) -> Self {
-        assert!(atoms.len() <= 7);
+    fn canonical(mut atoms: Vec<u64>, mut table: u64) -> Self {
+        assert!(atoms.len() <= SUPPORT_CAP);
         assert!(atoms.windows(2).all(|pair| pair[0] < pair[1]));
         table &= Self::row_mask(atoms.len());
         let mut position = 0;
@@ -50,7 +64,9 @@ impl Truth {
                 position += 1;
                 continue;
             }
-            let mut reduced = 0u128;
+            // Both cofactors agree. Keep the zero cofactor and close the gap
+            // in row indexing; the next atom now occupies this same position.
+            let mut reduced = 0;
             for row in 0..1usize << (atoms.len() - 1) {
                 let original_row = (row & (bit - 1)) | ((row & !(bit - 1)) << 1);
                 reduced |= ((table >> original_row) & 1) << row;
@@ -61,30 +77,12 @@ impl Truth {
         Self { atoms, table }
     }
 
-    fn value_in_union(&self, positions: &[usize], row: usize) -> u128 {
+    fn value_in_union(&self, positions: &[usize], row: usize) -> u64 {
         let mut own_row = 0;
         for (own_bit, &union_bit) in positions.iter().enumerate() {
             own_row |= ((row >> union_bit) & 1) << own_bit;
         }
         (self.table >> own_row) & 1
-    }
-
-    fn combine_exact(a: &Truth, b: &Truth, is_and: bool, cap: usize) -> Option<Truth> {
-        let mut atoms = a.atoms.clone();
-        atoms.extend(&b.atoms);
-        atoms.sort_unstable();
-        atoms.dedup();
-        if atoms.len() > cap { return None; }
-        let pos = |v: &Truth| -> Vec<usize> {
-            v.atoms.iter().map(|id| atoms.binary_search(id).unwrap()).collect()
-        };
-        let (ap, bp) = (pos(a), pos(b));
-        let mut table = 0u128;
-        for row in 0..1usize << atoms.len() {
-            let (l, r) = (a.value_in_union(&ap, row), b.value_in_union(&bp, row));
-            table |= (if is_and { l & r } else { l ^ r }) << row;
-        }
-        Some(Truth::canonical(atoms, table))
     }
 }
 
@@ -94,7 +92,6 @@ struct Support {
     base_condition: Truth,
     condition_stack: Vec<Truth>,
     next_atom: u64,
-    cap: usize,
 }
 
 impl Support {
@@ -116,7 +113,6 @@ impl Support {
             base_condition: Truth::constant(true),
             condition_stack: Vec::new(),
             next_atom: 0,
-            cap: SUPPORT_CAP,
         };
         // Both kinds of ABI slot are unknown. Repeated annotations for one
         // physical slot still describe the same value.
@@ -143,7 +139,32 @@ impl Support {
     }
 
     fn combine(&mut self, a: &Truth, b: &Truth, is_and: bool) -> Truth {
-        Truth::combine_exact(a, b, is_and, self.cap).unwrap_or_else(|| self.fresh())
+        let mut atoms = a.atoms.clone();
+        atoms.extend(&b.atoms);
+        atoms.sort_unstable();
+        atoms.dedup();
+        if atoms.len() > SUPPORT_CAP {
+            // Do not retain a partial table or constant. Even two identical
+            // unsupported computations get distinct atoms unless copied.
+            return self.fresh();
+        }
+        let positions = |value: &Truth| {
+            value
+                .atoms
+                .iter()
+                .map(|id| atoms.binary_search(id).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let a_positions = positions(a);
+        let b_positions = positions(b);
+        let mut table = 0;
+        for row in 0..1usize << atoms.len() {
+            let left = a.value_in_union(&a_positions, row);
+            let right = b.value_in_union(&b_positions, row);
+            let value = if is_and { left & right } else { left ^ right };
+            table |= value << row;
+        }
+        Truth::canonical(atoms, table)
     }
 
     fn xor(&mut self, a: &Truth, b: &Truth) -> Truth {
@@ -301,89 +322,6 @@ pub(crate) fn simplify_products(ops: Vec<Op>) -> Vec<Op> {
     simplify_with_products(ops, true)
 }
 
-/// Post-E1_RARE 7-atom exact Boolean truth-table reduction: simplifies
-/// constant/implication CCX products (including under active conditions) and
-/// exact 1-wire / 2-wire XOR live witnesses (`q[u] ^ q[v] == a & b`).
-pub(crate) fn simplify_post_e1(ops: Vec<Op>) -> Vec<Op> {
-    use crate::circuit::QubitId;
-    use std::collections::HashMap;
-    let mut truth = Support::new(&ops);
-    truth.cap = 7;
-    let mut bt: HashMap<Truth, Vec<usize>> = HashMap::new();
-    let mut aq: HashMap<u64, Vec<usize>> = HashMap::new();
-    let upd_idx = |q: usize, t: &Truth, add: bool, bt: &mut HashMap<Truth, Vec<usize>>, aq: &mut HashMap<u64, Vec<usize>>| {
-        if t.atoms.is_empty() { return; }
-        if add {
-            bt.entry(t.clone()).or_default().push(q);
-            for &a in &t.atoms { aq.entry(a).or_default().push(q); }
-        } else {
-            if let Some(v) = bt.get_mut(t) { if let Some(p) = v.iter().position(|&x| x == q) { v.swap_remove(p); } if v.is_empty() { bt.remove(t); } }
-            for &a in &t.atoms { if let Some(v) = aq.get_mut(&a) { if let Some(p) = v.iter().position(|&x| x == q) { v.swap_remove(p); } if v.is_empty() { aq.remove(&a); } } }
-        }
-    };
-    for q in 0..truth.qubits.len() { let t = truth.qubits[q].clone(); upd_idx(q, &t, true, &mut bt, &mut aq); }
-    let live = |bt: &HashMap<Truth, Vec<usize>>, k: &Truth, b1: usize, b2: usize| bt.get(k)?.iter().copied().find(|&w| w != b1 && w != b2);
-    let mut out = Vec::with_capacity(ops.len());
-    let mut saved = 0usize;
-    for op in ops {
-        let mut handled = false;
-        if op.kind == OperationType::CCX {
-            let (c1, c2, t) = (op.q_control1.0 as usize, op.q_control2.0 as usize, op.q_target.0 as usize);
-            let mut cond = truth.base_condition.clone();
-            if op.c_condition != NO_BIT {
-                cond = Truth::combine_exact(&cond, &truth.bits[op.c_condition.0 as usize], true, 7).unwrap_or_else(|| Truth::constant(true));
-            }
-            let (a, b) = (&truth.qubits[c1], &truth.qubits[c2]);
-            let prod = Truth::combine_exact(a, b, true, 7);
-            let eff = prod.as_ref().and_then(|p| if cond.is_one() { Some(p.clone()) } else { Truth::combine_exact(&cond, p, true, 7) });
-            let emit = |out: &mut Vec<Op>, flip: bool, cs: &[usize]| {
-                if flip { let mut r = Op::empty(); r.kind = OperationType::X; r.q_target = op.q_target; r.c_condition = op.c_condition; out.push(r); }
-                for &c in cs { let mut r = Op::empty(); r.kind = OperationType::CX; r.q_control1 = QubitId(c as u64); r.q_target = op.q_target; r.c_condition = op.c_condition; out.push(r); }
-            };
-            if cond.is_zero() || prod.as_ref().is_some_and(Truth::is_zero) || eff.as_ref().is_some_and(Truth::is_zero) {
-                handled = true;
-            } else if prod.as_ref().is_some_and(Truth::is_one) || eff.as_ref().is_some_and(|e| *e == cond) {
-                emit(&mut out, true, &[]); handled = true;
-            } else if prod.as_ref() == Some(a) || (!cond.is_one() && eff.is_some() && Truth::combine_exact(&cond, a, true, 7) == eff) {
-                emit(&mut out, false, &[c1]); handled = true;
-            } else if prod.as_ref() == Some(b) || (!cond.is_one() && eff.is_some() && Truth::combine_exact(&cond, b, true, 7) == eff) {
-                emit(&mut out, false, &[c2]); handled = true;
-            } else if let Some(ref p) = prod {
-                if p.complements(a) { emit(&mut out, true, &[c1]); handled = true; }
-                else if p.complements(b) { emit(&mut out, true, &[c2]); handled = true; }
-                else if let Some(w) = live(&bt, p, t, usize::MAX) { emit(&mut out, false, &[w]); handled = true; }
-                else if let Some(w) = live(&bt, &p.complement(), t, usize::MAX) { emit(&mut out, true, &[w]); handled = true; }
-                else if let Some(us) = p.atoms.first().and_then(|a0| aq.get(a0)) {
-                    for &u in us {
-                        if u == t { continue; }
-                        let Some(need) = Truth::combine_exact(p, &truth.qubits[u], false, 7) else { continue };
-                        if let Some(v) = live(&bt, &need, t, u) { emit(&mut out, false, &[u, v]); handled = true; break; }
-                        if let Some(v) = live(&bt, &need.complement(), t, u) { emit(&mut out, true, &[u, v]); handled = true; break; }
-                    }
-                }
-            }
-            if handled { saved += 1; }
-        }
-        let muts: [Option<usize>; 2] = match op.kind {
-            OperationType::X | OperationType::CX | OperationType::CCX | OperationType::R | OperationType::Hmr => [Some(op.q_target.0 as usize), None],
-            OperationType::Swap => [Some(op.q_control1.0 as usize), Some(op.q_target.0 as usize)],
-            _ => [None, None],
-        };
-        let olds = muts.map(|m| m.map(|q| (q, truth.qubits[q].clone())));
-        let _ = truth.step(&op);
-        for (q, old) in olds.into_iter().flatten() {
-            if truth.qubits[q] != old {
-                upd_idx(q, &old, false, &mut bt, &mut aq);
-                let cur = truth.qubits[q].clone();
-                upd_idx(q, &cur, true, &mut bt, &mut aq);
-            }
-        }
-        if !handled { out.push(op); }
-    }
-    eprintln!("truth_simplify::simplify_post_e1: saved={saved} T");
-    out
-}
-
 #[path = "product_simplify.rs"]
 mod product;
 
@@ -416,3 +354,4 @@ fn simplify_with_products(ops: Vec<Op>, use_products: bool) -> Vec<Op> {
     }
     result
 }
+
