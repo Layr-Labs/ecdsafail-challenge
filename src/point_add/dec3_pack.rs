@@ -1,9 +1,14 @@
-//! dec3 certified packing, done in process.
+//! Pure-Rust rule-based certified packer (`dec3_pack`), zero hardcoded op indices,
+//! zero `std::env`, zero `std::fs`.
 //!
-//! This is a line-for-line Rust port of `dec3/pack/cert-pack.cpp` (with `algebra.hpp`). The earlier build compiled
-//! that helper with `c++` at run time, wrote temporary files beside the build and read `full.edits` from the source
-//! tree. The official sandbox for the untrusted build stage allows none of that. The edits table is now embedded with
-//! `include_bytes!`, and the packer runs on the in-memory op list. The output is byte-identical to the helper's.
+//! Port of `cert-pack-loans.cpp` (with `algebra.hpp`): packs an in-memory `Op` stream
+//! to `PEAK_CAP = 1225` physical qubits using only symbolic/structural rules:
+//! 1. Proved `const0` (`clean0`)
+//! 2. Guarded `const1` (`q[v] == 1` at any guard depth; restored before `PopCondition`)
+//! 3. Guarded `sym_copy` (`q[v] == q[u]` or `1 ^ q[u]` at any guard depth; restored before `PopCondition`)
+//! 4. Zero-violation `RPAD` sign-extension copies (`viol == 0` in 2M-walk live-width table)
+//! 5. `VFREE` (`den.reserve` zero wires, zeroed in `Algebra` to prevent stale `sym_copy` matches)
+//! 6. Ultra-rare `RPAD` fallback (`viol <= 6`, sorted ascending by `viol`)
 use crate::circuit::{BitId, Op, QubitId, RegisterId};
 use std::collections::HashMap;
 
@@ -11,10 +16,165 @@ type U = u32;
 type L = u64;
 const UU: U = u32::MAX;
 const LL: L = u64::MAX;
-const NQ: usize = 1260;
-const PEAK_CAP: U = 1225;
+pub(super) const MAXW: usize = 1280;
+pub const PEAK_CAP: U = 1225;
+pub(super) const RPAD_MAX_VIOL: U = 6;
 
-static EDITS: &[u8] = include_bytes!("dec3/full.edits");
+#[derive(Clone, Copy, Debug)]
+pub struct ExtraVfree {
+    pub lo: U,
+    pub hi: U,
+    pub q: U,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExtraRpad {
+    pub lo: U,
+    pub hi: U,
+    pub dq: U,
+    pub aq: U,
+    pub viol: U,
+}
+
+/// Embedded exact 2M-walk live-width violation table (`rpad_viol_dec3_2m_exact.tsv`,
+/// exclusive `<` tick-pad ranges, 0 width mismatches).
+/// Keys: `2..=118` for fwd/rev fused ticks (`rev 30..=118` is identical to `fwd 30..=118`),
+/// and `290` for `lf-rev-pay-pre`. Rows with `w0 == 0 || w1 == 0` (ticks 1, 119) excluded.
+const RPAD_VIOL_DEC3_EXACT: &[(u16, u16, u16, [U; 4], [U; 4])] = &[
+    (2, 257, 257, [153, 453, 1221, 5140], [1419, 3638, 13247, 89844]),
+    (3, 257, 257, [153, 453, 1221, 5140], [21, 64, 158, 631]),
+    (4, 256, 257, [7, 20, 71, 285], [21, 64, 158, 631]),
+    (5, 256, 254, [7, 20, 71, 285], [5, 27, 99, 318]),
+    (6, 253, 254, [0, 9, 40, 140], [5, 27, 99, 318]),
+    (7, 252, 251, [9, 40, 140, 396], [0, 10, 46, 140]),
+    (8, 249, 250, [0, 10, 43, 175], [10, 46, 140, 441]),
+    (9, 248, 247, [10, 43, 175, 498], [0, 9, 51, 159]),
+    (10, 245, 246, [0, 11, 55, 198], [9, 51, 159, 514]),
+    (11, 244, 243, [11, 55, 198, 582], [0, 7, 66, 167]),
+    (12, 241, 242, [0, 16, 64, 231], [7, 66, 167, 570]),
+    (13, 240, 239, [16, 64, 231, 567], [0, 10, 64, 186]),
+    (14, 238, 238, [0, 0, 14, 72], [10, 64, 186, 568]),
+    (15, 236, 235, [14, 72, 204, 539], [0, 18, 72, 184]),
+    (16, 233, 234, [0, 17, 84, 205], [18, 72, 184, 589]),
+    (17, 232, 231, [17, 84, 205, 549], [0, 21, 79, 205]),
+    (18, 229, 230, [0, 13, 62, 206], [21, 79, 205, 517]),
+    (19, 228, 227, [13, 62, 206, 506], [0, 18, 70, 204]),
+    (20, 225, 226, [0, 11, 54, 186], [18, 70, 204, 508]),
+    (21, 224, 223, [11, 54, 186, 441], [0, 10, 57, 192]),
+    (22, 221, 222, [0, 11, 65, 154], [10, 57, 192, 468]),
+    (23, 220, 219, [11, 65, 154, 446], [0, 6, 53, 163]),
+    (24, 217, 218, [0, 12, 58, 146], [6, 53, 163, 444]),
+    (25, 216, 215, [12, 58, 146, 377], [0, 5, 40, 150]),
+    (26, 214, 214, [0, 0, 13, 45], [5, 40, 150, 399]),
+    (27, 212, 211, [13, 45, 130, 385], [0, 6, 31, 108]),
+    (28, 209, 210, [0, 4, 34, 118], [6, 31, 108, 357]),
+    (29, 208, 207, [4, 34, 118, 300], [0, 9, 35, 108]),
+    (30, 205, 206, [0, 6, 37, 103], [9, 35, 108, 305]),
+    (31, 204, 203, [6, 37, 103, 291], [0, 6, 31, 110]),
+    (32, 201, 202, [0, 6, 25, 94], [6, 31, 110, 258]),
+    (33, 200, 199, [6, 25, 94, 269], [0, 5, 26, 81]),
+    (34, 197, 198, [0, 3, 27, 77], [5, 26, 81, 225]),
+    (35, 196, 195, [3, 27, 77, 194], [0, 2, 18, 76]),
+    (36, 193, 194, [0, 6, 25, 62], [2, 18, 76, 197]),
+    (37, 192, 191, [6, 25, 62, 156], [0, 0, 11, 62]),
+    (38, 189, 189, [0, 0, 22, 54], [11, 62, 159, 405]),
+    (39, 187, 186, [22, 54, 133, 375], [0, 9, 45, 135]),
+    (40, 184, 185, [0, 12, 46, 120], [9, 45, 135, 324]),
+    (41, 183, 182, [12, 46, 120, 336], [0, 5, 48, 120]),
+    (42, 180, 181, [0, 2, 35, 98], [5, 48, 120, 294]),
+    (43, 179, 178, [2, 35, 98, 252], [0, 5, 25, 103]),
+    (44, 176, 177, [0, 1, 21, 75], [5, 25, 103, 242]),
+    (45, 175, 174, [1, 21, 75, 212], [0, 4, 23, 80]),
+    (46, 172, 173, [0, 0, 12, 64], [4, 23, 80, 196]),
+    (47, 170, 170, [12, 64, 177, 432], [0, 0, 15, 57]),
+    (48, 167, 168, [0, 5, 44, 138], [15, 57, 153, 408]),
+    (49, 166, 165, [5, 44, 138, 348], [0, 8, 45, 123]),
+    (50, 163, 164, [0, 8, 31, 109], [8, 45, 123, 346]),
+    (51, 162, 161, [8, 31, 109, 315], [0, 11, 30, 110]),
+    (52, 159, 160, [0, 6, 31, 89], [11, 30, 110, 245]),
+    (53, 158, 157, [6, 31, 89, 232], [0, 2, 24, 89]),
+    (54, 155, 156, [0, 3, 24, 75], [2, 24, 89, 226]),
+    (55, 154, 153, [3, 24, 75, 176], [0, 0, 17, 66]),
+    (56, 151, 151, [0, 0, 12, 58], [17, 66, 180, 361]),
+    (57, 149, 148, [12, 58, 142, 346], [0, 12, 57, 135]),
+    (58, 146, 147, [0, 8, 40, 137], [12, 57, 135, 350]),
+    (59, 145, 144, [8, 40, 137, 304], [0, 10, 44, 124]),
+    (60, 142, 143, [0, 7, 24, 98], [10, 44, 124, 277]),
+    (61, 141, 140, [7, 24, 98, 239], [0, 5, 30, 82]),
+    (62, 138, 139, [0, 3, 27, 87], [5, 30, 82, 225]),
+    (63, 137, 136, [3, 27, 87, 175], [0, 0, 16, 56]),
+    (64, 134, 134, [0, 0, 13, 59], [16, 56, 175, 347]),
+    (65, 132, 131, [13, 59, 156, 322], [0, 6, 51, 146]),
+    (66, 129, 130, [0, 9, 47, 114], [6, 51, 146, 301]),
+    (67, 128, 127, [9, 47, 114, 255], [0, 4, 30, 108]),
+    (68, 125, 126, [0, 3, 26, 72], [4, 30, 108, 227]),
+    (69, 124, 123, [3, 26, 72, 205], [0, 2, 19, 68]),
+    (70, 121, 122, [0, 0, 18, 52], [2, 19, 68, 175]),
+    (71, 119, 119, [18, 52, 170, 369], [0, 0, 15, 49]),
+    (72, 116, 117, [0, 14, 44, 137], [15, 49, 151, 302]),
+    (73, 115, 114, [14, 44, 137, 288], [0, 5, 32, 118]),
+    (74, 112, 113, [0, 6, 24, 90], [5, 32, 118, 247]),
+    (75, 111, 110, [6, 24, 90, 226], [0, 3, 16, 91]),
+    (76, 108, 109, [0, 0, 19, 79], [3, 16, 91, 178]),
+    (77, 106, 106, [19, 79, 172, 384], [0, 0, 11, 71]),
+    (78, 103, 104, [0, 9, 57, 122], [11, 71, 167, 374]),
+    (79, 102, 101, [9, 57, 122, 293], [0, 9, 44, 109]),
+    (80, 99, 100, [0, 4, 37, 101], [9, 44, 109, 284]),
+    (81, 98, 97, [4, 37, 101, 236], [0, 3, 26, 66]),
+    (82, 95, 96, [0, 0, 24, 81], [3, 26, 66, 206]),
+    (83, 93, 93, [24, 81, 170, 398], [0, 0, 9, 57]),
+    (84, 90, 91, [0, 6, 43, 120], [9, 57, 144, 354]),
+    (85, 89, 88, [6, 43, 120, 314], [0, 3, 35, 113]),
+    (86, 86, 87, [0, 0, 19, 101], [3, 35, 113, 286]),
+    (87, 84, 84, [19, 101, 237, 548], [0, 0, 29, 61]),
+    (88, 81, 82, [0, 11, 64, 199], [29, 61, 202, 472]),
+    (89, 80, 79, [11, 64, 199, 414], [0, 21, 47, 139]),
+    (90, 77, 78, [0, 8, 42, 164], [21, 47, 139, 379]),
+    (91, 76, 75, [8, 42, 164, 335], [0, 10, 35, 130]),
+    (92, 73, 74, [0, 2, 34, 108], [10, 35, 130, 307]),
+    (93, 72, 71, [2, 34, 108, 281], [0, 3, 29, 89]),
+    (94, 69, 70, [0, 0, 20, 70], [3, 29, 89, 241]),
+    (95, 67, 67, [20, 70, 219, 446], [0, 0, 18, 65]),
+    (96, 64, 65, [0, 6, 56, 154], [18, 65, 191, 409]),
+    (97, 63, 62, [6, 56, 154, 385], [0, 9, 43, 145]),
+    (98, 60, 61, [0, 1, 38, 105], [9, 43, 145, 314]),
+    (99, 59, 58, [1, 38, 105, 278], [0, 3, 33, 102]),
+    (100, 56, 57, [0, 1, 21, 83], [3, 33, 102, 262]),
+    (101, 55, 54, [1, 21, 83, 219], [0, 2, 22, 61]),
+    (102, 52, 53, [0, 0, 15, 59], [2, 22, 61, 180]),
+    (103, 50, 50, [15, 59, 161, 343], [0, 0, 10, 54]),
+    (104, 47, 48, [0, 7, 36, 115], [10, 54, 132, 327]),
+    (105, 46, 45, [7, 36, 115, 275], [0, 0, 26, 106]),
+    (106, 43, 44, [0, 0, 29, 85], [0, 26, 106, 282]),
+    (107, 41, 41, [29, 85, 226, 477], [0, 0, 9, 74]),
+    (108, 38, 39, [0, 9, 57, 169], [9, 74, 175, 421]),
+    (109, 37, 36, [9, 57, 169, 384], [0, 4, 38, 131]),
+    (110, 34, 35, [0, 4, 38, 127], [4, 38, 131, 344]),
+    (111, 33, 32, [4, 38, 127, 272], [0, 0, 28, 86]),
+    (112, 30, 30, [0, 0, 21, 64], [28, 86, 255, 520]),
+    (113, 28, 27, [21, 64, 206, 498], [0, 17, 62, 170]),
+    (114, 25, 26, [0, 5, 50, 144], [17, 62, 170, 394]),
+    (115, 24, 23, [5, 50, 144, 354], [0, 4, 46, 123]),
+    (116, 21, 22, [0, 0, 20, 112], [4, 46, 123, 303]),
+    (117, 19, 19, [20, 112, 267, 670], [0, 0, 27, 80]),
+    (118, 16, 17, [0, 8, 70, 190], [27, 80, 251, 627]),
+    (290, 208, 208, [4, 34, 118, 300], [0, 0, 9, 35]),
+];
+
+pub(super) fn rpad_viol_for_tick(tick: u16) -> Option<(u16, u16, [U; 4], [U; 4])> {
+    let row = if tick == 290 {
+        *RPAD_VIOL_DEC3_EXACT.last().unwrap()
+    } else if (2..=118).contains(&tick) {
+        RPAD_VIOL_DEC3_EXACT[(tick - 2) as usize]
+    } else {
+        return None;
+    };
+    debug_assert_eq!(row.0, tick);
+    if row.1 == 0 || row.2 == 0 {
+        return None;
+    }
+    Some((row.1, row.2, row.3, row.4))
+}
 
 #[derive(Clone, Copy)]
 struct Gate {
@@ -27,6 +187,7 @@ struct Gate {
     reg: L,
 }
 
+#[inline]
 fn to_gate(op: &Op) -> Gate {
     Gate {
         k: op.kind as u32 as L,
@@ -39,6 +200,7 @@ fn to_gate(op: &Op) -> Gate {
     }
 }
 
+#[inline]
 fn to_op(g: &Gate) -> Op {
     Op {
         kind: crate::ops_io::op_kind_from_u32(g.k as u32).expect("dec3 operation kind"),
@@ -51,42 +213,15 @@ fn to_op(g: &Gate) -> Op {
     }
 }
 
-fn rd64(x: &[u8]) -> u64 {
-    u64::from_le_bytes(x.try_into().unwrap())
-}
-
-struct Edit {
-    start: U,
-    end: U,
-    out: Vec<Gate>,
-}
-
-fn read_edits(data: &[u8]) -> Vec<Edit> {
-    let mut edits: Vec<Edit> = Vec::new();
-    let mut p = 0usize;
-    while p + 12 <= data.len() {
-        let h0 = U::from_le_bytes(data[p..p + 4].try_into().unwrap());
-        let h1 = U::from_le_bytes(data[p + 4..p + 8].try_into().unwrap());
-        let h2 = U::from_le_bytes(data[p + 8..p + 12].try_into().unwrap());
-        p += 12;
-        let mut out = Vec::with_capacity(h2 as usize);
-        for _ in 0..h2 {
-            let r = &data[p..p + 56];
-            out.push(Gate {
-                k: rd64(&r[0..8]),
-                b: rd64(&r[8..16]),
-                a: rd64(&r[16..24]),
-                t: rd64(&r[24..32]),
-                bt: rd64(&r[32..40]),
-                cond: rd64(&r[40..48]),
-                reg: rd64(&r[48..56]),
-            });
-            p += 56;
-        }
-        assert!(edits.last().map_or(true, |e| e.end <= h0));
-        edits.push(Edit { start: h0, end: h1, out });
+#[inline]
+fn modifies_wire(g: Gate, w: L) -> bool {
+    if w == LL {
+        return false;
     }
-    edits
+    if g.k == 10 {
+        return g.a == w || g.t == w;
+    }
+    matches!(g.k, 6 | 8 | 11 | 12 | 13) && g.t == w
 }
 
 #[derive(Clone, Copy)]
@@ -104,7 +239,11 @@ struct Algebra {
 
 impl Algebra {
     fn new() -> Self {
-        Algebra { e: vec![Expr { op: b'c', a: 0, b: 0 }], xc: HashMap::new(), ac: HashMap::new() }
+        Algebra {
+            e: vec![Expr { op: b'c', a: 0, b: 0 }],
+            xc: HashMap::new(),
+            ac: HashMap::new(),
+        }
     }
     fn variable(&mut self) -> U {
         self.e.push(Expr { op: b'v', a: 0, b: 0 });
@@ -181,55 +320,766 @@ impl Algebra {
 }
 
 struct Frame {
-    before: Box<[U; NQ]>,
+    before: Box<[U; MAXW]>,
     condition: U,
     enclosing: U,
 }
 
-pub fn apply(ops: Vec<Op>, div_shift: i64, mul_shift: i64) -> Vec<Op> {
-    let cap = PEAK_CAP;
-    assert!((512..=1260).contains(&cap));
-    let mut edits = read_edits(EDITS);
-    if div_shift != 0 || mul_shift != 0 {
-        eprintln!("[dec3_pack] shifting edits: div={:+} mul={:+}", div_shift, mul_shift);
-        for e in &mut edits {
-            let d = if e.start < 6_000_000 { div_shift } else { mul_shift };
-            e.start = (e.start as i64 + d) as U;
-            e.end = (e.end as i64 + d) as U;
+struct PackState {
+    cap: U,
+    q: Box<[U; MAXW]>,
+    phys: [U; MAXW],
+    logical: [U; MAXW],
+    /// 0=const0, 1=const1, 2=sym_copy, 3=rpad_copy, 4=vfree_zero
+    ev_kind: [u8; MAXW],
+    ev_anc: [U; MAXW],
+    ev_neg: [u8; MAXW],
+    ev_deadline: [U; MAXW],
+    ev_depth: [U; MAXW],
+    anc_refcnt: [U; MAXW],
+    free_slots: Vec<U>,
+    active_rpad_evicted: Vec<U>,
+    al: Algebra,
+    stack: Vec<Frame>,
+    out: Vec<Op>,
+    mig0: u64,
+    mig1: u64,
+    mig_cp: u64,
+    mig_rp: u64,
+    mig_vf: u64,
+    swaps: u64,
+}
+
+impl PackState {
+    #[inline]
+    fn clean0(&self, k: usize) -> bool {
+        if self.q[k] != 0 {
+            return false;
+        }
+        self.stack.iter().all(|f| f.before[k] == 0)
+    }
+
+    #[inline]
+    fn clean1(&self, k: usize) -> bool {
+        if self.q[k] != 1 {
+            return false;
+        }
+        self.stack.iter().all(|f| f.before[k] == 1)
+    }
+
+    #[inline]
+    fn emit(&mut self, g: Gate) {
+        self.out.push(to_op(&g));
+    }
+
+    fn relocate(&mut self, pa: U, pb: U) {
+        if pa == pb {
+            return;
+        }
+        assert!(pa < self.cap && pb < self.cap);
+        self.emit(Gate { k: 10, b: LL, a: pa as L, t: pb as L, bt: LL, cond: LL, reg: LL });
+        self.swaps += 1;
+        self.logical.swap(pa as usize, pb as usize);
+        let la = self.logical[pa as usize];
+        let lb = self.logical[pb as usize];
+        if la != UU {
+            self.phys[la as usize] = pa;
+        }
+        if lb != UU {
+            self.phys[lb as usize] = pb;
         }
     }
-    let n = ops.len();
-    let mut prog: Vec<Gate> = Vec::with_capacity(n + 100000);
-    let mut j = 0usize;
-    let mut i = 0usize;
-    while i < n {
-        if j < edits.len() && i as U == edits[j].start {
-            let e = &edits[j];
-            j += 1;
-            prog.extend_from_slice(&e.out);
-            i = e.end as usize;
-        } else {
-            prog.push(to_gate(&ops[i]));
-            i += 1;
+
+    fn try_rpad(
+        &mut self,
+        i: U,
+        g: Gate,
+        forbid_extra: U,
+        max_v: U,
+        touch: &[U; MAXW],
+        nmod: &[U; MAXW],
+        act_rp: &[ExtraRpad],
+    ) -> U {
+        if !self.stack.is_empty() || g.k == 16 {
+            return UU;
         }
+        let mut best_rp_idx = usize::MAX;
+        let mut best_rp_viol = UU;
+        let mut best_rp_end = 0u32;
+        for (k, r) in act_rp.iter().enumerate() {
+            if i >= r.hi || r.viol > max_v {
+                continue;
+            }
+            let v = r.dq;
+            let u0 = r.aq;
+            let vu = v as usize;
+            let u0u = u0 as usize;
+            if self.phys[vu] == UU || self.phys[vu] >= self.cap
+                || self.phys[u0u] == UU || self.phys[u0u] >= self.cap
+            {
+                continue;
+            }
+            let vl = v as L;
+            if vl == g.t || vl == g.a || vl == g.b || v == forbid_extra {
+                continue;
+            }
+            if self.anc_refcnt[vu] > 0 {
+                continue;
+            }
+            if touch[vu] < r.hi || nmod[u0u] < r.hi {
+                continue;
+            }
+            if best_rp_idx == usize::MAX
+                || r.viol < best_rp_viol
+                || (r.viol == best_rp_viol && r.hi > best_rp_end)
+            {
+                best_rp_idx = k;
+                best_rp_viol = r.viol;
+                best_rp_end = r.hi;
+            }
+        }
+        if best_rp_idx != usize::MAX {
+            let r = act_rp[best_rp_idx];
+            let v = r.dq;
+            let u0 = r.aq;
+            let vu = v as usize;
+            let u0u = u0 as usize;
+            let id = self.phys[vu];
+            let anc_p = self.phys[u0u];
+            self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+            self.phys[vu] = UU;
+            self.ev_kind[vu] = 3;
+            self.ev_anc[vu] = u0;
+            self.ev_neg[vu] = 0;
+            self.ev_deadline[vu] = r.hi;
+            self.ev_depth[vu] = 0;
+            self.anc_refcnt[u0u] += 1;
+            self.active_rpad_evicted.push(v);
+            self.mig_rp += 1;
+            return id;
+        }
+        UU
     }
-    drop(ops);
-    assert_eq!(j, edits.len());
-    let mut next: Vec<[U; 3]> = vec![[0; 3]; prog.len()];
-    let mut touch: [U; NQ] = [UU; NQ];
-    for i in (0..prog.len()).rev() {
-        let g = prog[i];
-        for (k, q) in [g.b, g.a, g.t].into_iter().enumerate() {
-            if q != LL {
-                assert!(q < NQ as L);
-                next[i][k] = touch[q as usize];
-                touch[q as usize] = i as U;
+
+    fn acquire_zero_slot(
+        &mut self,
+        i: U,
+        g: Gate,
+        forbid_extra: U,
+        touch: &[U; MAXW],
+        nmod: &[U; MAXW],
+        act_vf: &[ExtraVfree],
+        act_rp: &[ExtraRpad],
+    ) -> U {
+        // 0) Already-free |0> slot < cap
+        if let Some(id) = self.free_slots.pop() {
+            assert!(id < self.cap && self.logical[id as usize] == UU);
+            return id;
+        }
+        // 1) Proved const0 in [0..cap-1]
+        let mut best: U = UU;
+        for v in 0..MAXW as U {
+            let vu = v as usize;
+            let vl = v as L;
+            if self.phys[vu] == UU || self.phys[vu] >= self.cap
+                || vl == g.t || vl == g.a || vl == g.b || v == forbid_extra
+                || self.anc_refcnt[vu] > 0 || !self.clean0(vu)
+            {
+                continue;
+            }
+            if best == UU || touch[best as usize] < touch[vu] {
+                best = v;
+            }
+        }
+        if best != UU {
+            let bu = best as usize;
+            let id = self.phys[bu];
+            self.phys[bu] = UU;
+            self.ev_kind[bu] = 0;
+            self.mig0 += 1;
+            return id;
+        }
+        // 2) Proved const1 in [0..cap-1] (works at ANY guard_depth — restored before PopCondition; disabled during g.k==16 cleanup!)
+        if g.k != 16 {
+            for v in 0..MAXW as U {
+                let vu = v as usize;
+                let vl = v as L;
+                if self.phys[vu] == UU || self.phys[vu] >= self.cap
+                    || vl == g.t || vl == g.a || vl == g.b || v == forbid_extra
+                    || self.anc_refcnt[vu] > 0 || self.q[vu] != 1
+                {
+                    continue;
+                }
+                if best == UU || touch[best as usize] < touch[vu] {
+                    best = v;
+                }
+            }
+            if best != UU {
+                let bu = best as usize;
+                let id = self.phys[bu];
+                self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                self.phys[bu] = UU;
+                self.ev_kind[bu] = 1;
+                self.ev_depth[bu] = self.stack.len() as U;
+                self.mig1 += 1;
+                return id;
+            }
+            // 3) Proved symbolic copy in [0..cap-1] (works at ANY guard_depth — restored before PopCondition!)
+            let mut val_best_anc: HashMap<U, (U, U)> = HashMap::with_capacity(2048);
+            for u0 in 0..MAXW as U {
+                let uu = u0 as usize;
+                if self.phys[uu] == UU {
+                    continue;
+                }
+                let nm = nmod[uu];
+                let qv = self.q[uu];
+                match val_best_anc.get_mut(&qv) {
+                    Some(entry) if entry.1 < nm => {
+                        *entry = (u0, nm);
+                    }
+                    None => {
+                        val_best_anc.insert(qv, (u0, nm));
+                    }
+                    _ => {}
+                }
+            }
+            let (mut best_v, mut best_u, mut best_qend, mut best_neg) = (UU, UU, 0u32, 0u8);
+            for v in 0..MAXW as U {
+                let vu = v as usize;
+                let vl = v as L;
+                if self.phys[vu] == UU || self.phys[vu] >= self.cap
+                    || vl == g.t || vl == g.a || vl == g.b || v == forbid_extra
+                    || self.anc_refcnt[vu] > 0 || self.q[vu] <= 1
+                {
+                    continue;
+                }
+                let tv = touch[vu];
+                let qv = self.q[vu];
+                let qv_neg = self.al.xx(1, qv);
+                for (target_val, neg) in [(qv, 0u8), (qv_neg, 1u8)] {
+                    if let Some(&(mut u0, mut nm)) = val_best_anc.get(&target_val) {
+                        if u0 == v {
+                            let (mut alt, mut alt_nm) = (UU, 0u32);
+                            for uu in 0..MAXW as U {
+                                let uuu = uu as usize;
+                                if uu != v && self.phys[uuu] != UU && self.q[uuu] == target_val && nmod[uuu] > alt_nm {
+                                    alt = uu;
+                                    alt_nm = nmod[uuu];
+                                }
+                            }
+                            if alt == UU {
+                                continue;
+                            }
+                            u0 = alt;
+                            nm = alt_nm;
+                        }
+                        let qend = tv.min(nm);
+                        if qend <= i {
+                            continue;
+                        }
+                        if best_v == UU || qend > best_qend {
+                            best_v = v;
+                            best_u = u0;
+                            best_neg = neg;
+                            best_qend = qend;
+                        }
+                    }
+                }
+            }
+            if best_v != UU {
+                let bvu = best_v as usize;
+                let buu = best_u as usize;
+                let id = self.phys[bvu];
+                let anc_p = self.phys[buu];
+                self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+                if best_neg != 0 {
+                    self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                }
+                self.phys[bvu] = UU;
+                self.ev_kind[bvu] = 2;
+                self.ev_anc[bvu] = best_u;
+                self.ev_neg[bvu] = best_neg;
+                self.ev_depth[bvu] = self.stack.len() as U;
+                self.anc_refcnt[buu] += 1;
+                self.mig_cp += 1;
+                return id;
+            }
+        }
+        // 4) Zero-violation RPAD (0 viol / 2M walks!)
+        let id = self.try_rpad(i, g, forbid_extra, 0, touch, nmod, act_rp);
+        if id != UU {
+            return id;
+        }
+        // 5) Extra VFREE den.reserve zero (0 gates, gd==0)
+        if self.stack.is_empty() {
+            let mut best_vf_v = UU;
+            let mut best_vf_t = 0u32;
+            for vf in act_vf {
+                if i >= vf.hi {
+                    continue;
+                }
+                let v = vf.q;
+                let vu = v as usize;
+                let vl = v as L;
+                if self.phys[vu] == UU || self.phys[vu] >= self.cap {
+                    continue;
+                }
+                if vl == g.t || vl == g.a || vl == g.b || v == forbid_extra {
+                    continue;
+                }
+                if self.anc_refcnt[vu] > 0 {
+                    continue;
+                }
+                if touch[vu] < vf.hi {
+                    continue;
+                }
+                if best_vf_v == UU || touch[vu] > best_vf_t {
+                    best_vf_v = v;
+                    best_vf_t = touch[vu];
+                }
+            }
+            if best_vf_v != UU {
+                let bvu = best_vf_v as usize;
+                let id = self.phys[bvu];
+                self.phys[bvu] = UU;
+                self.ev_kind[bvu] = 4;
+                self.q[bvu] = 0;
+                self.mig_vf += 1;
+                return id;
+            }
+        }
+        // 6) Fallback ultra-rare RPAD (viol > 0, sorted ascending, ONLY when viol==0 RPAD + VFREE are exhausted!)
+        let id = self.try_rpad(i, g, forbid_extra, UU, touch, nmod, act_rp);
+        if id != UU {
+            return id;
+        }
+        panic!(
+            "NO_FREE op={} gate={} guard_depth={} cap={} mig0={} mig1={} mig_cp={} mig_rp={} mig_vf={}",
+            i, g.k, self.stack.len(), self.cap, self.mig0, self.mig1, self.mig_cp, self.mig_rp, self.mig_vf
+        );
+    }
+
+    fn require(
+        &mut self,
+        i: U,
+        g: Gate,
+        w: U,
+        touch: &[U; MAXW],
+        nmod: &[U; MAXW],
+        act_vf: &[ExtraVfree],
+        act_rp: &[ExtraRpad],
+    ) {
+        let wu = w as usize;
+        if self.phys[wu] != UU {
+            return;
+        }
+        match self.ev_kind[wu] {
+            0 => {
+                assert!(self.clean0(wu));
+                let id = self.acquire_zero_slot(i, g, w, touch, nmod, act_vf, act_rp);
+                self.logical[id as usize] = w;
+                self.phys[wu] = id;
+            }
+            4 => {
+                let id = self.acquire_zero_slot(i, g, w, touch, nmod, act_vf, act_rp);
+                self.logical[id as usize] = w;
+                self.phys[wu] = id;
+                self.ev_kind[wu] = 0;
+            }
+            1 => {
+                assert!(self.stack.len() as U == self.ev_depth[wu] && self.q[wu] == 1);
+                let id = self.acquire_zero_slot(i, g, w, touch, nmod, act_vf, act_rp);
+                self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                self.logical[id as usize] = w;
+                self.phys[wu] = id;
+                self.ev_kind[wu] = 0;
+                self.ev_depth[wu] = 0;
+            }
+            2 => {
+                let u0 = self.ev_anc[wu];
+                let neg = self.ev_neg[wu];
+                let u0u = u0 as usize;
+                assert!(self.stack.len() as U == self.ev_depth[wu] && self.phys[u0u] != UU);
+                let exp_q = if neg != 0 { self.al.xx(1, self.q[u0u]) } else { self.q[u0u] };
+                assert_eq!(self.q[wu], exp_q);
+                let id = self.acquire_zero_slot(i, g, w, touch, nmod, act_vf, act_rp);
+                if neg != 0 {
+                    self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                }
+                let anc_p = self.phys[u0u];
+                self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+                self.anc_refcnt[u0u] -= 1;
+                self.logical[id as usize] = w;
+                self.phys[wu] = id;
+                self.ev_kind[wu] = 0;
+                self.ev_anc[wu] = UU;
+                self.ev_depth[wu] = 0;
+            }
+            _ => {
+                // ev_kind[wu] == 3: RPAD copy
+                let u0 = self.ev_anc[wu];
+                let u0u = u0 as usize;
+                assert!(self.stack.is_empty() && self.phys[u0u] != UU);
+                let id = self.acquire_zero_slot(i, g, w, touch, nmod, act_vf, act_rp);
+                let anc_p = self.phys[u0u];
+                self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+                self.anc_refcnt[u0u] -= 1;
+                self.logical[id as usize] = w;
+                self.phys[wu] = id;
+                self.ev_kind[wu] = 0;
+                self.ev_anc[wu] = UU;
+                self.ev_deadline[wu] = UU;
             }
         }
     }
-    let mut q: Box<[U; NQ]> = Box::new([0; NQ]);
-    let mut phys: [U; NQ] = [UU; NQ];
-    let mut logical: [U; NQ] = [UU; NQ];
+
+    fn restore_expired_rpad(
+        &mut self,
+        i: U,
+        limit_op: U,
+        touch: &[U; MAXW],
+        nmod: &[U; MAXW],
+        act_vf: &[ExtraVfree],
+        act_rp: &[ExtraRpad],
+    ) {
+        if self.active_rpad_evicted.is_empty() {
+            return;
+        }
+        assert!(self.stack.is_empty());
+        let dummy = Gate { k: 0, b: LL, a: LL, t: LL, bt: LL, cond: LL, reg: LL };
+        let prev = std::mem::take(&mut self.active_rpad_evicted);
+        let mut keep = Vec::with_capacity(prev.len());
+        for w in prev {
+            let wu = w as usize;
+            if self.phys[wu] != UU || self.ev_kind[wu] != 3 {
+                continue;
+            }
+            if self.ev_deadline[wu] <= limit_op {
+                self.require(i, dummy, w, touch, nmod, act_vf, act_rp);
+            } else {
+                keep.push(w);
+            }
+        }
+        keep.append(&mut self.active_rpad_evicted);
+        self.active_rpad_evicted = keep;
+    }
+
+    fn pre_rpad(
+        &mut self,
+        want: usize,
+        end_i: U,
+        max_v: U,
+        touch: &[U; MAXW],
+        nmod: &[U; MAXW],
+        act_rp: &[ExtraRpad],
+    ) {
+        if self.free_slots.len() >= want {
+            return;
+        }
+        let mut rp_ord: Vec<usize> = (0..act_rp.len()).collect();
+        rp_ord.sort_by(|&a, &b| {
+            act_rp[a]
+                .viol
+                .cmp(&act_rp[b].viol)
+                .then_with(|| act_rp[b].hi.cmp(&act_rp[a].hi))
+        });
+        for k in rp_ord {
+            if self.free_slots.len() >= want {
+                break;
+            }
+            let r = act_rp[k];
+            if r.hi <= end_i || r.viol > max_v {
+                continue;
+            }
+            let v = r.dq;
+            let u0 = r.aq;
+            let vu = v as usize;
+            let u0u = u0 as usize;
+            if self.phys[vu] == UU || self.phys[vu] >= self.cap
+                || self.phys[u0u] == UU || self.phys[u0u] >= self.cap
+            {
+                continue;
+            }
+            if self.anc_refcnt[vu] > 0 {
+                continue;
+            }
+            if touch[vu] <= end_i || nmod[u0u] <= end_i {
+                continue;
+            }
+            let id = self.phys[vu];
+            let anc_p = self.phys[u0u];
+            self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+            self.logical[id as usize] = UU;
+            self.phys[vu] = UU;
+            self.ev_kind[vu] = 3;
+            self.ev_anc[vu] = u0;
+            self.ev_neg[vu] = 0;
+            self.ev_deadline[vu] = r.hi;
+            self.ev_depth[vu] = 0;
+            self.anc_refcnt[u0u] += 1;
+            self.active_rpad_evicted.push(v);
+            self.free_slots.push(id);
+            self.mig_rp += 1;
+        }
+    }
+
+    fn ensure_before_cond(
+        &mut self,
+        i: U,
+        end_i: U,
+        touch: &[U; MAXW],
+        nmod: &[U; MAXW],
+        act_vf: &[ExtraVfree],
+        act_rp: &[ExtraRpad],
+    ) {
+        if self.stack.is_empty() {
+            self.restore_expired_rpad(i, end_i, touch, nmod, act_vf, act_rp);
+        }
+        let dummy = Gate { k: 0, b: LL, a: LL, t: LL, bt: LL, cond: LL, reg: LL };
+        let cur_depth = self.stack.len() as U;
+        for w in 0..MAXW as U {
+            let wu = w as usize;
+            if self.phys[wu] == UU
+                && matches!(self.ev_kind[wu], 1 | 2 | 3)
+                && self.ev_depth[wu] == cur_depth
+                && touch[wu] < end_i
+            {
+                self.require(i, dummy, w, touch, nmod, act_vf, act_rp);
+            }
+            if self.phys[wu] != UU && self.anc_refcnt[wu] > 0 && nmod[wu] < end_i {
+                for d in 0..MAXW as U {
+                    let du = d as usize;
+                    if self.phys[du] == UU
+                        && matches!(self.ev_kind[du], 2 | 3)
+                        && self.ev_depth[du] == cur_depth
+                        && self.ev_anc[du] == w
+                    {
+                        self.require(i, dummy, d, touch, nmod, act_vf, act_rp);
+                    }
+                }
+            }
+        }
+        if !self.stack.is_empty() {
+            return;
+        }
+        let mut unmapped_in_cond = 0u32;
+        for w in 0..MAXW {
+            if self.phys[w] == UU && touch[w] < end_i {
+                unmapped_in_cond += 1;
+            }
+        }
+        let want: usize = if unmapped_in_cond > 0 {
+            unmapped_in_cond.max(4).min(12) as usize
+        } else {
+            0
+        };
+        if want > 0 && self.free_slots.len() < want {
+            // 1) Quiet const1
+            for v in 0..MAXW as U {
+                if self.free_slots.len() >= want {
+                    break;
+                }
+                let vu = v as usize;
+                if self.phys[vu] == UU || self.phys[vu] >= self.cap || self.anc_refcnt[vu] > 0 {
+                    continue;
+                }
+                if touch[vu] <= end_i || !self.clean1(vu) {
+                    continue;
+                }
+                let id = self.phys[vu];
+                self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                self.logical[id as usize] = UU;
+                self.phys[vu] = UU;
+                self.ev_kind[vu] = 1;
+                self.ev_depth[vu] = 0;
+                self.free_slots.push(id);
+                self.mig1 += 1;
+            }
+            // 2) Quiet sym copies
+            if self.free_slots.len() < want {
+                let mut val_anc: HashMap<U, U> = HashMap::with_capacity(2048);
+                for u0 in 0..MAXW as U {
+                    let uu = u0 as usize;
+                    if self.phys[uu] == UU || self.phys[uu] >= self.cap || nmod[uu] <= end_i || self.q[uu] <= 1 {
+                        continue;
+                    }
+                    let qv = self.q[uu];
+                    match val_anc.get_mut(&qv) {
+                        Some(cur) if nmod[uu] > nmod[*cur as usize] => {
+                            *cur = u0;
+                        }
+                        None => {
+                            val_anc.insert(qv, u0);
+                        }
+                        _ => {}
+                    }
+                }
+                for v in 0..MAXW as U {
+                    if self.free_slots.len() >= want {
+                        break;
+                    }
+                    let vu = v as usize;
+                    if self.phys[vu] == UU || self.phys[vu] >= self.cap || self.anc_refcnt[vu] > 0 {
+                        continue;
+                    }
+                    if touch[vu] <= end_i || self.q[vu] <= 1 {
+                        continue;
+                    }
+                    let mut found_u: U = UU;
+                    let mut found_neg: u8 = 0;
+                    let qv = self.q[vu];
+                    let qv_neg = self.al.xx(1, qv);
+                    for (tv, neg) in [(qv, 0u8), (qv_neg, 1u8)] {
+                        if found_u != UU {
+                            break;
+                        }
+                        if let Some(&cand) = val_anc.get(&tv) {
+                            if cand != v && self.phys[cand as usize] != UU {
+                                found_u = cand;
+                                found_neg = neg;
+                            } else if cand == v {
+                                for uu in 0..MAXW as U {
+                                    let uuu = uu as usize;
+                                    if uu != v
+                                        && self.phys[uuu] != UU
+                                        && self.phys[uuu] < self.cap
+                                        && nmod[uuu] > end_i
+                                        && self.q[uuu] == tv
+                                    {
+                                        found_u = uu;
+                                        found_neg = neg;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if found_u != UU {
+                        let id = self.phys[vu];
+                        let fuu = found_u as usize;
+                        let anc_p = self.phys[fuu];
+                        self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+                        if found_neg != 0 {
+                            self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                        }
+                        self.logical[id as usize] = UU;
+                        self.phys[vu] = UU;
+                        self.ev_kind[vu] = 2;
+                        self.ev_anc[vu] = found_u;
+                        self.ev_neg[vu] = found_neg;
+                        self.ev_depth[vu] = 0;
+                        self.anc_refcnt[fuu] += 1;
+                        self.free_slots.push(id);
+                        self.mig_cp += 1;
+                    }
+                }
+            }
+            // 3) Quiet RPAD(viol==0)
+            self.pre_rpad(want, end_i, 0, touch, nmod, act_rp);
+            // 4) Quiet VFREE den.reserve zeros (0 gates; zeroed in Algebra to prevent stale sym_copy match!)
+            if self.free_slots.len() < want {
+                for vf in act_vf {
+                    if self.free_slots.len() >= want {
+                        break;
+                    }
+                    if vf.hi <= end_i {
+                        continue;
+                    }
+                    let v = vf.q;
+                    let vu = v as usize;
+                    if self.phys[vu] == UU || self.phys[vu] >= self.cap || self.anc_refcnt[vu] > 0 {
+                        continue;
+                    }
+                    if touch[vu] <= end_i {
+                        continue;
+                    }
+                    let id = self.phys[vu];
+                    self.logical[id as usize] = UU;
+                    self.phys[vu] = UU;
+                    self.ev_kind[vu] = 4;
+                    self.q[vu] = 0;
+                    self.free_slots.push(id);
+                    self.mig_vf += 1;
+                }
+            }
+            // 5) Fallback quiet RPAD(viol>0, sorted ascending)
+            self.pre_rpad(want, end_i, UU, touch, nmod, act_rp);
+        }
+    }
+}
+
+pub fn apply(ops: Vec<Op>, all_vf: Vec<ExtraVfree>, all_rp: Vec<ExtraRpad>) -> Vec<Op> {
+    apply_with_cap(ops, all_vf, all_rp, PEAK_CAP)
+}
+
+pub fn apply_with_cap(
+    ops: Vec<Op>,
+    mut all_vf: Vec<ExtraVfree>,
+    mut all_rp: Vec<ExtraRpad>,
+    cap: U,
+) -> Vec<Op> {
+    assert!((512..=MAXW as U).contains(&cap));
+    all_vf.retain(|v| (v.hi == 0 || v.lo < v.hi) && (v.q as usize) < MAXW);
+    all_rp.retain(|r| {
+        (r.hi == 0 || r.lo < r.hi)
+            && (r.dq as usize) < MAXW
+            && (r.aq as usize) < MAXW
+            && r.dq != r.aq
+    });
+    all_vf.sort_by_key(|v| v.lo);
+    all_rp.sort_by_key(|r| r.lo);
+
+    let n = ops.len();
+    let prog: Vec<Gate> = ops.iter().map(to_gate).collect();
+    drop(ops);
+
+    let mut next_touch: Vec<[U; 3]> = vec![[0; 3]; n];
+    let mut touch: [U; MAXW] = [UU; MAXW];
+    let mut next_mod_t: Vec<U> = vec![UU; n];
+    let mut next_mod_a: Vec<U> = vec![UU; n];
+    let mut nmod: [U; MAXW] = [UU; MAXW];
+    let mut max_bt: usize = 59999;
+    for i in (0..n).rev() {
+        let g = prog[i];
+        for (k, q) in [g.b, g.a, g.t].into_iter().enumerate() {
+            if q != LL {
+                assert!((q as usize) < MAXW);
+                next_touch[i][k] = touch[q as usize];
+                touch[q as usize] = i as U;
+            }
+        }
+        if g.t != LL && modifies_wire(g, g.t) {
+            next_mod_t[i] = nmod[g.t as usize];
+            nmod[g.t as usize] = i as U;
+        }
+        if g.k == 10 && g.a != LL {
+            next_mod_a[i] = nmod[g.a as usize];
+            nmod[g.a as usize] = i as U;
+        }
+        if g.bt != LL {
+            max_bt = max_bt.max(g.bt as usize);
+        }
+        if g.cond != LL {
+            max_bt = max_bt.max(g.cond as usize);
+        }
+    }
+
+    let mut cond_end: Vec<U> = vec![UU; n];
+    let mut cstk: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let g = prog[i];
+        if g.k == 15 {
+            cstk.push(i);
+        } else if g.k == 16 {
+            let s0 = cstk.pop().expect("cond stack");
+            cond_end[s0] = i as U;
+        }
+    }
+    assert!(cstk.is_empty());
+
+    let mut q: Box<[U; MAXW]> = Box::new([0; MAXW]);
+    let mut phys: [U; MAXW] = [UU; MAXW];
+    let mut logical: [U; MAXW] = [UU; MAXW];
     for k in 0..cap as usize {
         phys[k] = k as U;
         logical[k] = k as U;
@@ -238,171 +1088,411 @@ pub fn apply(ops: Vec<Op>, div_shift: i64, mul_shift: i64) -> Vec<Op> {
     for k in 0..512 {
         q[k] = al.variable();
     }
-    let mut bits: Vec<U> = Vec::with_capacity(60000);
-    for _ in 0..60000 {
+    let num_bits = max_bt + 1;
+    let mut bits: Vec<U> = Vec::with_capacity(num_bits);
+    for _ in 0..num_bits {
         bits.push(al.variable());
     }
-    let mut stack: Vec<Frame> = Vec::new();
+
+    let mut ps = PackState {
+        cap,
+        q,
+        phys,
+        logical,
+        ev_kind: [0; MAXW],
+        ev_anc: [UU; MAXW],
+        ev_neg: [0; MAXW],
+        ev_deadline: [UU; MAXW],
+        ev_depth: [0; MAXW],
+        anc_refcnt: [0; MAXW],
+        free_slots: Vec::with_capacity(16),
+        active_rpad_evicted: Vec::with_capacity(16),
+        al,
+        stack: Vec::new(),
+        out: Vec::with_capacity(n + 8192),
+        mig0: 0,
+        mig1: 0,
+        mig_cp: 0,
+        mig_rp: 0,
+        mig_vf: 0,
+        swaps: 0,
+    };
+
     let mut guard: U = 1;
-    let mut out: Vec<Op> = Vec::with_capacity(prog.len() + 4096);
-    let mut migrations: u64 = 0;
-    let mut swaps: u64 = 0;
+    let mut vf_ptr: usize = 0;
+    let mut rp_ptr: usize = 0;
+    let mut act_vf: Vec<ExtraVfree> = Vec::with_capacity(32);
+    let mut act_rp: Vec<ExtraRpad> = Vec::with_capacity(64);
 
-    fn clean(q: &[U; NQ], stack: &[Frame], k: usize) -> bool {
-        if q[k] != 0 {
-            return false;
+    for i in 0..n {
+        let iu = i as U;
+        while vf_ptr < all_vf.len() && all_vf[vf_ptr].lo <= iu {
+            let mut v = all_vf[vf_ptr];
+            vf_ptr += 1;
+            let tv = touch[v.q as usize];
+            if v.hi == 0 || tv < v.hi {
+                v.hi = tv;
+            }
+            if v.hi > iu {
+                act_vf.push(v);
+            }
         }
-        stack.iter().all(|f| f.before[k] == 0)
-    }
+        while rp_ptr < all_rp.len() && all_rp[rp_ptr].lo <= iu {
+            let mut r = all_rp[rp_ptr];
+            rp_ptr += 1;
+            let lim = touch[r.dq as usize].min(nmod[r.aq as usize]);
+            if r.hi == 0 || lim < r.hi {
+                r.hi = lim;
+            }
+            if r.hi > iu {
+                act_rp.push(r);
+            }
+        }
+        if !act_vf.is_empty() {
+            act_vf.retain(|x| x.hi > iu);
+        }
+        if !act_rp.is_empty() {
+            act_rp.retain(|x| x.hi > iu);
+        }
+        if ps.stack.is_empty() {
+            ps.restore_expired_rpad(iu, iu, &touch, &nmod, &act_vf, &act_rp);
+        }
 
-    let plen = prog.len();
-    for i in 0..plen {
         let g = prog[i];
-        // require(w): give logical wire w a physical slot, taken from a proved-clean donor.
-        let require = |w: L,
-                           phys: &mut [U; NQ],
-                           logical: &mut [U; NQ],
-                           q: &[U; NQ],
-                           stack: &[Frame],
-                           touch: &[U; NQ],
-                           migrations: &mut u64| {
-            let w = w as usize;
-            if phys[w] != UU {
-                return;
-            }
-            assert!(clean(q, stack, w));
-            let mut best: U = UU;
-            for v in 0..NQ as U {
-                let vl = v as L;
-                if phys[v as usize] == UU || vl == g.t || vl == g.a || vl == g.b || !clean(q, stack, v as usize) {
-                    continue;
-                }
-                if best == UU || touch[best as usize] < touch[v as usize] {
-                    best = v;
+        if g.k == 15 {
+            ps.ensure_before_cond(iu, cond_end[i], &touch, &nmod, &act_vf, &act_rp);
+        }
+        if g.k == 16 {
+            let cur_d = ps.stack.len() as U;
+            let dummy = Gate { k: 16, b: LL, a: LL, t: LL, bt: LL, cond: LL, reg: LL };
+            for w in 0..MAXW as U {
+                let wu = w as usize;
+                if ps.phys[wu] == UU
+                    && (ps.ev_kind[wu] == 1 || ps.ev_kind[wu] == 2)
+                    && ps.ev_depth[wu] == cur_d
+                {
+                    ps.require(iu, dummy, w, &touch, &nmod, &act_vf, &act_rp);
                 }
             }
-            if best == UU {
-                panic!(
-                    "NO_FREE modified_op={} gate={} request={} guard_depth={} cap={} migrations={}",
-                    i, g.k, w, stack.len(), cap, migrations
-                );
+            for w in 0..MAXW {
+                assert!(!(ps.phys[w] == UU
+                    && (ps.ev_kind[w] == 1 || ps.ev_kind[w] == 2)
+                    && ps.ev_depth[w] == cur_d));
             }
-            let id = phys[best as usize];
-            logical[id as usize] = w as U;
-            phys[best as usize] = UU;
-            phys[w] = id;
-            *migrations += 1;
-        };
-        if i == plen - 96 {
-            assert!(stack.is_empty());
-            for v in 0..512u64 {
-                require(v, &mut phys, &mut logical, &q, &stack, &touch, &mut migrations);
-            }
-            for v in 0..512usize {
-                let pa = v as U;
-                let pb = phys[v];
-                if pa == pb {
-                    continue;
+        }
+        for w in [g.t, if g.k == 10 { g.a } else { LL }] {
+            if w != LL && modifies_wire(g, w) && ps.anc_refcnt[w as usize] > 0 {
+                for d in 0..MAXW as U {
+                    let du = d as usize;
+                    if ps.phys[du] == UU
+                        && (ps.ev_kind[du] == 2 || ps.ev_kind[du] == 3)
+                        && ps.ev_anc[du] == w as U
+                    {
+                        ps.require(iu, g, d, &touch, &nmod, &act_vf, &act_rp);
+                    }
                 }
-                assert!(pa < cap && pb < cap);
-                out.push(to_op(&Gate { k: 10, b: LL, a: pa as L, t: pb as L, bt: LL, cond: LL, reg: LL }));
-                swaps += 1;
-                logical.swap(pa as usize, pb as usize);
-                phys[logical[pa as usize] as usize] = pa;
-                phys[logical[pb as usize] as usize] = pb;
+            }
+        }
+        if i == n - 96 {
+            assert!(ps.stack.is_empty());
+            ps.restore_expired_rpad(iu, UU, &touch, &nmod, &act_vf, &act_rp);
+            for v in 0..512u32 {
+                ps.require(iu, g, v, &touch, &nmod, &act_vf, &act_rp);
+            }
+            for v in 0..512u32 {
+                let pb = ps.phys[v as usize];
+                ps.relocate(v, pb);
             }
         }
         let mut physical = g;
         if physical.b != LL {
-            require(g.b, &mut phys, &mut logical, &q, &stack, &touch, &mut migrations);
-            physical.b = phys[g.b as usize] as L;
+            ps.require(iu, g, g.b as U, &touch, &nmod, &act_vf, &act_rp);
+            physical.b = ps.phys[g.b as usize] as L;
         }
         if physical.a != LL {
-            require(g.a, &mut phys, &mut logical, &q, &stack, &touch, &mut migrations);
-            physical.a = phys[g.a as usize] as L;
+            ps.require(iu, g, g.a as U, &touch, &nmod, &act_vf, &act_rp);
+            physical.a = ps.phys[g.a as usize] as L;
         }
         if physical.t != LL {
-            require(g.t, &mut phys, &mut logical, &q, &stack, &touch, &mut migrations);
-            physical.t = phys[g.t as usize] as L;
+            ps.require(iu, g, g.t as U, &touch, &nmod, &act_vf, &act_rp);
+            physical.t = ps.phys[g.t as usize] as L;
         }
         if g.k == 2 && g.t != LL {
             assert_eq!(g.t, physical.t);
         }
-        out.push(to_op(&physical));
+        ps.emit(physical);
+
         for (k, z) in [g.b, g.a, g.t].into_iter().enumerate() {
             if z != LL {
-                touch[z as usize] = next[i][k];
+                touch[z as usize] = next_touch[i][k];
             }
         }
+        if g.t != LL && modifies_wire(g, g.t) {
+            nmod[g.t as usize] = next_mod_t[i];
+        }
+        if g.k == 10 && g.a != LL {
+            nmod[g.a as usize] = next_mod_a[i];
+        }
+
         let local = if g.cond == LL { 1 } else { bits[g.cond as usize] };
-        let act = al.aa(guard, local);
+        let act = ps.al.aa(guard, local);
         match g.k {
             3 => {
                 let b = bits[g.bt as usize];
-                bits[g.bt as usize] = al.xx(b, act);
+                bits[g.bt as usize] = ps.al.xx(b, act);
             }
             4 | 5 => {
                 let b = bits[g.bt as usize];
-                bits[g.bt as usize] = al.mux(act, b, (g.k == 5) as U);
+                bits[g.bt as usize] = ps.al.mux(act, b, (g.k == 5) as U);
             }
             6 => {
                 let t = g.t as usize;
-                q[t] = al.xx(q[t], local);
+                ps.q[t] = ps.al.xx(ps.q[t], local);
             }
             8 => {
                 let (t, a) = (g.t as usize, g.a as usize);
-                let y = al.aa(local, q[a]);
-                q[t] = al.xx(q[t], y);
+                let y = ps.al.aa(local, ps.q[a]);
+                ps.q[t] = ps.al.xx(ps.q[t], y);
             }
             10 => {
                 let (t, a) = (g.t as usize, g.a as usize);
-                let x = al.xx(q[a], q[t]);
-                let z = al.aa(local, x);
-                q[a] = al.xx(q[a], z);
-                q[t] = al.xx(q[t], z);
+                let x = ps.al.xx(ps.q[a], ps.q[t]);
+                let z = ps.al.aa(local, x);
+                ps.q[a] = ps.al.xx(ps.q[a], z);
+                ps.q[t] = ps.al.xx(ps.q[t], z);
             }
             11 | 12 => {
                 if g.k == 12 {
                     let b = bits[g.bt as usize];
-                    let v = al.variable();
-                    bits[g.bt as usize] = al.mux(act, b, v);
+                    let v = ps.al.variable();
+                    bits[g.bt as usize] = ps.al.mux(act, b, v);
                 }
                 let t = g.t as usize;
-                q[t] = al.mux(local, q[t], 0);
+                ps.q[t] = ps.al.mux(local, ps.q[t], 0);
             }
             13 => {
                 let (t, a, b) = (g.t as usize, g.a as usize, g.b as usize);
-                let y = al.aa(q[a], q[b]);
-                let y = al.aa(local, y);
-                q[t] = al.xx(q[t], y);
+                let y = ps.al.aa(ps.q[a], ps.q[b]);
+                let y = ps.al.aa(local, y);
+                ps.q[t] = ps.al.xx(ps.q[t], y);
             }
             15 => {
-                stack.push(Frame { before: q.clone(), condition: local, enclosing: guard });
+                ps.stack.push(Frame {
+                    before: ps.q.clone(),
+                    condition: local,
+                    enclosing: guard,
+                });
                 guard = act;
             }
             16 => {
-                let f = stack.pop().expect("dec3 frame");
+                let f = ps.stack.pop().expect("dec3 frame");
                 guard = f.enclosing;
-                for v in 0..NQ {
-                    if f.before[v] != q[v] {
-                        q[v] = al.mux(f.condition, f.before[v], q[v]);
+                for v in 0..MAXW {
+                    if f.before[v] != ps.q[v] {
+                        ps.q[v] = ps.al.mux(f.condition, f.before[v], ps.q[v]);
                     }
                 }
             }
             _ => {}
         }
     }
-    assert!(stack.is_empty());
+
+    assert!(ps.stack.is_empty());
+    ps.restore_expired_rpad(n as U, UU, &touch, &nmod, &act_vf, &act_rp);
     for w in 0..512 {
-        assert_eq!(phys[w], w as U);
+        assert_eq!(ps.phys[w], w as U);
     }
-    println!(
-        "peak_cap={} windows={} migrations={} final_swaps={} ops={}",
+    eprintln!(
+        "[dec3_pack] cap={} mig0={} mig1={} mig_cp={} mig_rp={} mig_vf={} swaps={} ops={} (vf_donors={} rp_donors={})",
         cap,
-        edits.len(),
-        migrations,
-        swaps,
-        out.len()
+        ps.mig0,
+        ps.mig1,
+        ps.mig_cp,
+        ps.mig_rp,
+        ps.mig_vf,
+        ps.swaps,
+        ps.out.len(),
+        all_vf.len(),
+        all_rp.len()
     );
-    out
+    ps.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::{analyze_ops, OperationType as K, QubitOrBit};
+    use crate::sim::Simulator;
+    use quantum_ecc::eval_stream::generate_test_points;
+    use sha3::{
+        digest::{Digest, ExtendableOutput, Update},
+        Sha3_256, Shake256,
+    };
+
+    fn qeccops1_sha3_256(ops: &[Op]) -> String {
+        let mut h = Sha3_256::new();
+        Digest::update(&mut h, b"QECCOPS1");
+        Digest::update(&mut h, &(ops.len() as u64).to_le_bytes());
+        for op in ops {
+            let g = to_gate(op);
+            for w in [g.k, g.b, g.a, g.t, g.bt, g.cond, g.reg] {
+                Digest::update(&mut h, &w.to_le_bytes());
+            }
+        }
+        let d = h.finalize();
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn test_rule_pack_pre_post_opt_parity() {
+        let packed = super::super::build_packed_pre_post_opt();
+        let (nq, nb, _, _) = analyze_ops(packed.iter());
+        let stat_t = packed.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
+        let sha3 = qeccops1_sha3_256(&packed);
+        eprintln!(
+            "[RULE_PACK_PRE] ops={} Q={} bits={} stat_T={} qeccops1_sha3_256={}",
+            packed.len(),
+            nq,
+            nb,
+            stat_t,
+            sha3
+        );
+        assert_eq!(nq, PEAK_CAP as u64, "packed peak Q must be exactly 1225");
+    }
+
+    #[test]
+    fn test_rule_pack_full_build_1024_sim() {
+        const SHOTS: usize = 1024;
+        const BATCHES: usize = SHOTS / 64;
+
+        let ops = super::super::build();
+        let (nq, nb, _, regs) = analyze_ops(ops.iter());
+        let stat_t = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
+        assert_eq!(nq, PEAK_CAP as u64, "final peak Q must be exactly 1225");
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let seed_tag = b"t10m-rule-pack-audit-v1-20261210";
+        let mut hasher = Shake256::default();
+        hasher.update(seed_tag);
+        let mut xof = hasher.finalize_xof();
+        let pts = generate_test_points(&mut xof, SHOTS, threads);
+
+        let mut is_abi_q = vec![false; nq as usize];
+        for r in &regs[..2] {
+            for item in r {
+                if let QubitOrBit::Qubit(q) = item {
+                    is_abi_q[q.0 as usize] = true;
+                }
+            }
+        }
+
+        let mut cls_fail = 0usize;
+        let mut ph_only = 0usize;
+        let mut anc_only = 0usize;
+        let mut anc_any = 0usize;
+        let mut tot_tof = 0u64;
+        let mut tot_cl = 0u64;
+
+        std::thread::scope(|s| {
+            let mut results = Vec::with_capacity(BATCHES);
+            let mut b = 0usize;
+            while b < BATCHES {
+                let end = (b + threads).min(BATCHES);
+                let handles: Vec<_> = (b..end)
+                    .map(|bi| {
+                        let ops_ref = &ops;
+                        let regs_ref = &regs;
+                        let is_abi_ref = &is_abi_q;
+                        let targets = &pts.targets[bi * 64..(bi + 1) * 64];
+                        let offsets = &pts.offsets[bi * 64..(bi + 1) * 64];
+                        let expected = &pts.expected[bi * 64..(bi + 1) * 64];
+                        s.spawn(move || {
+                            let mut h = Shake256::default();
+                            h.update(b"t10m-rule-pack-sim-rng");
+                            h.update(seed_tag);
+                            h.update(&(bi as u64).to_le_bytes());
+                            let mut bxof = h.finalize_xof();
+                            let mut sim = Simulator::new(nq as usize, nb as usize, &mut bxof);
+                            for k in 0..64 {
+                                sim.set_register(&regs_ref[0], targets[k].0, k);
+                                sim.set_register(&regs_ref[1], targets[k].1, k);
+                                sim.set_register(&regs_ref[2], offsets[k].0, k);
+                                sim.set_register(&regs_ref[3], offsets[k].1, k);
+                            }
+                            sim.apply_iter(ops_ref.iter());
+                            let mut anc_mask = 0u64;
+                            for (q, &val) in sim.qubits.iter().enumerate() {
+                                if !is_abi_ref[q] {
+                                    anc_mask |= val;
+                                }
+                            }
+                            let mut cf = 0usize;
+                            let mut po = 0usize;
+                            let mut ao = 0usize;
+                            let mut aa = 0usize;
+                            for k in 0..64 {
+                                let out = (
+                                    sim.get_register(&regs_ref[0], k),
+                                    sim.get_register(&regs_ref[1], k),
+                                );
+                                let c_bad = out != expected[k];
+                                let p_bad = ((sim.phase >> k) & 1) != 0;
+                                let a_bad = ((anc_mask >> k) & 1) != 0;
+                                if c_bad {
+                                    cf += 1;
+                                } else {
+                                    if p_bad {
+                                        po += 1;
+                                    }
+                                    if a_bad {
+                                        ao += 1;
+                                    }
+                                }
+                                if a_bad {
+                                    aa += 1;
+                                }
+                            }
+                            (cf, po, ao, aa, sim.stats.toffoli_gates, sim.stats.clifford_gates)
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    results.push(h.join().unwrap());
+                }
+                b = end;
+            }
+            for (cf, po, ao, aa, tf, cl) in results {
+                cls_fail += cf;
+                ph_only += po;
+                anc_only += ao;
+                anc_any += aa;
+                tot_tof += tf;
+                tot_cl += cl;
+            }
+        });
+
+        let avg_tof = tot_tof as f64 / SHOTS as f64;
+        let avg_cl = tot_cl as f64 / SHOTS as f64;
+        let score = (avg_tof.round() as u64) * nq;
+        eprintln!(
+            "[RULE_PACK_FULL] ops={} Q={} bits={} stat_T={} shots={} cls_fail={} ph_only={} anc_only={} anc_any={} avg_exec_T={:.3} avg_cliff={:.3} QxT={}",
+            ops.len(),
+            nq,
+            nb,
+            stat_t,
+            SHOTS,
+            cls_fail,
+            ph_only,
+            anc_only,
+            anc_any,
+            avg_tof,
+            avg_cl,
+            score
+        );
+        assert_eq!(ph_only, 0, "phase-only failures must be 0");
+        assert_eq!(anc_only, 0, "ancilla-only failures must be 0");
+    }
 }

@@ -2544,10 +2544,6 @@ fn count_toffoli(ops: &[COp]) -> usize {
 }
 
 pub fn apply(mut ops: Vec<Op>) -> Vec<Op> {
-    if std::env::var("LUMBDA_NO_POST_OPT").ok().as_deref() == Some("1") {
-        eprintln!("[post_opt] skipped (LUMBDA_NO_POST_OPT=1)");
-        return ops;
-    }
     let t0 = Instant::now();
     let ops_before = ops.len();
     let tail = if has_tail_nonce(&ops) {
@@ -2556,25 +2552,7 @@ pub fn apply(mut ops: Vec<Op>) -> Vec<Op> {
         None
     };
 
-    let mode = std::env::var("LUMBDA_POST_MODE").unwrap_or_else(|_| "wave2b".to_string());
-    if mode == "wave2b_only" {
-        let tof_before = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
-        let ops_in = ops.len();
-        ops = super::wave2b::apply_wave2a(ops);
-        if let Some(mut cur) = pack_ops(&ops) {
-            pass_compact(&mut cur);
-            unpack_ops(&cur, &mut ops);
-        }
-        let tof_after = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
-        if let Some(t) = tail { ops.extend(t); }
-        eprintln!(
-            "[post_opt:wave2b_only] ops {} -> {} (raw {}), static T {} -> {} ({:+}) in {:.3}s",
-            ops_before, ops.len(), ops_in, tof_before, tof_after,
-            tof_after as isize - tof_before as isize, t0.elapsed().as_secs_f64()
-        );
-        return ops;
-    }
-
+    let mode = "wave2b";
     let Some(mut cur) = pack_ops(&ops) else {
         if let Some(t) = tail { ops.extend(t); }
         return ops;
@@ -2667,9 +2645,7 @@ mod tests {
         const SHOTS: usize = 1024;
         const BATCHES: usize = SHOTS / 64;
 
-        std::env::set_var("LUMBDA_NO_POST_OPT", "1");
-        let ops_pre = super::super::build();
-        std::env::remove_var("LUMBDA_NO_POST_OPT");
+        let ops_pre = super::super::build_packed_pre_post_opt();
         let ops_post = apply(ops_pre.clone());
 
         let (nq_pre, nb_pre, _, regs_pre) = analyze_ops(ops_pre.iter());
