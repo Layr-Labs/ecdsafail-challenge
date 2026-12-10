@@ -1,26 +1,14 @@
-//! v2 : the review's four latent guards G1..G4 coded in (SL_COND_NOGUARD=1 turns
-//! them off), and its print-only premise census (SL_COND_RVDIAG=1).
-//! cond pass: exact op-stream post-passes over Toffolis whose result is consumed only by phases or
-//! by a measurement or reset, or that need no Toffoli at all. Research switch `SL_COND` (unset or "0": the gate list
-//! byte for byte):
+//! Exact op-stream post-passes over Toffolis (`final_cap_cleanup` m/f levers and
+//! `final_conditional_ands` s lever; all guards G1..G4 permanently enabled, zero
+//! runtime environment controls):
 //!   m  a CCX whose AND equals one control's value (the other control holds 1, or both hold one value) -> CX
-//!   u  a CCX that XORs a wire's whole AND back out (the wire is 0 after it) -> HMR into a fresh bit + CZ(a, b) under it
 //!   f  a CCX whose result is read only by Z gates before its wire is measured, reset, or the same AND is XORed in
 //!      again -> Clifford phases on the operands' values (a CZ of two wires holding them, or of affine forms of them);
 //!      at a measured end the builder's own fix CZ on the same two values is deleted
 //!   s  a CCX every read of which runs under one classical bit c (a measurement made after the CCX) -> moved to
 //!      just after c exists (its operands rebuilt there as affine forms, CX only) and built under c; its measured
-//!      erase's phase fix is put under c too (technique 4: build the AND only under the bit that decides its read)
-//!   r  K3a measurement absorption generalized: a reset end (the wire is 0 there on every correct shot), writes under
-//!      conditions, windows followed through swaps; the wire is measured before the writes, which become phases under
-//!      the outcome (a measured end hands the moved outcome to its bit and keeps an idle reset)
-//! `SL_COND=1` means "mufsr". `SL_COND_FAULT=f|r|u|u2` breaks one site of that lever (u2: every u site) on purpose
-//! (diagnostic only).
-//! `SL_COND_ALIGN=1` (diagnostic only, never a candidate): the UNCHANGED gate list with an idle reset of a fresh wire
-//! wherever u and r would add a measurement, so it draws the candidate's random words in the candidate's order and
-//! can be compared with it shot for shot (dcd525d's aligned copy).
-//! m and f keep every measurement in place (the checker's random words stay aligned); u and r add one measurement a
-//! site, so later random words shift.
+//!      erase's phase fix is put under c too (build the AND only under the bit that decides its read)
+//! m, f, and s keep every measurement slot in place (the checker's random words stay aligned).
 //! Values are hash-consed (atoms: opaque, AND, conditioned; XOR = canonical sets of atoms), so equal ids are equal
 //! Boolean functions; contexts are sets of classical bit VALUES (a push captures the value, as the simulator does).
 
