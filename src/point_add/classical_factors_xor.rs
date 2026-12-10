@@ -419,3 +419,4 @@ pub(crate) fn simplify_classical(ops:Vec<Op>)->Vec<Op>{
  eprintln!("CLASSICAL_XOR_FACTORS native_hits={hits} complement_hits={complement_hits} condition_depth_proxy_saving={proxy} measurements_added=0 quantum_scratch_added=0");
  out
 }
+
