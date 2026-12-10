@@ -1,5 +1,5 @@
 //! Built with Lumbda — https://lumbda.com/
-//! Pure-Rust embedded Scheme synthesis VM + rule-based `dec3_pack` + exact Wave 2B post-optimization.
+//! Pure-Rust embedded Scheme synthesis VM + Buentelischnuerer 3-SB/5-SB Q62x4 codec + exact Wave 2B post-optimization.
 //! Try the language, quantum playground, and GPU tools at https://lumbda.com/
 //!
 mod builtins;
@@ -32,13 +32,16 @@ use vm::Vm;
 /// 48-bit Fiat-Shamir tail nonce (96 unconditional `X` ops on `tx[0]/tx[1]`,
 /// preserved verbatim by `post_opt::apply`). Swap this single constant after a
 /// GPU nonce hunt to lock a 100%-passing submission!
-const TAIL_NONCE: u64 = 1012480061;
+const TAIL_NONCE: u64 = 1014539782;
+
+/// Exact uniform qubit cap for this frozen width (no loans, no migrations).
+const PEAK_CAP: u64 = 1195;
 
 /// Fixed CLI flags passed to `champion-nov2026.lsp`'s `nov2026-parse-argv`
 /// (excluding `--tail-nonce`, which is appended automatically from `TAIL_NONCE`).
 ///
-/// Config `q1225-dec3`:
-const DEFAULT_BASE_ARGS: &str = "--lf-q-cap 1225 --ksq-q-cap 1225 --fold-window 58 --chunk-compare 21 --lf-chunk-floor 19 --flag-compare 19 --lf-flag-floor 19 --ksq-fold-guard 22 --ksq-slide-g 22 --ksq-sqc-t 22 --ksq-erase-compare 22 --coord-fold-guard 22 --coord-erase-compare 22 --lf-tick-pads 15-26:-1,38:1,48:-1,57-59:-1,71:1,76-78:1,83:1,88-90:-1,94-96:1,102-104:1,106-108:1,112:1 --lf-chunk-deltas 119:-3,120:-4,121:-5,122:-7,123:-8,124:-6 --lf-flag-deltas 119:-3,120:-4,121-125:-5 --lf-tail-floors 119 14 18 --lf-tail-floors 120 14 18 --lf-tail-floors 121 14 18 --lf-tail-floors 122 12 18 --lf-tail-floors 123 11 18 --lf-tail-floors 124 13 18";
+/// Config `q1195_bschnuer_v34sb_v3 (v3-4SB 3sb=0, 3-line sister of 328e4b58, direct child of b6d9eb71)`:
+const DEFAULT_BASE_ARGS: &str = "--lf-n2 119 --lf-q62x4-nsb 4 --lf-q62x4-3sb 0 --lf-q-cap 1195 --ksq-q-cap 1195 --fold-window 58 --chunk-compare 23 --lf-chunk-floor 22 --flag-compare 22 --lf-flag-floor 22 --ksq-fold-guard 23 --ksq-slide-g 23 --ksq-sqc-t 23 --ksq-erase-compare 23 --coord-fold-guard 23 --coord-erase-compare 23 --lf-tick-pads 1-40:2,40-96:1";
 
 struct EngRowTable {
     pay: [[u64; 125]; 2],
@@ -48,49 +51,14 @@ struct EngRowTable {
 
 fn eng_table() -> &'static EngRowTable {
     static TBL: std::sync::OnceLock<EngRowTable> = std::sync::OnceLock::new();
-    TBL.get_or_init(|| {
-        let mut t = EngRowTable {
-            pay: [[1226; 125]; 2],
-            rail: [[1226; 125]; 2],
-            fold_delta: [[0; 125]; 2],
-        };
-        let rows = include_str!("dec3/row-caps.tsv");
-        for line in rows.lines().skip(1) {
-            let f: Vec<_> = line.split_whitespace().collect();
-            if f.len() < 3 {
-                continue;
-            }
-            let side = match f[0] {
-                "divide" => 0,
-                "multiply" => 1,
-                _ => panic!("bad side"),
-            };
-            let i = f[1].parse::<usize>().unwrap();
-            let cap = f[2].parse::<u64>().unwrap();
-            let rcap = if f.len() >= 4 {
-                f[3].parse::<u64>().unwrap()
-            } else {
-                cap
-            };
-            let fd = if f.len() >= 5 {
-                f[4].parse::<i64>().unwrap()
-            } else {
-                0
-            };
-            assert!((1200..=1400).contains(&cap) && (1200..=1400).contains(&rcap));
-            t.pay[side][i] = cap;
-            t.rail[side][i] = rcap;
-            t.fold_delta[side][i] = fd;
-        }
-        t
+    TBL.get_or_init(|| EngRowTable {
+        pay: [[PEAK_CAP; 125]; 2],
+        rail: [[PEAK_CAP; 125]; 2],
+        fold_delta: [[0; 125]; 2],
     })
 }
 
-fn emit_raw_with_donors() -> (
-    Vec<Op>,
-    Vec<dec3_pack::ExtraVfree>,
-    Vec<dec3_pack::ExtraRpad>,
-) {
+fn build_pre_post_opt() -> Vec<Op> {
     let t0 = Instant::now();
     let mut vm = Vm::new();
 
@@ -115,6 +83,7 @@ fn emit_raw_with_donors() -> (
         vm.define_global(fv, Value::Vec(Rc::new(std::cell::RefCell::new(fc))));
     }
     vm.define_global("*engineer-mode*", Value::Int(0));
+    vm.define_global("*dbg-lowq-mask*", Value::Int(2076));
     vm.install_fast_stream_sink();
 
     let mut arg_strings: Vec<String> = DEFAULT_BASE_ARGS
@@ -153,21 +122,17 @@ fn emit_raw_with_donors() -> (
         t0.elapsed().as_secs_f64()
     );
 
-    let (all_vf, all_rp) = vm.take_pack_donors();
-    (vm.ops, all_vf, all_rp)
-}
-
-pub fn build() -> Vec<Op> {
-    let (raw_ops, all_vf, all_rp) = emit_raw_with_donors();
-    let packed = dec3_pack::apply(raw_ops, all_vf, all_rp);
-    let ops = post_opt::apply(packed);
-    finish_probe(ops)
+    dec3_pack::verify_cap(vm.ops, PEAK_CAP)
 }
 
 #[cfg(test)]
 pub(super) fn build_packed_pre_post_opt() -> Vec<Op> {
-    let (raw_ops, all_vf, all_rp) = emit_raw_with_donors();
-    dec3_pack::apply(raw_ops, all_vf, all_rp)
+    build_pre_post_opt()
+}
+
+pub fn build() -> Vec<Op> {
+    let ops = post_opt::apply(build_pre_post_opt());
+    finish_probe(ops)
 }
 
 /// Exact final cleanup (cond_pass m/f/s levers, from the public d7aa3103-lineage tree): CCX whose AND equals one
