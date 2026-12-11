@@ -56,9 +56,18 @@ fn op(kind: u8, c1: u32, t: u32, cc: u32) -> L { L { kind, c2: NQ, c1, t, ct: NQ
 const ZERO: u32 = 0; const ONE: u32 = 1;
 const T_OPQ: u8 = 2; const T_AND: u8 = 3; const T_COND: u8 = 5; const T_SET: u8 = 6;
 const XSET_CAP: usize = 96;
-struct Vals { node: Vec<(u8, u32, u32)>, h: HashMap<(u8, u32, u32), u32>, store: Vec<Vec<u32>>, hs: HashMap<Vec<u32>, u32> }
+/// Value numbering. XOR sets (sorted atom lists) live once each in paged arenas, deduplicated by a hash index with
+/// collision chains (the same ids, in the same order, as a map keyed by the set itself; memory only).
+struct Vals { node: Vec<(u8, u32, u32)>, h: HashMap<(u8, u32, u32), u32>, pages: Vec<Vec<u32>>, sets: Vec<(u32, u32, u32)>, set_node: Vec<u32>, chain: Vec<u32>, hs: HashMap<u64, u32> }
+const PAGE: usize = 1 << 24;
+const NONE: u32 = u32::MAX;
+fn set_hash(r: &[u32]) -> u64 {
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ r.len() as u64;
+    for &a in r { h = (h ^ a as u64).wrapping_mul(0x0100_0000_01B3).rotate_left(29) ^ (h >> 17); }
+    h
+}
 impl Vals {
-    fn new() -> Self { Vals { node: vec![(0, 0, 0), (1, 0, 0)], h: HashMap::new(), store: Vec::new(), hs: HashMap::new() } }
+    fn new() -> Self { Vals { node: vec![(0, 0, 0), (1, 0, 0)], h: HashMap::new(), pages: Vec::new(), sets: Vec::new(), set_node: Vec::new(), chain: Vec::new(), hs: HashMap::new() } }
     fn opq(&mut self) -> u32 { let i = self.node.len() as u32; self.node.push((T_OPQ, i, 0)); i }
     fn mk(&mut self, t: u8, a: u32, b: u32) -> u32 {
         if let Some(&i) = self.h.get(&(t, a, b)) { return i; }
@@ -69,25 +78,47 @@ impl Vals {
         if a == ONE { return b; } if b == ONE { return a; } if a == b { return a; }
         let (x, y) = if a < b { (a, b) } else { (b, a) }; self.mk(T_AND, x, y)
     }
+    fn set_slice(&self, si: u32) -> &[u32] {
+        let (pg, st, ln) = self.sets[si as usize];
+        &self.pages[pg as usize][st as usize..(st + ln) as usize]
+    }
     fn xor(&mut self, a: u32, b: u32) -> u32 {
         if a == ZERO { return b; } if b == ZERO { return a; } if a == b { return ZERO; }
-        let one_a = [a]; let one_b = [b];
-        let sa: &[u32] = if self.node[a as usize].0 == T_SET { &self.store[self.node[a as usize].1 as usize] } else { &one_a };
-        let sb: &[u32] = if self.node[b as usize].0 == T_SET { &self.store[self.node[b as usize].1 as usize] } else { &one_b };
-        let mut r: Vec<u32> = Vec::with_capacity(sa.len() + sb.len());
-        let (mut i, mut j) = (0, 0);
-        while i < sa.len() && j < sb.len() {
-            if sa[i] < sb[j] { r.push(sa[i]); i += 1; } else if sa[i] > sb[j] { r.push(sb[j]); j += 1; } else { i += 1; j += 1; }
-        }
-        r.extend_from_slice(&sa[i..]); r.extend_from_slice(&sb[j..]);
+        let r = {
+            let one_a = [a]; let one_b = [b];
+            let sa: &[u32] = if self.node[a as usize].0 == T_SET { self.set_slice(self.node[a as usize].1) } else { &one_a };
+            let sb: &[u32] = if self.node[b as usize].0 == T_SET { self.set_slice(self.node[b as usize].1) } else { &one_b };
+            let mut r: Vec<u32> = Vec::with_capacity(sa.len() + sb.len());
+            let (mut i, mut j) = (0, 0);
+            while i < sa.len() && j < sb.len() {
+                if sa[i] < sb[j] { r.push(sa[i]); i += 1; } else if sa[i] > sb[j] { r.push(sb[j]); j += 1; } else { i += 1; j += 1; }
+            }
+            r.extend_from_slice(&sa[i..]); r.extend_from_slice(&sb[j..]);
+            r
+        };
         match r.len() {
             0 => ZERO,
             1 => r[0],
             l if l > XSET_CAP => self.opq(),
             _ => {
-                if let Some(&id) = self.hs.get(&r) { return id; }
-                let si = self.store.len() as u32; self.store.push(r.clone());
-                let id = self.node.len() as u32; self.node.push((T_SET, si, 0)); self.hs.insert(r, id); id
+                let hk = set_hash(&r);
+                let head = self.hs.get(&hk).copied().unwrap_or(NONE);
+                let mut c = head;
+                while c != NONE {
+                    if self.set_slice(c) == &r[..] { return self.set_node[c as usize]; }
+                    c = self.chain[c as usize];
+                }
+                let si = self.sets.len() as u32;
+                if self.pages.last().is_none_or(|pg| pg.capacity() - pg.len() < r.len()) { self.pages.push(Vec::with_capacity(PAGE)); }
+                let pg = self.pages.len() - 1;
+                let st = self.pages[pg].len();
+                self.pages[pg].extend_from_slice(&r);
+                self.sets.push((pg as u32, st as u32, r.len() as u32));
+                let id = self.node.len() as u32; self.node.push((T_SET, si, 0));
+                self.set_node.push(id);
+                self.chain.push(head);
+                self.hs.insert(hk, si);
+                id
             }
         }
     }
@@ -328,7 +359,7 @@ fn weight_of(ops: &[L]) -> f64 {
 fn max_bit(ops: &[L]) -> u32 { let mut nb = 0u32; for o in ops { for b in [o.ct, o.cc] { if b != NQ { nb = nb.max(b + 1); } } } nb }
 
 /// m, u, f planned on one analysis of `ops`.
-fn guards_on() -> bool { true }
+fn guards_on() -> bool { !std::env::var("SL_COND_NOGUARD").is_ok_and(|x| x == "1") }
 static GUARD_HITS: std::sync::Mutex<[usize; 4]> = std::sync::Mutex::new([0; 4]);
 fn guard_hit(i: usize) { GUARD_HITS.lock().unwrap()[i] += 1; }
 fn plan_muf(ops: &[L], levers: &str, fault: &str) -> (Edits, [usize; 4], [f64; 4]) {
@@ -357,6 +388,7 @@ fn plan_muf(ops: &[L], levers: &str, fault: &str) -> (Edits, [usize; 4], [f64; 4
             if fault == "u2" { v.pop(); } // every u site's phase fix left out
             ed.replace.insert(k, v);
             cnt[1] += 1; sav[1] += wt(k);
+            if std::env::var("SL_COND_RVDIAG").is_ok_and(|x| x == "1") { eprintln!("RVU op {} ctx {:?} depth_after {} cc {}", k, a.cx.sets[a.opctx[k as usize] as usize], a.depth_after[k as usize], o.cc as i64); }
         }
     }
     if levers.contains('f') {
@@ -446,6 +478,20 @@ fn plan_muf(ops: &[L], levers: &str, fault: &str) -> (Edits, [usize; 4], [f64; 4
                 ed.after.entry(*k).or_default().extend(v);
             }
             cnt[2] += 1; sav[2] += s.save;
+            if std::env::var("SL_COND_RVDIAG").is_ok_and(|x| x == "1") {
+                let c = &a.contribs[s.ci as usize]; let e = c.end_op as usize;
+                let own = &a.cx.sets[c.ctx as usize]; let ce = &a.cx.sets[a.opctx[e] as usize];
+                let w0 = ops[c.op as usize].t;
+                let eh = a.endhold.get(&s.ci).copied();
+                let hw = eh.is_some_and(|(u, w)| u == c.wire || w == c.wire);
+                let rx = c.reads.iter().filter(|&&(_, rc)| a.cx.sets[rc as usize].len() > own.len()).count();
+                let kind_e = ops[e].kind;
+                let mut lab = w0; let mut nsw = 0;
+                for j in c.op as usize + 1..e { let x = &ops[j]; if x.kind == K_SWAP { if x.c1 == lab { lab = x.t; nsw += 1; } else if x.t == lab { lab = x.c1; nsw += 1; } } }
+                eprintln!("RVF op {} end {} endkind {} opkind_e {} own {:?} ctx_e {:?} ctx_e_eq_own {} w0 {} wire {} swaps {} reads {} reads_extra_ctx {} del {} repl {} after {} endhold {:?} holder_is_wire {} depth_ccx {} depth_e {}",
+                    c.op, e, c.end_kind, kind_e, own, ce, ce == own, w0, c.wire, nsw, c.reads.len(), rx, s.delete.len(), s.replace.len(), s.after.len(), eh, hw,
+                    a.depth_after[c.op as usize], a.depth_after[e]);
+            }
         }
     }
     if levers.contains('s') {
@@ -464,8 +510,8 @@ fn plan_muf(ops: &[L], levers: &str, fault: &str) -> (Edits, [usize; 4], [f64; 4
         };
         let mut faulted = false;
         let mut cands: Vec<(u32, u32, u32, bool, Vec<L>, u32, u32)> = Vec::new();
-        let dbg_all = false;
-        let dbg: Option<u32> = None;
+        let dbg_all = std::env::var("SL_COND_DEBUG").is_ok_and(|x| x == "all");
+        let dbg: Option<u32> = std::env::var("SL_COND_DEBUG").ok().and_then(|x| x.parse().ok());
         for c in a.contribs.iter() {
             let p = c.op as usize; let o = ops[p];
             if dbg == Some(c.op) { eprintln!("SL_COND_DEBUG op {} ctx {} inter {:?} first_read {} end {} {} sole {} k {} derived {}", c.op, c.ctx, c.inter, c.first_read as i64, c.end_kind, c.end_op as i64, c.end_sole, c.end_bit as i64, if c.end_bit != NQ { a.bderived[c.end_bit as usize] } else { false });
@@ -543,6 +589,12 @@ fn plan_muf(ops: &[L], levers: &str, fault: &str) -> (Edits, [usize; 4], [f64; 4
             }
             if fault == "s" { faulted = true; }
             cnt[3] += 1; sav[3] += 0.5;
+            if std::env::var("SL_COND_RVDIAG").is_ok_and(|x| x == "1") {
+                let mut kinds: std::collections::BTreeMap<u8, usize> = Default::default();
+                for &j in &fixes { *kinds.entry(ops[j as usize].kind).or_default() += 1; }
+                let writes = fixes.iter().filter(|&&j| matches!(ops[j as usize].kind, K_X | K_CX | K_CCX | K_SWAP | K_R | K_HMR)).count();
+                eprintln!("RVS op {} ccxctx {:?} bit {} copy_point {} sink {} outcome {} fixes {} kinds {:?} write_fixes {} first_fix {} last_fix {}", cop, a.cx.sets[a.opctx[cop as usize] as usize], cb, cp, sink, k, fixes.len(), kinds, writes, fixes.first().copied().unwrap_or(NQ) as i64, fixes.last().copied().unwrap_or(NQ) as i64);
+            }
         }
     }
     (ed, cnt, sav)
@@ -562,7 +614,7 @@ fn plan_r(ops: &[L], fault: &str) -> (Edits, usize, usize, f64) {
     let mut depth_before: Vec<u8> = Vec::with_capacity(ops.len());
     let mut plan: Vec<(Vec<u32>, u32, u32)> = Vec::new();
     let mut depth = 0usize;
-    let dbg = false;
+    let dbg = std::env::var("SL_COND_DEBUG").is_ok_and(|x| x == "r");
     for (k, o) in ops.iter().enumerate() {
         depth_before.push(depth.min(255) as u8);
         let cond = depth > 0 || o.cc != NQ;
@@ -626,6 +678,13 @@ fn plan_r(ops: &[L], fault: &str) -> (Edits, usize, usize, f64) {
     let mut nccx = 0usize;
     let mut faulted = false;
     for (w, e, ip) in &plan {
+        if std::env::var("SL_COND_RVDIAG").is_ok_and(|x| x == "1") {
+            let nccx = w.iter().filter(|&&j| ops[j as usize].kind == K_CCX).count();
+            let ncond = w.iter().filter(|&&j| ops[j as usize].cc != NQ || depth_before[j as usize] > 0).count();
+            let mut nsw = 0; let mut lab = ops[w[0] as usize].t;
+            for j in *ip as usize..*e as usize { let x = &ops[j]; if x.kind == K_SWAP { if x.c1 == lab { lab = x.t; nsw += 1; } else if x.t == lab { lab = x.c1; nsw += 1; } } }
+            eprintln!("RVR end {} endkind {} ip {} first_write {} writes {} ccx {} cond_writes {} swaps {} label_end_ok {}", e, ops[*e as usize].kind, ip, w[0], w.len(), nccx, ncond, nsw, lab == ops[*e as usize].t);
+        }
         let t0 = ops[w[0] as usize].t; // the content's label at the absorbed part's first write (nothing touches it from ip)
         let f = nb; nb += 1;
         ed.before.entry(*ip).or_default().push(L { kind: K_HMR, c2: NQ, c1: NQ, t: t0, ct: f, cc: NQ, rt: NQ });
@@ -655,11 +714,46 @@ fn plan_r(ops: &[L], fault: &str) -> (Edits, usize, usize, f64) {
     (ed, n, nccx, nccx as f64)
 }
 
-#[allow(dead_code)]
 pub fn run(ops: Vec<Op>) -> Vec<Op> {
-    let _ = plan_r;
-    let _ = weight_of;
-    ops
+    let sw = std::env::var("SL_COND").unwrap_or_default();
+    if sw.is_empty() || sw == "0" { return ops; }
+    let levers = if sw == "1" { "mufsr".to_string() } else { sw };
+    let fault = std::env::var("SL_COND_FAULT").unwrap_or_default();
+    let mut l: Vec<L> = ops.iter().map(to_l).collect();
+    drop(ops);
+    let w0 = weight_of(&l);
+    if std::env::var("SL_COND_ALIGN").is_ok_and(|v| v == "1") {
+        let mut nq = 0u32; for o in &l { for q in [o.c1, o.c2, o.t] { if q != NQ { nq = nq.max(q + 1); } } }
+        let idle = L { kind: K_R, c2: NQ, c1: NQ, t: nq, ct: NQ, cc: NQ, rt: NQ };
+        let mut ed = Edits::new(); let (mut nu, mut nr) = (0, 0);
+        if levers.contains('u') { let (e2, _, _) = plan_muf(&l, "u", ""); for k in e2.replace.keys() { ed.before.entry(*k).or_default().push(idle); nu += 1; } }
+        if levers.contains('r') { let (e2, _, _, _) = plan_r(&l, ""); for k in e2.before.keys() { ed.before.entry(*k).or_default().push(idle); nr += 1; } }
+        l = ed.apply(&l);
+        eprintln!("SL_COND ALIGN: unchanged gate list + idle resets of wire {nq} at {nu} u sites and {nr} r windows");
+        return l.iter().map(from_l).collect();
+    }
+    if levers.contains('m') || levers.contains('u') || levers.contains('f') {
+        let first: String = levers.chars().filter(|c| "muf".contains(*c)).collect();
+        let (ed, cnt, sav) = plan_muf(&l, &first, &fault);
+        l = ed.apply(&l);
+        eprintln!("SL_COND m: {} CCX -> CX ({:.2} T); u: {} CCX -> HMR + CZ-if ({:.2} T); f: {} ANDs as phases ({:.2} T)", cnt[0], sav[0], cnt[1], sav[1], cnt[2], sav[2]);
+    }
+    if levers.contains('s') {
+        // on the stream after m, u, f: f turns ANDs read only by phases into CZ reads of their operands, which can leave
+        // those operands read only under a bit
+        let (ed, cnt, sav) = plan_muf(&l, "s", &fault);
+        l = ed.apply(&l);
+        eprintln!("SL_COND s: {} ANDs built under their read bit ({:.2} T)", cnt[3], sav[3]);
+    }
+    if levers.contains('r') {
+        let (ed, n, nccx, sav) = plan_r(&l, &fault);
+        l = ed.apply(&l);
+        eprintln!("SL_COND r: {n} absorbed windows (reset or measured end), {nccx} CCX -> CZ-if ({sav:.2} T)");
+    }
+    { let g = GUARD_HITS.lock().unwrap(); eprintln!("SL_COND guards{}: G1 {} G2 {} G3 {} G4 {}", if guards_on() { "" } else { " (OFF)" }, g[0], g[1], g[2], g[3]); }
+    let w1 = weight_of(&l);
+    eprintln!("SL_COND static expected Toffoli {w0:.1} -> {w1:.1} ({:.1}){}", w1 - w0, if fault.is_empty() { String::new() } else { format!("; FAULT {fault}") });
+    l.iter().map(from_l).collect()
 }
 
 /// A final exact cleanup of phase-only and unused products exposed by the
@@ -676,16 +770,4 @@ pub(super) fn final_cap_cleanup(ops: Vec<Op>) -> Vec<Op> {
     let out: Vec<Op> = l.iter().map(from_l).collect();
     assert_eq!(draws, out.iter().filter(|o| matches!(o.kind, K::R | K::Hmr)).count());
     out
-}
-
-/// Build an AND under its common read condition. The measured erase and its
-/// phase correction stay paired. The original measurement slots stay in order.
-pub(super) fn final_conditional_ands(ops: Vec<Op>) -> Vec<Op> {
-    let gates: Vec<L> = ops.iter().map(to_l).collect();
-    let (edits, counts, _) = plan_muf(&gates, "s", "");
-    if counts[3] == 0 {
-        return ops;
-    }
-    drop(ops);
-    edits.apply(&gates).iter().map(from_l).collect()
 }

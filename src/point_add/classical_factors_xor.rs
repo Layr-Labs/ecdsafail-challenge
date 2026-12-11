@@ -374,7 +374,7 @@ pub(crate) fn simplify_classical(ops:Vec<Op>)->Vec<Op>{
  for (b,v) in state.bits.iter().enumerate(){if !v.is_zero()&&!v.is_one(){index.entry(v.clone()).or_default().insert(b);}}
  let mut by_atom:HashMap<u64,BTreeSet<usize>>=HashMap::new();
  for (b,v) in state.bits.iter().enumerate(){for &a in &v.atoms{by_atom.entry(a).or_default().insert(b);}}
- let mut out=Vec::with_capacity(ops.len());let mut hits=0;let mut complement_hits=0;let mut proxy=0.;let mut depth=0;
+ let mut out=Vec::with_capacity(ops.len()+(1<<16));let mut hits=0;let mut complement_hits=0;let mut proxy=0.;let mut depth=0;
  for o in ops{
   if o.kind==OperationType::PushCondition{depth+=1;}if o.kind==OperationType::PopCondition{depth-=1;}
   let witness=if o.kind==OperationType::CCX {
@@ -419,3 +419,4 @@ pub(crate) fn simplify_classical(ops:Vec<Op>)->Vec<Op>{
  eprintln!("CLASSICAL_XOR_FACTORS native_hits={hits} complement_hits={complement_hits} condition_depth_proxy_saving={proxy} measurements_added=0 quantum_scratch_added=0");
  out
 }
+
