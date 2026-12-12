@@ -1307,7 +1307,7 @@ pub fn call_native(vm: &mut Vm, id: NativeFnId, args: &[Value]) -> Result<Value,
         }
         NativeFnId::GetEnv => {
             check_arity("get-environment-variable", args, 1)?;
-            let _name = match &args[0] {
+            let name = match &args[0] {
                 Value::Str(s) => s.as_str(),
                 other => {
                     return Err(format!(
@@ -1316,8 +1316,10 @@ pub fn call_native(vm: &mut Vm, id: NativeFnId, args: &[Value]) -> Result<Value,
                     ))
                 }
             };
-            // Sandbox-safe ship build: ignore host environment variables.
-            Ok(Value::Bool(false))
+            match std::env::var(name) {
+                Ok(v) => Ok(Value::Str(Rc::new(v))),
+                Err(_) => Ok(Value::Bool(false)),
+            }
         }
         NativeFnId::Point => {
             check_arity("point", args, 2)?;
