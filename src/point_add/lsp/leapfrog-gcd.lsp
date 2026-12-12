@@ -2172,16 +2172,18 @@
    to eliminate all 72 chunked ticks (-1,400+ T net!)."
   (and (not *lf-lowt-k223*) (= (lf-n st) 256) (>= (lf-R st) 115) (>= *lf-target-q-cap* 1500)))
 
+(define *t122-first-raw* 120)
+(define (t122-unpacked? t) (and (>= t *t122-first-raw*) (< t 114)))
 (define (lf-pair-second? st t)
   (let ((R (lf-R st)) (emax (lf-emax st)))
-    (and (not (lf-raw-k3-on? st))
+    (and (not (t122-unpacked? t)) (not (lf-raw-k3-on? st))
          (>= t 1) (lf-a2-tick? t R emax)
          (let ((o (lf-pair-partner-st st t)))
            (and (< o t) (lf-a2-tick? o R emax))))))
 
 (define (lf-q62-block? st t)
   (let ((qs (lf-q62-st st)))
-    (and qs
+    (and qs (not (t122-unpacked? t))
          (let ((s (* 6 (quotient t 6))))
            (and (>= s (vector-ref qs 0)) (<= s (vector-ref qs 1)))))))
 
@@ -2501,7 +2503,7 @@
 (define (lf-pk-on? c st)
   (and *lf-use-q62-pk*
        (pp-streaming? c) (= (lf-n st) 256) (>= (lf-R st) 115)
-       (lf-q62-st st) (< (lf-effective-q-cap) 1300)))
+       (lf-q62-st st) (< *lf-target-q-cap* 1300)))
 
 (define (lf-pk-params st dir)
   ;; Exact calibrated bind81_recipe.txt constants for pure Q62:
@@ -3975,7 +3977,7 @@
    and tight Q cap < 1300; skipped at high Q cap where the 5-Q savings aren't needed,
    saving ~950 T_dyn across div+mul!)."
   (and *lf-use-t0-free* (pp-streaming? c) (= (lf-n st) 256) (>= (lf-R st) 115)
-       (< (lf-effective-q-cap) 1300)))
+       (< *lf-target-q-cap* 1300)))
 
 (define (lf-t0-out! c st)
   "LF_T0_FREE: X-measure tick 0's 5 tape wires `(s0 s1 s2 k1 k2)` into 5 classical bits,
@@ -15047,10 +15049,10 @@
  (set! *engineer-row-cap* (engineer-row-cap direction t)) (lf-phase-enter! (string-append "tick-" (number->string t))) (wire-state! "st" st)
                  (when (and t0-bits (= t 0))
                    (lf-t0-in! c st t0-bits)
-                   (set! t0-bits #f)
-                   ;; Fix mul-mp0 phase + double num-wires (result/2 -> result):
-                   ;; For secp256k1 streaming: upstream `y26` `lf-t0-phase-forms!` (~950 T vs ~1,620 T, 0 t0b!)
-                   (when mul-mp0
+                   (set! t0-bits #f))
+                 ;; Fix mul-mp0 phase + double num-wires (result/2 -> result):
+                 ;; For secp256k1 streaming: upstream `y26` `lf-t0-phase-forms!` (~950 T vs ~1,620 T, 0 t0b!)
+                 (when (and (= t 0) mul-mp0)
                      (let* ((tv  (vector-ref (lf-tape st) 0))
                             (s0  (car (vector-ref tv 0)))
                             (s1  (car (vector-ref tv 1)))
@@ -15096,7 +15098,7 @@
                              (pp-mod-double-pm! c t0b p seed-fs)
                              (w-cx-pairs! c num-wires t0b)
                              (lf-free-1q-vec! c t0b)
-                             (set-lf-active! st (- (lf-active st) n)))))))
+                             (set-lf-active! st (- (lf-active st) n))))))
                  (let* ((row  (vector-ref sched t))
                         (info (lf-rail-tick-rev-begin! c st t)))
                    (lf-rail-tick-rev-rails! c st t row info 999))
