@@ -834,66 +834,6 @@
         (loop-u (- i 1))))
     (when car-reg (free! c car-reg))))
 
-(define (ksq-ripple-add-keep-vent! c addend acc cout-q)
-  "Vented held-carry ripple: acc[0..w) += addend[0..w) with carry-out in cout-q (|0>),
-   keeping internal carries c_0..c_{w-2} (w-1 wires) LIVE so ksq-ripple-sub-kept-vent!
-   uncomputes both acc and cout-q with ZERO Toffolis."
-  (let* ((w       (vector-length acc))
-         (ncar    (- w 1))
-         (car-reg (if (> ncar 0) (gensym 'ksq-rkv) #f))
-         (carries (if car-reg
-                      (begin (alloc! c car-reg ncar) (make-qvec car-reg 0 ncar))
-                      (make-vector 0 #f)))
-         (prev-of (lambda (i) (if (= i 0) #f (vector-ref carries (- i 1))))))
-    (let loop-f ((i 0))
-      (when (< i w)
-        (let ((tgt (if (= i (- w 1)) cout-q (vector-ref carries i))))
-          (ksq-carry-step! c (vector-ref addend i) (vector-ref acc i) (prev-of i) tgt))
-        (loop-f (+ i 1))))
-    (let loop-b ((i (- w 1)))
-      (when (>= i 0)
-        (let ((ai (vector-ref addend i))
-              (bi (vector-ref acc i))
-              (pv (prev-of i)))
-          (when pv (qcx! c pv ai))
-          (qcx! c ai bi))
-        (loop-b (- i 1))))
-    (list car-reg carries)))
-
-(define (ksq-ripple-sub-kept-vent! c addend acc cout-q car-info)
-  "Exact 0-Toffoli inverse of ksq-ripple-add-keep-vent! (uncomputes acc, cout-q, and carries)."
-  (let* ((w       (vector-length acc))
-         (car-reg (car car-info))
-         (carries (cadr car-info))
-         (prev-of (lambda (i) (if (= i 0) #f (vector-ref carries (- i 1))))))
-    (let loop-s ((i 0))
-      (when (< i w)
-        (let ((ai (vector-ref addend i))
-              (bi (vector-ref acc i))
-              (pv (prev-of i)))
-          (qcx! c ai bi)
-          (when pv (qcx! c pv bi)))
-        (loop-s (+ i 1))))
-    (let loop-u ((i (- w 1)))
-      (when (>= i 0)
-        (let ((ci (if (= i (- w 1)) cout-q (vector-ref carries i)))
-              (ai (vector-ref addend i))
-              (bi (vector-ref acc i))
-              (pv (prev-of i))
-              (m  (ksq-pool-alloc-bit!)))
-          (when pv
-            (qcx! c pv ai)
-            (qcx! c pv bi)
-            (qcx! c pv ci))
-          (qhmr!   c ci m)
-          (qcz-if! c ai bi m)
-          (when pv
-            (qcx! c pv ai)
-            (qcx! c pv bi))
-          (ksq-pool-free-bit! m))
-        (loop-u (- i 1))))
-    (when car-reg (free! c car-reg))))
-
 (define (ksq-addsub-keep! c negate? addend acc c0-mode c1-mode . opt)
   (when negate? (qvec-x-all! c acc))
   (let ((info (if (pair? opt)
@@ -3426,47 +3366,6 @@
     (sqc-erase-and! c m0 w0 w1)
     (free! c m-reg)))
 
-(define (sqc-witness-product-w2! c reg-qv w0 w1)
-  "Specialized reg[0..34+g) -= w * (2^32 + 977) for 2-bit w = w0 + 2*w1 in {0, 1, 2}
-   (where w0 & w1 = 0 identically and w2 = 0): 0 CCX for w*977 (11-bit linear p-qv)
-   and 1-bit narrower sub-line (-2 T and -3 Q vs general sqc-witness-product!)."
-  (let* ((prod-reg (gensym 'sqc-wp2))
-         (p-qv     (begin (alloc! c prod-reg 11) (make-qvec prod-reg 0 11)))
-         (atoms    (vector w0 w1))
-         (cx-tbl   '((0 0) (1 1) (4 0) (5 1) (6 0)
-                     (7 0 1) (8 0 1) (9 0 1) (10 1))))
-    (define (apply-prod-cxs!)
-      (for-each
-        (lambda (row)
-          (let ((dst (vector-ref p-qv (car row))))
-            (for-each (lambda (ai) (qcx! c (vector-ref atoms ai) dst))
-                      (cdr row))))
-        cx-tbl))
-    (apply-prod-cxs!)
-    (let ((g *ksq-fold-guard*))
-      (if (<= g 19)
-          (let ((ops-lo (make-vector (+ 11 g) #f))
-                (ops-hi (make-vector (+ 2 g) #f)))
-            (let loop1 ((j 0))
-              (when (< j 11)
-                (vector-set! ops-lo j (vector-ref p-qv j))
-                (loop1 (+ j 1))))
-            (vector-set! ops-hi 0 w0)
-            (vector-set! ops-hi 1 w1)
-            (sqc-sub-line! c (qvec-slice reg-qv 0 (+ 11 g)) ops-lo)
-            (sqc-sub-line! c (qvec-slice reg-qv 32 (+ 2 g)) ops-hi))
-          (let* ((w   (+ 34 g))
-                 (ops (make-vector w #f)))
-            (let loop1 ((j 0))
-              (when (< j 11)
-                (vector-set! ops j (vector-ref p-qv j))
-                (loop1 (+ j 1))))
-            (vector-set! ops 32 w0)
-            (vector-set! ops 33 w1)
-            (sqc-sub-line! c (qvec-slice reg-qv 0 w) ops))))
-    (apply-prod-cxs!)
-    (free! c prod-reg)))
-
 (define (sqc-chain-plan m)
   "Link triangular rows (i, pos=2i+1, k=m-1-i) end-to-end into 64 chains."
   (let ((chains '())
@@ -4576,37 +4475,22 @@
     (when all-neg? (qvec-x-all! c acc))
     (when car-reg (free! c car-reg))))
 
-(define (ksq-chain-fold-strided! c prod-qv view-qv off stride signs cin0-q . opt)
+(define (ksq-chain-fold-strided! c prod-qv view-qv off stride signs cin0-q)
   "Strided chain-fold of `prod-qv` (width pw <= stride) at offsets
    off + k*stride (k = 0..nc-1) with per-chunk signs (+1 or -1) in ONE ripple.
    Optional `cin0-q` (when non-#f) injects +cin0-q at bit (off - 1) (only when
    all-neg? is #f; adds +cin0-q * 2^(off-1) to view with 0 constant offset).
-   Optional trailing args `(gap-q tail-spec)`:
-     - `gap-q`: single wire injected (+gap-q, 0 const) into the last slot of the
-       first inter-chunk gap (k = 0, j = stride - 1, i.e. view[off + stride - 1]).
-     - `tail-spec`: `(list tail-gap tail-qv tail-sg)` appending `tail-gap` zero
-       slots and pristine `tail-qv` (flipped if tail-sg < 0) right before guard.
    Analytical constant added to view (when not all-neg?) is
-     +sum_{k: signs[k]<0} (2^pw - 1) * 2^(off + k*stride)
-     +(if tail-sg<0: (2^|tail-qv|-1) * 2^(off + span + tail-gap))."
-  (let* ((gap-q    (if (pair? opt) (car opt) #f))
-         (tail-spec (if (and (pair? opt) (pair? (cdr opt))) (cadr opt) #f))
-         (tail-gap (if tail-spec (car tail-spec) 0))
-         (tail-qv  (if tail-spec (cadr tail-spec) #f))
-         (tail-sg  (if tail-spec (caddr tail-spec) 1))
-         (tail-w   (if tail-qv (vector-length tail-qv) 0))
-         (pw       (vector-length prod-qv))
+     +sum_{k: signs[k]<0} (2^pw - 1) * 2^(off + k*stride)."
+  (let* ((pw       (vector-length prod-qv))
          (nc       (length signs))
          (g        *ksq-fold-guard*)
          (pre      (if cin0-q 1 0))
          (span     (+ (* (- nc 1) stride) pw))
-         (body-end (+ pre span tail-gap tail-w))
-         (w        (+ body-end g))
+         (w        (+ pre span g))
          (owned    (- w 2))
          (acc      (qvec-slice view-qv (- off pre) w))
          (all-neg? (and (not cin0-q)
-                        (not gap-q)
-                        (not tail-qv)
                         (let lp ((s signs))
                           (or (null? s) (and (< (car s) 0) (lp (cdr s)))))))
          (svec     (list->vector signs))
@@ -4628,7 +4512,7 @@
     ;; Optional bit 0 = cin0-q at view[off-1]
     (when cin0-q
       (qccx! c cin0-q (vector-ref acc 0) (vector-ref carries 0)))
-    ;; Forward carry sweep over nc strided chunks + inter-chunk #f gaps + tail + guard
+    ;; Forward carry sweep over nc strided chunks + inter-chunk #f gaps + guard
     (let loop-k ((k 0))
       (when (< k nc)
         (let ((flip? (and (not all-neg?) (< (vector-ref svec k) 0)))
@@ -4650,42 +4534,16 @@
                   (qcx! c pv a-q)))
               (loop-j (+ j 1))))
           (when flip? (qvec-x-all! c prod-qv))
-          ;; Inter-chunk zero gap (if k < nc-1 and pw < stride), optional gap-q at k=0, j=stride-1
+          ;; Inter-chunk zero gap (if k < nc-1 and pw < stride)
           (when (< k (- nc 1))
             (let loop-gap ((j pw))
               (when (< j stride)
-                (let ((i  (+ base j))
-                      (gq (if (and gap-q (= k 0) (= j (- stride 1))) gap-q #f)))
-                  (ksq-carry-step! c gq (vector-ref acc i) (prev-of i) (vector-ref carries i)))
+                (let ((i (+ base j)))
+                  (ksq-carry-step! c #f (vector-ref acc i) (prev-of i) (vector-ref carries i)))
                 (loop-gap (+ j 1))))))
         (loop-k (+ k 1))))
-    ;; Optional tail gap + pristine tail chunk
-    (when tail-qv
-      (let ((tgap-end (+ pre span tail-gap))
-            (tflip?   (and (not all-neg?) (< tail-sg 0))))
-        (let loop-tg ((i (+ pre span)))
-          (when (< i tgap-end)
-            (ksq-carry-step! c #f (vector-ref acc i) (prev-of i) (vector-ref carries i))
-            (loop-tg (+ i 1))))
-        (when tflip? (qvec-x-all! c tail-qv))
-        (let loop-tf ((j 0))
-          (when (< j tail-w)
-            (let* ((i     (+ tgap-end j))
-                   (a-q   (vector-ref tail-qv j))
-                   (acc-q (vector-ref acc i))
-                   (pv    (prev-of i))
-                   (tgt   (vector-ref carries i)))
-              (when pv
-                (qcx! c pv a-q)
-                (qcx! c pv acc-q))
-              (qccx! c a-q acc-q tgt)
-              (when pv
-                (qcx! c pv tgt)
-                (qcx! c pv a-q)))
-            (loop-tf (+ j 1))))
-        (when tflip? (qvec-x-all! c tail-qv))))
     ;; Guard carries
-    (let loop-gf ((i body-end))
+    (let loop-gf ((i (+ pre span)))
       (when (< i owned)
         (ksq-carry-step! c #f (vector-ref acc i) (prev-of i) (vector-ref carries i))
         (loop-gf (+ i 1))))
@@ -4697,34 +4555,9 @@
                         #f)
     ;; Backward HMR unwind
     (let loop-gb ((i (- owned 1)))
-      (when (>= i body-end)
+      (when (>= i (+ pre span))
         (ksq-unwind-carry-step! c #f (vector-ref acc i) (prev-of i) (vector-ref carries i))
         (loop-gb (- i 1))))
-    (when tail-qv
-      (let ((tgap-end (+ pre span tail-gap))
-            (tflip?   (and (not all-neg?) (< tail-sg 0))))
-        (when tflip? (qvec-x-all! c tail-qv))
-        (let loop-tb ((j (- tail-w 1)))
-          (when (>= j 0)
-            (let* ((i     (+ tgap-end j))
-                   (a-q   (vector-ref tail-qv j))
-                   (acc-q (vector-ref acc i))
-                   (pv    (prev-of i))
-                   (ci    (vector-ref carries i))
-                   (m     (ksq-alloc-bit!)))
-              (when pv
-                (qcx! c pv ci)
-                (qcx! c pv a-q))
-              (qhmr!   c ci m)
-              (qcz-if! c a-q acc-q m)
-              (when pv (qcx! c pv a-q))
-              (qcx! c a-q acc-q))
-            (loop-tb (- j 1))))
-        (when tflip? (qvec-x-all! c tail-qv))
-        (let loop-tgb ((i (- tgap-end 1)))
-          (when (>= i (+ pre span))
-            (ksq-unwind-carry-step! c #f (vector-ref acc i) (prev-of i) (vector-ref carries i))
-            (loop-tgb (- i 1))))))
     (let loop-kb ((k (- nc 1)))
       (when (>= k 0)
         (let ((flip? (and (not all-neg?) (< (vector-ref svec k) 0)))
@@ -4732,9 +4565,8 @@
           (when (< k (- nc 1))
             (let loop-gapb ((j (- stride 1)))
               (when (>= j pw)
-                (let ((i  (+ base j))
-                      (gq (if (and gap-q (= k 0) (= j (- stride 1))) gap-q #f)))
-                  (ksq-unwind-carry-step! c gq (vector-ref acc i) (prev-of i) (vector-ref carries i)))
+                (let ((i (+ base j)))
+                  (ksq-unwind-carry-step! c #f (vector-ref acc i) (prev-of i) (vector-ref carries i)))
                 (loop-gapb (- j 1)))))
           (when flip? (qvec-x-all! c prod-qv))
           (let loop-jb ((j (- pw 1)))
@@ -4856,20 +4688,20 @@
     (when flip0? (qvec-x-all! c prod-qv))
     (when car-reg (free! c car-reg))
     (when after-ripple-fn (after-ripple-fn))
-    ;; 3. Apply +w * (2^32 + 977) where w = ov-q + (flip1? ? ~prod[63] : prod[63]) in {0, 1, 2}
+    ;; 3. Apply +w * (2^32 + 977) where w = ov-q + (flip1? ? ~prod[63] : prod[63])
     (let* ((w-reg (gensym 'ksq-ctw))
-           (w-qv  (begin (alloc! c w-reg 2) (make-qvec w-reg 0 2)))
+           (w-qv  (begin (alloc! c w-reg 3) (make-qvec w-reg 0 3)))
            (h0    (vector-ref prod-qv (- pw 1)))
            (w0    (vector-ref w-qv 0))
            (w1q   (vector-ref w-qv 1))
-           (low-w (+ 34 *ksq-fold-guard*))
+           (low-w (+ 35 *ksq-fold-guard*))
            (low   (qvec-slice view-qv 0 low-w)))
       (when flip1? (qvec-x-all! c prod-qv))
       (qcx!  c ov-q w0)
       (qcx!  c h0   w0)
       (qccx! c ov-q h0 w1q)
       (qvec-x-all! c low)
-      (sqc-witness-product-w2! c view-qv w0 w1q)
+      (sqc-witness-product! c view-qv w-qv)
       (qvec-x-all! c low)
       (sqc-erase-and! c w1q ov-q h0)
       (qcx! c h0   w0)
@@ -5043,13 +4875,11 @@
             (when lflip? (qvec-x-all! c lval)))
           (free! c ov-reg)))))
 
-(define (ksq-fold-top-ext! c negate? val-qv out-qv off c-val . opt)
+(define (ksq-fold-top-ext! c negate? val-qv out-qv off c-val)
   "Top modular fold handling BOTH off + |val| <= 256 (delegates to ksq-k6-fold-top!)
    AND 1..2 overflow bits past 2^256 (merges ov + hi[0..2) into 3-bit witness w in {0..4}
-   and applies sqc-witness-product! for only +6 T!).
-   Optional `extra-cin` injects an additional carry-in wire into bit `off` at 0 T."
-  (let ((extra-cin (if (pair? opt) (car opt) #f))
-        (pw        (vector-length val-qv)))
+   and applies sqc-witness-product! for only +6 T!)."
+  (let ((pw (vector-length val-qv)))
     (if (<= (+ off pw) 256)
         (ksq-k6-fold-top! c negate? val-qv out-qv off c-val)
         (let* ((w-hi   (- 256 off))
@@ -5064,9 +4894,9 @@
                (w-qv   (begin (alloc! c w-reg 3) (make-qvec w-reg 0 3)))
                (c0-reg (if (= ov-w 2) (gensym 'ksq-tc0) #f))
                (c0-q   (if c0-reg (begin (alloc! c c0-reg 1) (cons c0-reg 0)) #f)))
-          ;; 1. Vented ripple on out[off..256) -/+ (lo-sl + extra-cin) -> carry/borrow in ov-q
+          ;; 1. Vented ripple on out[off..256) -/+ lo-sl -> carry/borrow in ov-q
           (when negate? (qvec-x-all! c hi-out))
-          (ksq-ripple-add! c lo-sl hi-out extra-cin ov-q #f #f #f)
+          (ksq-ripple-add! c lo-sl hi-out #f ov-q #f #f #f)
           ;; 2. Form 3-bit w = ov-q + hi-sl (in 0..4)
           (let ((h0 (vector-ref hi-sl 0))
                 (w0 (vector-ref w-qv 0))
@@ -5312,13 +5142,11 @@
     (add-leaf-off! 33 128 '((64 . -1) (97 . 1)))
     (add-leaf-off! 33 128 '((97 . 1) (130 . -1)))
     (add-leaf-off! 34 128 '((97 . -1)))
-    ;; Flipped carry cin constants in Branch C: ~g2@160 (+1), ~g2@192 (-1), ~gC@128 (-1)
+    ;; Flipped carry cin constant in Branch C: ~g2 at 128+160 (+1)
     (add-const! (expt 2 (+ 128 160)))
-    (add-const! (- (expt 2 (+ 128 192))))
-    (add-const! (- (expt 2 (+ 128 128))))
-    ;; 5. Global W0 (Frame 0: neg chunks 1,2,3,5,6,7) and W8 (Frame 256: neg chunks 1,2,3,5,6,7)
+    ;; 5. Global W0 (Frame 0: neg chunks 1,2,3,5,6) and W8 (Frame 256: neg chunks 1,2,3,5,6,7)
     (let ((m32 (- (expt 2 32) 1)))
-      (for-each (lambda (k) (add-const! (* m32 (expt 2 (* 32 k))))) '(1 2 3 5 6 7))
+      (for-each (lambda (k) (add-const! (* m32 (expt 2 (* 32 k))))) '(1 2 3 5 6))
       (for-each (lambda (k) (add-const! (* m32 (expt 2 (+ 256 (* 32 k)))))) '(1 2 3 5 6 7)))
     ;; 6. Forward REDC slides (8 x 32) minus 2 x REDC_inv(128)
     (let* ((v-ref   (quotient (- (expt 2 256) 1) 3))
@@ -5928,17 +5756,15 @@
     (qvec-x-all! c acc)
     (free! c car-reg)))
 
-(define (ksq-strk-ptri-fold-top! c active-qv view off sg c-val cin-q cin-flip? . opt)
-  "Top modular fold of P_tri active-qv (bits 1..aw) at off with optional cin-q
-   and optional extra-cin wire at bit `off`."
-  (let ((extra-cin (if (pair? opt) (car opt) #f)))
-    (if cin-q
-        (begin
-          (when cin-flip? (qx! c cin-q))
-          (let ((val (qvec-append (vector cin-q) active-qv)))
-            (ksq-fold-top-ext! c (< sg 0) val view off c-val extra-cin))
-          (when cin-flip? (qx! c cin-q)))
-        (ksq-fold-top-ext! c (< sg 0) active-qv view (+ off 1) c-val extra-cin))))
+(define (ksq-strk-ptri-fold-top! c active-qv view off sg c-val cin-q cin-flip?)
+  "Top modular fold of P_tri active-qv (bits 1..aw) at off with optional cin-q."
+  (if cin-q
+      (begin
+        (when cin-flip? (qx! c cin-q))
+        (let ((val (qvec-append (vector cin-q) active-qv)))
+          (ksq-fold-top-ext! c (< sg 0) val view off c-val))
+        (when cin-flip? (qx! c cin-q)))
+      (ksq-fold-top-ext! c (< sg 0) active-qv view (+ off 1) c-val)))
 
 (define (ksq-strk-sub-cin! c addend view off cin-q cin-flip?)
   "Subtract (addend + (cin-flip? ? ~cin-q : cin-q)) from view[off..off+|addend|+g)."
@@ -5961,16 +5787,15 @@
    and 33+33 pure P_tri C_t with direct diff fold."
   (let ((use-pw? (<= *ksq-q-cap* 1290))
         (g       *ksq-fold-guard*))
-    (define (do-4leaf! x-qv ex off1 s1 off2 s2 cin0-q . opt)
+    (define (do-4leaf! x-qv ex off1 s1 off2 s2 cin0-q)
       ;; m=32 pure P_tri (aw=62), 2-chain stride 64: w = 64+62+g+(1 if cin0) -> owned = 124+g+(1 if cin0)
-      (let ((gap-q   (if (pair? opt) (car opt) #f))
-            (op-need (+ 124 g (if cin0-q 1 0))))
+      (let ((op-need (+ 124 g (if cin0-q 1 0))))
         (ksq-strk-ptri-with-leaf! c x-qv #f ex op-need
           (lambda (act op-reg op-qv op-box)
-            (ksq-chain-fold-strided! c act view (+ off1 1) 64 s1 cin0-q gap-q)
+            (ksq-chain-fold-strided! c act view (+ off1 1) 64 s1 cin0-q)
             (ksq-chain-fold-strided! c act view (+ off2 1) 64 s2 #f)))))
     (define (do-c-hi-hi! x-qv ex c64-q g2-q)
-      ;; m=33 unif (+x<<32, aw=65): 96(-), 128(+ w/ c64), 160(+ w/ ~g2), 192(- w/ c64 + ~g2 cin, top!)
+      ;; m=33 unif (+x<<32, aw=65): 96(-), 128(+ w/ c64), 160(+ w/ ~g2), 192(- w/ c64, top!)
       (let ((op-need (+ 66 g -2)))
         (ksq-strk-ptri-with-leaf! c x-qv 32 ex op-need
           (lambda (act op-reg op-qv op-box)
@@ -5979,9 +5804,7 @@
             (ksq-strk-ptri-fold! c act view 160  1 g2-q  #t)
             (when op-reg (free! c op-reg) (set-car! op-box #t))
             (set! *ksq-borrowed-zeros* #f)
-            (qx! c g2-q)
-            (ksq-strk-ptri-fold-top! c act view 192 -1 c-val c64-q #f g2-q)
-            (qx! c g2-q)))))
+            (ksq-strk-ptri-fold-top! c act view 192 -1 c-val c64-q #f)))))
     (define (do-2leaf! x-qv unif-sh ex o1 s1 c1 f1 o2 s2 c2 f2)
       (let* ((m       (vector-length x-qv))
              (aw      (if unif-sh (- (* 2 m) 1) (- (* 2 m) 2)))
@@ -5997,39 +5820,26 @@
     (define (do-1leaf! x-qv unif-sh ex o1 s1)
       (let* ((m       (vector-length x-qv))
              (aw      (if unif-sh (- (* 2 m) 1) (- (* 2 m) 2)))
-             (op1     (+ aw g -2))
-             (use-2c? (>= (ksq-strk-ptri-shortfall m unif-sh ex op1) 30))
-             (op-need (if use-2c? (ksq-strk-2chunk-op-need aw g) op1))
-             (fold-fn (if use-2c? ksq-strk-ptri-fold-2chunk! ksq-strk-ptri-fold!)))
+             (op-need (+ aw g -2)))
         (ksq-strk-ptri-with-leaf! c x-qv unif-sh ex op-need
           (lambda (act op-reg op-qv op-box)
-            (fold-fn c act view o1 s1 #f #f)))))
+            (ksq-strk-ptri-fold! c act view o1 s1 #f #f)))))
     (define (do-ct-leaves-and-diff! ct-qv base-ex c64-q gc-q)
       (let ((ct0 (qvec-slice ct-qv 0  33))
             (ct1 (qvec-slice ct-qv 33 33))
             (ct-lo32 (qvec-slice ct-qv 0 32))
             (b32 (vector-ref ct-qv 32)))
-        ;; ct0 absorbs -b32*2^129 (top of 65..128 fold) AND +b32*2^96 (below 98..161 fold)
-        (let* ((op1     (+ 66 g -2))
-               (use-2c? (>= (ksq-strk-ptri-shortfall 33 #f base-ex op1) 30))
-               (op-need (if use-2c? (ksq-strk-2chunk-op-need 66 g) op1))
-               (fold-p  (if use-2c? ksq-strk-fold-plain-2chunk! ksq-strk-fold-plain!)))
-          (ksq-strk-ptri-with-leaf! c ct0 #f base-ex op-need
-            (lambda (act op-reg op-qv op-box)
-              (fold-p c (qvec-append act (vector b32))     view 65 -1)
-              (fold-p c (qvec-append (vector b32 #f) act)  view 96  1))))
+        (do-2leaf! ct0 #f base-ex 64 -1 #f #f 97  1 #f #f)
         (do-2leaf! ct1 #f base-ex 97  1 #f #f 130 -1 #f #f)
         (ksq-strk-sum-oop! c ct0 ct1
           (lambda (t-qv)
             (do-1leaf! t-qv #f (+ base-ex 34) 97 -1)))
-        ;; C_t (33+33 vs 32+34) diff + gC*(-2^96 + 2^128):
-        ;; Contiguous 98-bit chain: -(ct_lo32 + ct*2^32 + gC)*2^96
-        ;; Contiguous 67-bit chain: -(~gC + 2*ct)*2^128 = -ct*2^129 + gC*2^128 - 2^128
+        ;; C_t (33+33 vs 32+34) diff + 2nd +c64*2^128 + gC*(-2^96 + 2^128):
+        ;; Contiguous 98-bit chain: -(ct_lo32 + ct*2^32 + gC)*2^96, plus +(c64 + gC)*2^128:
         (ksq-strk-sub-pristine-cin! c (qvec-append ct-lo32 ct-qv) view 96 gc-q)
-        (qx! c gc-q)
-        (ksq-addsub-wide! c #t (qvec-append (vector gc-q) ct-qv)
-                          (qvec-slice view 128 (+ 67 g)) #f)
-        (qx! c gc-q)))
+        (ksq-strk-sub-cin! c ct-qv   view 129 b32   #f) ; -ct*2^129 - b32*2^129
+        (ksq-strk-add-bit! c b32     view 96)           ; +b32*2^96
+        (ksq-strk-addsub-2bit-sum! c #f c64-q gc-q #f view 128))) ; +(c64+gC)*2^128
     (if use-pw?
         ;; Piecewise Branch C (live sum state <= 71 Q; 0 shortfall on almost every leaf @ 1226 Q)
         (let* ((y0 (qvec-slice y-qv 0   64))
@@ -6092,14 +5902,14 @@
                 (lp (+ i 1))))
             (ksq-ripple-add! c y1-lo chi-lo33 c64-q #f #f #f #f)
             (ksq-ripple-add! c y1-hi chi-hi   g2-q  #f #f #f #f)
-            (do-4leaf! chi-lo 68 64 '(1 -1) 96 '(-1 1) g0-q c64-q) ; +g0*2^64, +c64*2^128!
-            (do-c-hi-hi! chi-hi 68 c64-q g2-q)                     ; includes +g2*2^192!
+            (do-4leaf! chi-lo 68 64 '(1 -1) 96 '(-1 1) g0-q) ; +g0*2^64!
+            (do-c-hi-hi! chi-hi 68 c64-q g2-q)
+            (ksq-strk-add-bit! c g2-q view 192)              ; +g2*2^192!
             (ksq-strk-sum-oop! c chi-lo chi-hi
               (lambda (t-qv)
                 (do-2leaf! t-qv 33 102 96 1 #f #f 160 -1 c64-q #f))) ; -c64*2^160!
             ;; 3. In-place C_t = C_hi + y0 + y2 - c64*2^64, capturing ka & kb -> gC = ka^kb^g0!
-            (let* ((hold-y0lo? (>= *ksq-q-cap* 1223))
-                   (cttop-reg (gensym 'ksq-pctt))
+            (let* ((cttop-reg (gensym 'ksq-pctt))
                    (cttop-q   (begin (alloc! c cttop-reg 1) (cons cttop-reg 0)))
                    (ka-reg    (gensym 'ksq-pka))
                    (ka-q      (begin (alloc! c ka-reg 1) (cons ka-reg 0)))
@@ -6107,12 +5917,9 @@
                    (kb-q      (begin (alloc! c kb-reg 1) (cons kb-reg 0)))
                    (ct-qv     (qvec-append chi-qv (vector cttop-q)))
                    (ct-lo     (qvec-slice ct-qv 0 32))
-                   (ct-hi     (qvec-slice ct-qv 32 34))
-                   (y0lo-car  #f))
-              ;; ct += y0 split at bit 32 -> ka (hold 31 carries of y0-lo for 0-T undo!)
-              (if hold-y0lo?
-                  (set! y0lo-car (ksq-ripple-add-keep-vent! c y0-lo ct-lo ka-q))
-                  (ksq-ripple-add! c y0-lo ct-lo #f ka-q #f #f #f))
+                   (ct-hi     (qvec-slice ct-qv 32 34)))
+              ;; ct += y0 split at bit 32 -> ka
+              (ksq-ripple-add! c y0-lo ct-lo #f ka-q #f #f #f)
               (ksq-ripple-add! c y0-hi ct-hi ka-q #f #f #f #f)
               ;; ct += y2 split at bit 32 -> kb
               (ksq-ripple-add! c y2-lo ct-lo #f kb-q #f #f #f)
@@ -6123,7 +5930,7 @@
               ;; g0-q <- g0 ^ ka ^ kb == gC (exact 0-T!)
               (qcx! c ka-q g0-q)
               (qcx! c kb-q g0-q)
-              (do-ct-leaves-and-diff! ct-qv (+ 71 (if hold-y0lo? 31 0)) c64-q g0-q)
+              (do-ct-leaves-and-diff! ct-qv 71 c64-q g0-q)
               ;; Restore g0-q
               (qcx! c kb-q g0-q)
               (qcx! c ka-q g0-q)
@@ -6141,12 +5948,9 @@
               (qvec-x-all! c ct-hi)
               (ksq-ripple-add! c y0-hi ct-hi ka-q #f #f #f #f)
               (qvec-x-all! c ct-hi)
-              (if hold-y0lo?
-                  (ksq-ripple-sub-kept-vent! c y0-lo ct-lo ka-q y0lo-car)
-                  (begin
-                    (qvec-x-all! c ct-lo)
-                    (ksq-ripple-add! c y0-lo ct-lo #f ka-q #f #f #f)
-                    (qvec-x-all! c ct-lo)))
+              (qvec-x-all! c ct-lo)
+              (ksq-ripple-add! c y0-lo ct-lo #f ka-q #f #f #f)
+              (qvec-x-all! c ct-lo)
               (free! c kb-reg)
               (free! c ka-reg)
               (free! c cttop-reg))
@@ -6205,8 +6009,9 @@
           (do-4leaf! c1 132 32 '(1 -1) 64 '(-1 1) #f)
           (ksq-strk-sum-oop! c c0 c1
             (lambda (t-qv) (do-2leaf! t-qv #f 165 32 -1 g0-q #f 96 1 #f #f)))
-          (do-4leaf! c2 132 64 '(1 -1) 96 '(-1 1) g0-q c64-q)
+          (do-4leaf! c2 132 64 '(1 -1) 96 '(-1 1) g0-q)
           (do-c-hi-hi! c3 132 c64-q g2-q)
+          (ksq-strk-add-bit! c g2-q view 192)
           (ksq-strk-sum-oop! c c2 c3
             (lambda (t-qv) (do-2leaf! t-qv 33 166 96 1 #f #f 160 -1 c64-q #f)))
           ;; Out-of-place C_t = yt_lo + yt_hi split at bit 32 -> ct[0..66) + gC (0-T erase!)
@@ -6284,14 +6089,13 @@
                              (cons (vector-ref ys 2) -1))
                        out-qv 0 #f)
       ;; Helper: raw limb (m=32, pure P_tri, aw=62): 3-chain(1,65,129), 3-chain(33,97,161), REDC(32), plain(161), top(193)
-      ;; For idx=1 (Frame 32), absorbs W0 chunk 7 (-y3 at 192) as tail of chain 0 (span 223, 0 shortfall!).
       (define (do-raw! idx view)
         (let* ((sg      (list->vector (vector-ref raw-sg idx)))
-               (tail    (if (= idx 1) (list 1 (vector-ref ys 3) -1) #f))
-               (op-need (+ (if tail 223 190) g -2)))
+               ;; 3-chain strided(62, 64): span = 128+62 = 190, w = 190+17 = 207 -> owned = 205 (>= REDC(32) 174!)
+               (op-need (+ 190 g -2)))
           (ksq-strk-ptri-with-leaf! c (vector-ref ys idx) #f 0 op-need
             (lambda (act op-reg op-qv op-box)
-              (ksq-chain-fold-strided! c act view 1  64 (list (vector-ref sg 0) (vector-ref sg 2) (vector-ref sg 4)) #f #f tail)
+              (ksq-chain-fold-strided! c act view 1  64 (list (vector-ref sg 0) (vector-ref sg 2) (vector-ref sg 4)) #f)
               (ksq-chain-fold-strided! c act view 33 64 (list (vector-ref sg 1) (vector-ref sg 3) (vector-ref sg 5)) #f)
               (sqc-emit! c (sqc-plan-redc-digit view 32 *ksq-g1m-slide-g*) #f)
               (let ((next-view (qvec-rotl view 32)))
@@ -6347,6 +6151,8 @@
                         (fold-fn c act view 160 (list-ref sg-t 1) #f #f))))))))))
       ;; Execute exact 27-leaf schedule across Frames 0 -> 32 -> ... -> 256 -> 0!
       (let* ((v32  (do-raw! 0 out-qv))
+             ;; W0 chunk 7: -y3 at Frame 32 offset 192 (exact 0 const!)
+             (_w07 (ksq-addsub-wide! c #t (vector-ref ys 3) (qvec-slice v32 192 (+ 32 g)) #f))
              (_a1  (do-ab3-t! (vector-ref ys 0) (vector-ref ys 1) v32 -1 1 1 -1))
              (v64  (do-raw! 1 v32))
              (_at  (do-ab2-t! (vector-ref y64 0) (vector-ref y64 1) v64
