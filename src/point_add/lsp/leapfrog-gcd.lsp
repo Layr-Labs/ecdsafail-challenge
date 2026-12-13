@@ -64,7 +64,7 @@
 (define *lf-use-y28*        #t)     ; #t: defer div rail chunk carries via HMR -> Z_IF on rev unchunked add
 (define *lf-use-t0-free*    #t)     ; #t: LF_T0_FREE (HMR tick-0 letter after t=0, re-derive from R[1] at end -> -5 Q!)
 (define *lf-held-m01*       #t)     ; #t: Open-2 held-carry (oc1+oc2) in y15-onefold (eliminates h1 cmp + Add-1 rebuild!)
-(define *lf-lowt-k223*      #t)     ; #t: lightweight K223 pair-packing in Low-T (+60 Q -> 0/250 chunked ticks <= 1468 Q!)
+(define *lf-lowt-k223*      #f)     ; #f: raw unpacked k3 tape in Low-T (0 Q62/K223 T, 0 record overflow!)
 (define *lf-mixed-m3*       #f)     ; #t: Mixed-Radix M=2 (t<78) -> M=3 (t>=78), R=117 (research toggle)
 (define *lf-y28-ht*         #f)     ; active Y28 deferral hash table during streaming div walk
 (define *lf-y28-key*        #f)     ; current rail-add key (+ (* t 4) step-idx) during Y28-enabled add
