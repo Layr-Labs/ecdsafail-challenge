@@ -1,0 +1,9994 @@
+//! Clean-room coupled `(W1, W2)` `k = 5` half-GCD walk pair (`e = 18`, `Q = 627`, `max_q <= 626`).
+//!
+//! 100% original clean-room derivation using 3-of-4 Bezout state `(r, T; t)` with `R_imp * T + r * t = P`,
+//! modular in-place remainder replacement `case123_replace` mod `2^{m + a + b}`, exact two-phase `Q_up / T_hi`
+//! quotient estimation with zeroed `Rem_1` & `Rem_2[0..d]`, in-place `(t, q_hat) <-> T_hat = t + q_hat * T`,
+//! and zero-`Hmr` in-place `(n+1)`-qubit `L, R` Extended Euclid `t_final` computation/uncomputation.
+//!
+//! Parameterized over `WalkParams` so the exact same generator runs both:
+//!   - `N = 16` (`P = 65521`, `Q = 49`) for 100% exhaustive `65,520 / 65,520` stock-`Simulator` proof;
+//!   - `N = 256` (`P = p_secp256k1`, `Q = 627`, `max_q <= 626`, `e = 18`) for standalone `ARCH-W1` Path 2B.
+
+#![allow(dead_code)]
+
+#[allow(dead_code)]
+#[path = "walkgen.rs"]
+pub(crate) mod walkgen;
+
+#[allow(dead_code)]
+#[path = "ymask/relay.rs"]
+pub(crate) mod relay;
+
+pub type Row = [u16; 4];
+pub const NONE: u16 = u16::MAX;
+
+pub const OP_BIT_INVERT: u16 = 3;
+pub const OP_BIT_STORE0: u16 = 4;
+pub const OP_BIT_STORE1: u16 = 5;
+pub const OP_X: u16 = 6;
+pub const OP_Z: u16 = 7;
+pub const OP_CX: u16 = 8;
+pub const OP_CZ: u16 = 9;
+pub const OP_HMR: u16 = 12;
+pub const OP_CCX: u16 = 13;
+pub const OP_PUSH_COND: u16 = 15;
+pub const OP_POP_COND: u16 = 16;
+
+/// `e = 18` `1-cut` `|v|` lanes strictly `< 627` (`B_V_LANES` with index 122 moved `627 -> 498`).
+pub const B_V_LANES_E18_627: [u16; 127] = [
+    505, 504, 506, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 527, 528, 529, 530, 507,
+    532, 533, 534, 535, 536, 537, 538, 539, 540, 541, 542, 543, 544, 545, 546, 508, 509, 510, 511,
+    513, 514, 515, 531, 547, 548, 549, 550, 551, 552, 553, 554, 555, 556, 557, 558, 559, 560, 561,
+    562, 563, 564, 565, 566, 567, 568, 569, 570, 571, 572, 573, 574, 575, 576, 577, 578, 579, 580,
+    581, 582, 583, 584, 585, 586, 587, 588, 589, 590, 591, 592, 593, 594, 595, 596, 597, 598, 599,
+    600, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610, 611, 612, 613, 614, 615, 616, 617, 618,
+    619, 620, 621, 622, 623, 624, 625, 626, 498, 494, 495, 496, 497,
+];
+
+/// Permanent 5 clean helper lanes in `494..627` disjoint from `B_V_LANES_E18_627` and `sig = 503`.
+pub const H_LANES_627: [u16; 5] = [499, 500, 501, 502, 512];
+
+/// `W1` `e = 18` entry erasures on `q494..512`: 5 Route-C (`64000..=64004`, `64005` freed) + 5 aux + 8 tail.
+pub const W1_ENTRY_HMR_E18: [(u16, u16); 18] = [
+    (494, 64000), (495, 64001), (496, 64002), (497, 64003), (498, 64004),
+    (499, 11879), (500, 11871), (501, 11863), (502, 11855), (503, 11847),
+    (504, 10862), (505, 10863), (506, 10864), (507, 10865),
+    (508, 10866), (509, 10867), (510, 10868), (511, 10869),
+];
+
+/// `W2` `e = 18` entry erasures on `q494..512`: 5 Route-C (`64008..=64012`, `64013` freed) + 5 aux + 8 tail.
+pub const W2_ENTRY_HMR_E18: [(u16, u16); 18] = [
+    (494, 64008), (495, 64009), (496, 64010), (497, 64011), (498, 64012),
+    (499, 11882), (500, 11874), (501, 11866), (502, 11858), (503, 11850),
+    (504, 11338), (505, 11339), (506, 11340), (507, 11341),
+    (508, 11342), (509, 11343), (510, 11344), (511, 11345),
+];
+
+/// Parameters defining a coupled `(W1, W2)` walk instance (`N = 16` or `N = 256`).
+#[derive(Clone, Debug)]
+pub struct WalkParams {
+    pub n: usize,
+    pub r_lim: usize,
+    pub v_lim: usize,
+    /// `P = 2^n - c_p` (`c_p = 2^32 + 977` for secp256k1; `15` for `P = 65521`).
+    pub c_p: u64,
+    /// Signed NAF digits of `c_p` (`(bit_pos, is_neg)`): `sum (-1)^neg * 2^pos = c_p`.
+    pub c_naf: Vec<(usize, bool)>,
+    /// Signed NAF digits of `c_p - 1` (`(bit_pos, is_neg)`): `sum (-1)^neg * 2^pos = c_p - 1`.
+    pub cm1_naf: Vec<(usize, bool)>,
+    /// Signed NAF digits of `P = 2^n - c_p` for sparse Horner `(P * x) mod |v|`.
+    pub p_naf: Vec<(usize, bool)>,
+    pub r_lanes: Vec<u16>,
+    pub v_lanes: Vec<u16>,
+    pub sig_lane: u16,
+    pub h_lanes: [u16; 5],
+    pub p_lanes: Vec<u16>,
+    pub bit_base: u16,
+    pub bit_limit: u16,
+    pub scratch_bit: u16,
+    pub width: usize,
+}
+
+impl WalkParams {
+    /// Small-width `N = 16` (`P = 65521 = 2^16 - 15`, `Q = 49`) for exhaustive `65,520 / 65,520` proof.
+    pub fn n16() -> Self {
+        // c_p = 15 = 16 - 1; c_p - 1 = 14 = 16 - 2; P = 2^16 - 2^4 + 1
+        Self {
+            n: 16,
+            r_lim: 9,
+            v_lim: 7,
+            c_p: 15,
+            c_naf: vec![(4, false), (0, true)],
+            cm1_naf: vec![(4, false), (1, true)],
+            p_naf: vec![(16, false), (4, true), (0, false)],
+            r_lanes: (0..16).collect(),
+            p_lanes: (16..36).collect(),
+            v_lanes: (36..43).collect(),
+            sig_lane: 43,
+            h_lanes: [44, 45, 46, 47, 48],
+            bit_base: 1000,
+            bit_limit: 1900,
+            scratch_bit: 1999,
+            width: 49,
+        }
+    }
+
+    /// Production standalone `N = 256` (`P = p_secp256k1`, `Q = 627`, `max_q = 626`, `e = 18`).
+    pub fn n256_e18_627() -> Self {
+        // c_p = 2^32 + 977 = 2^32 + 1024 - 64 + 16 + 1
+        // c_p - 1 = 2^32 + 976 = 2^32 + 1024 - 64 + 16
+        // P = 2^256 - 2^32 - 2^10 + 2^6 - 2^4 - 1
+        let p = Self {
+            n: 256,
+            r_lim: 129,
+            v_lim: 127,
+            c_p: (1u64 << 32) + 977,
+            c_naf: vec![(32, false), (10, false), (6, true), (4, false), (0, false)],
+            cm1_naf: vec![(32, false), (10, false), (6, true), (4, false)],
+            p_naf: vec![
+                (256, false),
+                (32, true),
+                (10, true),
+                (6, false),
+                (4, true),
+                (0, true),
+            ],
+            r_lanes: (0..256).collect(),
+            p_lanes: (256..494).collect(),
+            v_lanes: B_V_LANES_E18_627.to_vec(),
+            sig_lane: 503,
+            h_lanes: H_LANES_627,
+            bit_base: 62552,
+            bit_limit: 63998,
+            scratch_bit: 63999,
+            width: 627,
+        };
+        p.assert_disjoint();
+        p
+    }
+
+    pub fn assert_disjoint(&self) {
+        let mut seen = vec![false; self.width];
+        let mut mark = |q: u16| {
+            let i = q as usize;
+            assert!(i < self.width, "lane {} >= width {}", q, self.width);
+            assert!(!seen[i], "duplicate lane {}", q);
+            seen[i] = true;
+        };
+        for &q in &self.r_lanes { mark(q); }
+        for &q in &self.p_lanes { mark(q); }
+        for &q in &self.v_lanes { mark(q); }
+        mark(self.sig_lane);
+        for &q in &self.h_lanes { mark(q); }
+        assert!(seen.iter().all(|&x| x), "unassigned lane in 0..{}", self.width);
+    }
+
+    /// Number of walk levels `K = n - r_lim == v_lim`.
+    pub fn levels(&self) -> usize {
+        assert_eq!(self.n - self.r_lim, self.v_lim);
+        self.v_lim
+    }
+}
+
+/// Gate emitter supporting both direct streaming and capture/reverse of unitary sub-blocks.
+pub struct Emit<'a> {
+    sink: Option<&'a mut dyn FnMut(Row)>,
+    buf: Vec<Row>,
+    capturing: bool,
+    pub width: usize,
+}
+
+impl<'a> Emit<'a> {
+    pub fn streaming(sink: &'a mut dyn FnMut(Row), width: usize) -> Self {
+        Self { sink: Some(sink), buf: Vec::new(), capturing: false, width }
+    }
+
+    pub fn buffered(width: usize) -> Self {
+        Self { sink: None, buf: Vec::new(), capturing: true, width }
+    }
+
+    pub fn into_rows(self) -> Vec<Row> {
+        self.buf
+    }
+
+    pub fn ops_count(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    pub fn push(&mut self, r: Row) {
+        debug_assert!(match r[0] {
+            OP_CCX => (r[1] as usize) < self.width && (r[2] as usize) < self.width && (r[3] as usize) < self.width
+                && r[1] != r[2] && r[1] != r[3] && r[2] != r[3],
+            OP_CX | OP_CZ => (r[1] as usize) < self.width && (r[2] as usize) < self.width && r[1] != r[2],
+            OP_X | OP_Z | OP_HMR => (r[1] as usize) < self.width,
+            _ => true,
+        }, "invalid row {:?}", r);
+        if self.capturing {
+            self.buf.push(r);
+        } else if let Some(ref mut s) = self.sink {
+            s(r);
+        }
+    }
+
+    #[inline] pub fn x(&mut self, q: u16) { self.push([OP_X, q, NONE, NONE]); }
+    #[inline] pub fn xs(&mut self, qs: &[u16]) { for &q in qs { self.x(q); } }
+    #[inline] pub fn z(&mut self, q: u16) { self.push([OP_Z, q, NONE, NONE]); }
+    #[inline] pub fn z_c(&mut self, q: u16, b: u16) { self.push([OP_Z, q, b, NONE]); }
+    #[inline] pub fn cx(&mut self, c: u16, t: u16) { self.push([OP_CX, c, t, NONE]); }
+    #[inline] pub fn cz(&mut self, a: u16, b: u16) { self.push([OP_CZ, a, b, NONE]); }
+    #[inline] pub fn cz_c(&mut self, a: u16, b: u16, bit: u16) { self.push([OP_CZ, a, b, bit]); }
+    #[inline] pub fn ccx(&mut self, a: u16, b: u16, t: u16) { self.push([OP_CCX, a, b, t]); }
+    #[inline] pub fn hmr(&mut self, q: u16, b: u16) { self.push([OP_HMR, q, b, NONE]); }
+    #[inline] pub fn bstore0(&mut self, b: u16) { self.push([OP_BIT_STORE0, b, NONE, NONE]); }
+    #[inline] pub fn push_cond(&mut self, b: u16) { self.push([OP_PUSH_COND, b, NONE, NONE]); }
+    #[inline] pub fn pop_cond(&mut self) { self.push([OP_POP_COND, NONE, NONE, NONE]); }
+
+    /// Capture a unitary sub-block so it can be played forward and/or in exact reverse.
+    pub fn capture<F: FnOnce(&mut Emit)>(&self, f: F) -> Vec<Row> {
+        let mut sub = Emit::buffered(self.width);
+        f(&mut sub);
+        sub.into_rows()
+    }
+
+    pub fn play(&mut self, rows: &[Row]) {
+        for &r in rows {
+            self.push(r);
+        }
+    }
+
+    /// Replay a self-inverse unitary block (`X, Z, CX, CZ, CCX`) in exact reverse.
+    pub fn play_rev(&mut self, rows: &[Row]) {
+        for &r in rows.iter().rev() {
+            debug_assert!(
+                matches!(r[0], OP_X | OP_Z | OP_CX | OP_CZ | OP_CCX),
+                "cannot play_rev non-unitary op {:?}",
+                r
+            );
+            self.push(r);
+        }
+    }
+
+    /// Execute `f` in exact reverse (unitary blocks only).
+    pub fn reverse<F: FnOnce(&mut Emit)>(&mut self, f: F) {
+        let rows = self.capture(f);
+        self.play_rev(&rows);
+    }
+
+    /// Multi-controlled NOT using borrowed dirty qubits (`4*(k-2)` CCX for `k >= 3`).
+    pub fn mcx_dirty(&mut self, ctrls: &[u16], tgt: u16, dirty: &[u16]) {
+        match ctrls.len() {
+            0 => self.x(tgt),
+            1 => self.cx(ctrls[0], tgt),
+            2 => self.ccx(ctrls[0], ctrls[1], tgt),
+            k => {
+                let need = k - 2;
+                let mut b: Vec<u16> = Vec::with_capacity(need);
+                for &q in dirty {
+                    if q != tgt && !ctrls.contains(&q) {
+                        b.push(q);
+                        if b.len() == need {
+                            break;
+                        }
+                    }
+                }
+                if b.len() < need {
+                    // Barenco half-split using 1 dirty loan `a`: works for arbitrary `k` with >= 1 dirty loan!
+                    assert!(!b.is_empty(), "mcx_dirty: need >= 1 dirty loan for k={}", k);
+                    let a = b[0];
+                    let m1 = k / 2;
+                    let c1 = &ctrls[..m1];
+                    let mut c2 = Vec::with_capacity(k - m1 + 1);
+                    c2.extend_from_slice(&ctrls[m1..]);
+                    c2.push(a);
+                    let mut d1 = Vec::with_capacity(dirty.len() + k - m1 + 1);
+                    d1.extend_from_slice(dirty);
+                    d1.extend_from_slice(&ctrls[m1..]);
+                    d1.push(tgt);
+                    let mut d2 = Vec::with_capacity(dirty.len() + m1);
+                    d2.extend_from_slice(dirty);
+                    d2.extend_from_slice(c1);
+                    self.mcx_dirty(&c2, tgt, &d2);
+                    self.mcx_dirty(c1, a, &d1);
+                    self.mcx_dirty(&c2, tgt, &d2);
+                    self.mcx_dirty(c1, a, &d1);
+                    return;
+                }
+                for pass in 0..2 {
+                    if pass == 0 {
+                        self.ccx(ctrls[0], ctrls[1], b[0]);
+                    }
+                    for i in 1..need {
+                        self.ccx(ctrls[i + 1], b[i - 1], b[i]);
+                    }
+                    self.ccx(ctrls[k - 1], b[need - 1], tgt);
+                    for i in (1..need).rev() {
+                        self.ccx(ctrls[i + 1], b[i - 1], b[i]);
+                    }
+                    if pass == 0 {
+                        self.ccx(ctrls[0], ctrls[1], b[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Controlled swap (`1` CCX for 1 ctrl, `4` CCX for 2 ctrls).
+    pub fn cswap(&mut self, ctrls: &[u16], a: u16, b: u16, dirty: &[u16]) {
+        if a == b {
+            return;
+        }
+        self.cx(a, b);
+        let mut cc = Vec::with_capacity(ctrls.len() + 1);
+        cc.extend_from_slice(ctrls);
+        cc.push(b);
+        self.mcx_dirty(&cc, a, dirty);
+        self.cx(a, b);
+    }
+
+    /// Cyclic left rotation of `reg` by `shift` (`reg'[ (i + shift) % len ] = reg[i]`) via 2 reflections.
+    /// For `ctrls.len() >= 2` and `len >= 4`, uses the 1-dirty-bit involution trick (2x fewer CCX for k=2, 4x for k=3, 2x fewer CX)!
+    pub fn crot_left(&mut self, ctrls: &[u16], reg: &[u16], shift: usize, dirty: &[u16]) {
+        let len = reg.len();
+        if len <= 1 {
+            return;
+        }
+        let s = shift % len;
+        if s == 0 {
+            return;
+        }
+        if ctrls.len() >= 2 && len >= 4 {
+            if let Some(&tmp) = dirty.iter().find(|&&q| !ctrls.contains(&q) && !reg.contains(&q)) {
+                let mut d_mcx: Vec<u16> = Vec::with_capacity(dirty.len() + len);
+                for &q in dirty {
+                    if q != tmp {
+                        d_mcx.push(q);
+                    }
+                }
+                d_mcx.extend_from_slice(reg);
+                for &a0 in &[len - 1, (len + s - 1) % len] {
+                    for i in 0..len {
+                        let j = (a0 + len - i) % len;
+                        if i < j {
+                            self.cx(reg[i], reg[j]);
+                        }
+                    }
+                    for i in 0..len {
+                        let j = (a0 + len - i) % len;
+                        if i < j {
+                            self.ccx(tmp, reg[j], reg[i]);
+                        }
+                    }
+                    self.mcx_dirty(ctrls, tmp, &d_mcx);
+                    for i in 0..len {
+                        let j = (a0 + len - i) % len;
+                        if i < j {
+                            self.ccx(tmp, reg[j], reg[i]);
+                        }
+                    }
+                    self.mcx_dirty(ctrls, tmp, &d_mcx);
+                    for i in 0..len {
+                        let j = (a0 + len - i) % len;
+                        if i < j {
+                            self.cx(reg[i], reg[j]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        let mut reflect = |a0: usize| {
+            for i in 0..len {
+                let j = (a0 + len - i) % len;
+                if i < j {
+                    self.cswap(ctrls, reg[i], reg[j], dirty);
+                }
+            }
+        };
+        reflect(len - 1);
+        reflect((len + s - 1) % len);
+    }
+
+    /// Cyclic right rotation of `reg` by `shift` (`reg'[i] = reg[(i + shift) % len]`).
+    pub fn crot_right(&mut self, ctrls: &[u16], reg: &[u16], shift: usize, dirty: &[u16]) {
+        let len = reg.len();
+        if len <= 1 {
+            return;
+        }
+        let s = shift % len;
+        if s == 0 {
+            return;
+        }
+        self.crot_left(ctrls, reg, len - s, dirty);
+    }
+
+    /// Barrel-rotate `reg` left by quantum `sh_reg` (if `sh_reg` is guaranteed `0` when inactive, pass `extra_ctrl = &[]`!).
+    pub fn barrel_rot_left(&mut self, extra_ctrl: &[u16], reg: &[u16], sh_reg: &[u16], dirty: &[u16]) {
+        let mut cc = Vec::with_capacity(extra_ctrl.len() + 1);
+        for (bit, &sq) in sh_reg.iter().enumerate() {
+            let s = 1usize << bit;
+            if s >= reg.len() {
+                continue;
+            }
+            cc.clear();
+            cc.extend_from_slice(extra_ctrl);
+            cc.push(sq);
+            self.crot_left(&cc, reg, s, dirty);
+        }
+    }
+
+    pub fn barrel_rot_right(&mut self, extra_ctrl: &[u16], reg: &[u16], sh_reg: &[u16], dirty: &[u16]) {
+        let mut cc = Vec::with_capacity(extra_ctrl.len() + 1);
+        for (bit, &sq) in sh_reg.iter().enumerate().rev() {
+            let s = 1usize << bit;
+            if s >= reg.len() {
+                continue;
+            }
+            cc.clear();
+            cc.extend_from_slice(extra_ctrl);
+            cc.push(sq);
+            self.crot_right(&cc, reg, s, dirty);
+        }
+    }
+
+    /// Zero-ancilla Takahashi in-place adder: `b <- (b + a) mod 2^n` (`2n - 1` CCX).
+    pub fn add_mod(&mut self, a: &[u16], b: &[u16]) {
+        let n = a.len();
+        assert_eq!(n, b.len());
+        if n == 0 { return; }
+        if n == 1 { self.cx(a[0], b[0]); return; }
+        for i in 1..n { self.cx(a[i], b[i]); }
+        for i in (1..n - 1).rev() { self.cx(a[i], a[i + 1]); }
+        for i in 0..n - 1 { self.ccx(b[i], a[i], a[i + 1]); }
+        for i in (1..n).rev() {
+            self.cx(a[i], b[i]);
+            self.ccx(b[i - 1], a[i - 1], a[i]);
+        }
+        for i in 1..n - 1 { self.cx(a[i], a[i + 1]); }
+        for i in 0..n { self.cx(a[i], b[i]); }
+    }
+
+    /// Zero-ancilla Takahashi in-place subtractor: `b <- (b - a) mod 2^n`.
+    pub fn sub_mod(&mut self, a: &[u16], b: &[u16]) {
+        self.reverse(|e| e.add_mod(a, b));
+    }
+
+    /// Zero-ancilla Takahashi adder with carry-out: `(cout || b) <- b + a`.
+    pub fn add_cout(&mut self, a: &[u16], b: &[u16], cout: u16) {
+        let n = a.len();
+        assert_eq!(n, b.len());
+        if n == 0 { return; }
+        if n == 1 {
+            self.ccx(a[0], b[0], cout);
+            self.cx(a[0], b[0]);
+            return;
+        }
+        for i in 1..n { self.cx(a[i], b[i]); }
+        self.cx(a[n - 1], cout);
+        for i in (1..n - 1).rev() { self.cx(a[i], a[i + 1]); }
+        for i in 0..n - 1 { self.ccx(b[i], a[i], a[i + 1]); }
+        self.ccx(b[n - 1], a[n - 1], cout);
+        for i in (1..n).rev() {
+            self.cx(a[i], b[i]);
+            self.ccx(b[i - 1], a[i - 1], a[i]);
+        }
+        for i in 1..n - 1 { self.cx(a[i], a[i + 1]); }
+        for i in 0..n { self.cx(a[i], b[i]); }
+    }
+
+    pub fn sub_cout(&mut self, a: &[u16], b: &[u16], bout: u16) {
+        self.reverse(|e| e.add_cout(a, b, bout));
+    }
+
+    /// Zero-ancilla controlled Takahashi adder: `if all(ctrls): b <- (b + a) mod 2^n`.
+    pub fn cadd_mod(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], dirty: &[u16]) {
+        if ctrls.is_empty() {
+            self.add_mod(a, b);
+            return;
+        }
+        let n = a.len();
+        assert_eq!(n, b.len());
+        if n == 0 { return; }
+        let mut cc = Vec::with_capacity(ctrls.len() + 1);
+        if n == 1 {
+            cc.extend_from_slice(ctrls);
+            cc.push(a[0]);
+            self.mcx_dirty(&cc, b[0], dirty);
+            return;
+        }
+        for i in 1..n { self.cx(a[i], b[i]); }
+        for i in (1..n - 1).rev() { self.cx(a[i], a[i + 1]); }
+        for i in 0..n - 1 { self.ccx(b[i], a[i], a[i + 1]); }
+        for i in (1..n).rev() {
+            cc.clear();
+            cc.extend_from_slice(ctrls);
+            cc.push(a[i]);
+            self.mcx_dirty(&cc, b[i], dirty);
+            self.ccx(b[i - 1], a[i - 1], a[i]);
+        }
+        for i in 1..n - 1 { self.cx(a[i], a[i + 1]); }
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(a[0]);
+        self.mcx_dirty(&cc, b[0], dirty);
+        for i in 1..n { self.cx(a[i], b[i]); }
+    }
+
+    pub fn csub_mod(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], dirty: &[u16]) {
+        self.reverse(|e| e.cadd_mod(ctrls, a, b, dirty));
+    }
+
+    /// Zero-ancilla controlled Takahashi adder with carry-out: `if all(ctrls): (cout || b) += a`.
+    pub fn cadd_cout(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], cout: u16, dirty: &[u16]) {
+        if ctrls.is_empty() {
+            self.add_cout(a, b, cout);
+            return;
+        }
+        let n = a.len();
+        assert_eq!(n, b.len());
+        if n == 0 { return; }
+        let mut cc = Vec::with_capacity(ctrls.len() + 2);
+        if n == 1 {
+            cc.extend_from_slice(ctrls);
+            cc.push(a[0]);
+            cc.push(b[0]);
+            self.mcx_dirty(&cc, cout, dirty);
+            cc.pop();
+            self.mcx_dirty(&cc, b[0], dirty);
+            return;
+        }
+        for i in 1..n { self.cx(a[i], b[i]); }
+        cc.extend_from_slice(ctrls);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, cout, dirty);
+        for i in (1..n - 1).rev() { self.cx(a[i], a[i + 1]); }
+        for i in 0..n - 1 { self.ccx(b[i], a[i], a[i + 1]); }
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(b[n - 1]);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, cout, dirty);
+        for i in (1..n).rev() {
+            cc.clear();
+            cc.extend_from_slice(ctrls);
+            cc.push(a[i]);
+            self.mcx_dirty(&cc, b[i], dirty);
+            self.ccx(b[i - 1], a[i - 1], a[i]);
+        }
+        for i in 1..n - 1 { self.cx(a[i], a[i + 1]); }
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(a[0]);
+        self.mcx_dirty(&cc, b[0], dirty);
+        for i in 1..n { self.cx(a[i], b[i]); }
+    }
+
+    pub fn csub_cout(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], bout: u16, dirty: &[u16]) {
+        self.reverse(|e| e.cadd_cout(ctrls, a, b, bout, dirty));
+    }
+
+    /// Zero-ancilla controlled Takahashi adder with 2-bit carry-out:
+    /// `if all(ctrls): (c1 || c0 || b) <- (c1 || c0 || b) + a (mod 2^{n + 2})`!
+    /// Deletes BOTH `clt` calls in `csub_norm_div` / `cadd_norm_div` (`-40%` CCX / `-57%` ops on `divmod_inplace_norm`!).
+    pub fn cadd_cout2(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], c0: u16, c1: u16, dirty: &[u16]) {
+        let n = a.len();
+        assert_eq!(n, b.len());
+        if n == 0 { return; }
+        let mut cc = Vec::with_capacity(ctrls.len() + 3);
+        if n == 1 {
+            cc.extend_from_slice(ctrls);
+            cc.push(c0);
+            cc.push(a[0]);
+            cc.push(b[0]);
+            self.mcx_dirty(&cc, c1, dirty);
+            cc.clear();
+            cc.extend_from_slice(ctrls);
+            cc.push(a[0]);
+            cc.push(b[0]);
+            self.mcx_dirty(&cc, c0, dirty);
+            cc.pop();
+            self.mcx_dirty(&cc, b[0], dirty);
+            return;
+        }
+        for i in 1..n { self.cx(a[i], b[i]); }
+        // Update `c1` using untouched `c0` (`c0_before`) + `a[n-1]` FIRST:
+        cc.extend_from_slice(ctrls);
+        cc.push(c0);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, c1, dirty);
+        for i in (1..n - 1).rev() { self.cx(a[i], a[i + 1]); }
+        for i in 0..n - 1 { self.ccx(b[i], a[i], a[i + 1]); }
+        // Complete `c1 ^= en & c0_before & carry_out(a + b)` BEFORE modifying `c0`!
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(c0);
+        cc.push(b[n - 1]);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, c1, dirty);
+        // Half-update `c0 ^= en & (b'[n-1] & a''[n-1])` (will add `en & a[n-1]` once `a` is restored!)
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(b[n - 1]);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, c0, dirty);
+        for i in (1..n).rev() {
+            cc.clear();
+            cc.extend_from_slice(ctrls);
+            cc.push(a[i]);
+            self.mcx_dirty(&cc, b[i], dirty);
+            self.ccx(b[i - 1], a[i - 1], a[i]);
+        }
+        for i in 1..n - 1 { self.cx(a[i], a[i + 1]); }
+        // `a[0..n]` is now 100% restored: complete `c0 ^= en & a[n-1]` -> `c0 ^= en & carry_out(a + b)`!
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, c0, dirty);
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(a[0]);
+        self.mcx_dirty(&cc, b[0], dirty);
+        for i in 1..n { self.cx(a[i], b[i]); }
+    }
+
+    pub fn csub_cout2(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], c0: u16, c1: u16, dirty: &[u16]) {
+        self.reverse(|e| e.cadd_cout2(ctrls, a, b, c0, c1, dirty));
+    }
+
+    /// Exact midpoint-fused controlled Takahashi adder:
+    /// Computes `cout ^= all(ctrls) & carry_out(a + b)` at the Takahashi carry peak, invokes `mid_fn(self)`
+    /// (which must not modify `ctrls`, `a`, `b`, or `cout`, and must be identity when `all(ctrls) == 0`),
+    /// uncomputes `cout` back to its entry value in O(1) CCX (DELETING `clt` completely!), and finishes `b <- b + en * a`.
+    pub fn cadd_cout_with_mid<F: FnOnce(&mut Self)>(
+        &mut self,
+        ctrls: &[u16],
+        a: &[u16],
+        b: &[u16],
+        cout: u16,
+        dirty: &[u16],
+        mid_fn: F,
+    ) {
+        let n = a.len();
+        assert_eq!(n, b.len());
+        if n == 0 {
+            return;
+        }
+        if ctrls.is_empty() {
+            if n == 1 {
+                self.ccx(a[0], b[0], cout);
+                mid_fn(self);
+                self.ccx(a[0], b[0], cout);
+                self.cx(a[0], b[0]);
+                return;
+            }
+            for i in 1..n { self.cx(a[i], b[i]); }
+            self.cx(a[n - 1], cout);
+            for i in (1..n - 1).rev() { self.cx(a[i], a[i + 1]); }
+            for i in 0..n - 1 { self.ccx(b[i], a[i], a[i + 1]); }
+            self.ccx(b[n - 1], a[n - 1], cout);
+            mid_fn(self);
+            self.ccx(b[n - 1], a[n - 1], cout);
+            for i in (1..n).rev() {
+                self.cx(a[i], b[i]);
+                self.ccx(b[i - 1], a[i - 1], a[i]);
+            }
+            for i in 1..n - 1 { self.cx(a[i], a[i + 1]); }
+            self.cx(a[n - 1], cout);
+            for i in 0..n { self.cx(a[i], b[i]); }
+            return;
+        }
+        let mut cc = Vec::with_capacity(ctrls.len() + 2);
+        if n == 1 {
+            cc.extend_from_slice(ctrls);
+            cc.push(a[0]);
+            cc.push(b[0]);
+            self.mcx_dirty(&cc, cout, dirty);
+            mid_fn(self);
+            self.mcx_dirty(&cc, cout, dirty);
+            cc.pop();
+            self.mcx_dirty(&cc, b[0], dirty);
+            return;
+        }
+        for i in 1..n { self.cx(a[i], b[i]); }
+        cc.extend_from_slice(ctrls);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, cout, dirty);
+        for i in (1..n - 1).rev() { self.cx(a[i], a[i + 1]); }
+        for i in 0..n - 1 { self.ccx(b[i], a[i], a[i + 1]); }
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(b[n - 1]);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, cout, dirty);
+        mid_fn(self);
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(b[n - 1]);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, cout, dirty);
+        for i in (1..n).rev() {
+            cc.clear();
+            cc.extend_from_slice(ctrls);
+            cc.push(a[i]);
+            self.mcx_dirty(&cc, b[i], dirty);
+            self.ccx(b[i - 1], a[i - 1], a[i]);
+        }
+        for i in 1..n - 1 { self.cx(a[i], a[i + 1]); }
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(a[n - 1]);
+        self.mcx_dirty(&cc, cout, dirty);
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(a[0]);
+        self.mcx_dirty(&cc, b[0], dirty);
+        for i in 1..n { self.cx(a[i], b[i]); }
+    }
+
+    /// Exact midpoint-fused controlled Takahashi subtractor (exact adjoint of `cadd_cout_with_mid`):
+    /// `bout ^= all(ctrls) & borrow_out(b - a)` at midpoint, runs `mid_fn(self)`, restores `bout`, finishes `b <- b - en * a`.
+    pub fn csub_cout_with_mid<F: FnOnce(&mut Emit)>(
+        &mut self,
+        ctrls: &[u16],
+        a: &[u16],
+        b: &[u16],
+        bout: u16,
+        dirty: &[u16],
+        mid_fn: F,
+    ) {
+        self.reverse(|e| e.cadd_cout_with_mid(ctrls, a, b, bout, dirty, |m| m.reverse(mid_fn)));
+    }
+
+    /// Zero-ancilla unsigned comparator: `tgt ^= all(ctrls) & [a < b]` (`2n` CCX).
+    pub fn clt(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], tgt: u16, dirty: &[u16]) {
+        let n = a.len();
+        assert_eq!(n, b.len());
+        if n == 0 { return; }
+        // carry_out(b + (~a)) == 1 <=> b + (2^n - 1 - a) >= 2^n <=> b > a <=> a < b.
+        self.xs(a);
+        let mut cc = Vec::with_capacity(ctrls.len() + 2);
+        if n == 1 {
+            cc.extend_from_slice(ctrls);
+            cc.push(a[0]);
+            cc.push(b[0]);
+            self.mcx_dirty(&cc, tgt, dirty);
+            self.xs(a);
+            return;
+        }
+        for i in 1..n { self.cx(b[i], a[i]); }
+        cc.extend_from_slice(ctrls);
+        cc.push(b[n - 1]);
+        self.mcx_dirty(&cc, tgt, dirty);
+        for i in (1..n - 1).rev() { self.cx(b[i], b[i + 1]); }
+        for i in 0..n - 1 { self.ccx(a[i], b[i], b[i + 1]); }
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(a[n - 1]);
+        cc.push(b[n - 1]);
+        self.mcx_dirty(&cc, tgt, dirty);
+        // Uncompute forward carry chain without modifying a or b
+        for i in (1..n).rev() { self.ccx(a[i - 1], b[i - 1], b[i]); }
+        for i in 1..n - 1 { self.cx(b[i], b[i + 1]); }
+        for i in 1..n { self.cx(b[i], a[i]); }
+        self.xs(a);
+    }
+
+    /// `tgt ^= all(ctrls) & [a >= b]`.
+    pub fn cge(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], tgt: u16, dirty: &[u16]) {
+        self.mcx_dirty(ctrls, tgt, dirty);
+        self.clt(ctrls, a, b, tgt, dirty);
+    }
+
+    /// Hybrid multi-controlled X using up to `ctrls.len() - 2` CLEAN ancillas (`2*k - 3` CCX when full,
+    /// saving `2 * clean.len()` CCX vs `mcx_dirty`!). `clean` must be `0` and disjoint from `ctrls, tgt`.
+    pub fn mcx_hybrid(&mut self, ctrls: &[u16], tgt: u16, clean: &[u16], dirty: &[u16]) {
+        let k = ctrls.len();
+        if k <= 2 || clean.is_empty() {
+            self.mcx_dirty(ctrls, tgt, dirty);
+            return;
+        }
+        let use_c = clean.len().min(k - 2);
+        self.ccx(ctrls[0], ctrls[1], clean[0]);
+        for i in 1..use_c {
+            self.ccx(clean[i - 1], ctrls[i + 1], clean[i]);
+        }
+        let mut rem_c = Vec::with_capacity(k - use_c);
+        rem_c.push(clean[use_c - 1]);
+        rem_c.extend_from_slice(&ctrls[use_c + 1..]);
+        if rem_c.len() == 2 {
+            self.ccx(rem_c[0], rem_c[1], tgt);
+        } else {
+            let mut d_ext = Vec::with_capacity(dirty.len() + use_c + 1);
+            d_ext.extend_from_slice(dirty);
+            d_ext.extend_from_slice(&ctrls[..use_c + 1]);
+            self.mcx_dirty(&rem_c, tgt, &d_ext);
+        }
+        for i in (1..use_c).rev() {
+            self.ccx(clean[i - 1], ctrls[i + 1], clean[i]);
+        }
+        self.ccx(ctrls[0], ctrls[1], clean[0]);
+    }
+
+    /// `tgt ^= all(ctrls) & [reg == 0]`.
+    pub fn zero_test(&mut self, ctrls: &[u16], reg: &[u16], tgt: u16, dirty: &[u16]) {
+        self.xs(reg);
+        let mut cc = Vec::with_capacity(ctrls.len() + reg.len());
+        cc.extend_from_slice(ctrls);
+        cc.extend_from_slice(reg);
+        self.mcx_dirty(&cc, tgt, dirty);
+        self.xs(reg);
+    }
+
+    /// `tgt ^= all(ctrls) & [reg == 0]` accelerated by `clean` ancillas via `mcx_hybrid`.
+    pub fn zero_test_hybrid(&mut self, ctrls: &[u16], reg: &[u16], tgt: u16, clean: &[u16], dirty: &[u16]) {
+        self.xs(reg);
+        let mut cc = Vec::with_capacity(ctrls.len() + reg.len());
+        cc.extend_from_slice(ctrls);
+        cc.extend_from_slice(reg);
+        self.mcx_hybrid(&cc, tgt, clean, dirty);
+        self.xs(reg);
+    }
+
+    /// `tgt ^= all(ctrls) & [reg != 0]`.
+    pub fn nonzero_test(&mut self, ctrls: &[u16], reg: &[u16], tgt: u16, dirty: &[u16]) {
+        self.mcx_dirty(ctrls, tgt, dirty);
+        self.zero_test(ctrls, reg, tgt, dirty);
+    }
+
+    /// Zero-clean-ancilla dirty-loan decrement: `if all(ctrls): reg <- (reg - 1) mod 2^n`.
+    /// Uses `reg.len()` dirty qubits from `dirty` (disjoint from `ctrls` and `reg`).
+    pub fn cdec_dirty(&mut self, ctrls: &[u16], reg: &[u16], dirty: &[u16]) {
+        let n = reg.len();
+        if n == 0 { return; }
+        if n == 1 {
+            self.mcx_dirty(ctrls, reg[0], dirty);
+            return;
+        }
+        // Pick `d_reg` of length `n` disjoint from `ctrls` and `reg` (and remaining `rest` for mcx loans)
+        let mut d_reg: Vec<u16> = Vec::with_capacity(n);
+        let mut rest: Vec<u16> = Vec::new();
+        for &q in dirty {
+            if !ctrls.contains(&q) && !reg.contains(&q) {
+                if d_reg.len() < n {
+                    d_reg.push(q);
+                } else {
+                    rest.push(q);
+                }
+            }
+        }
+        if d_reg.len() < n {
+            // Exact zero-clean-ancilla half-split when `dirty` has `< n` loans (e.g. n = 256 with 238 passenger lanes):
+            assert!(n >= 2, "cdec_dirty: need at least 1 dirty loan");
+            let mid = n / 2;
+            let (lo, hi) = reg.split_at(mid);
+            let mut dirty_lo = Vec::with_capacity(dirty.len() + hi.len());
+            dirty_lo.extend_from_slice(dirty);
+            dirty_lo.extend_from_slice(hi);
+            self.cdec_dirty(ctrls, lo, &dirty_lo);
+            let mut ctrls_hi = Vec::with_capacity(ctrls.len() + lo.len());
+            ctrls_hi.extend_from_slice(ctrls);
+            ctrls_hi.extend_from_slice(lo);
+            self.cdec_dirty(&ctrls_hi, hi, dirty);
+            return;
+        }
+        if ctrls.is_empty() {
+            self.add_mod(&d_reg, reg);
+            self.xs(&d_reg);
+            self.add_mod(&d_reg, reg);
+            self.xs(&d_reg);
+            return;
+        }
+        if ctrls.len() == 1 {
+            // Exact 4n - 4 CCX dirty decrement using two UNCONTROLLED Takahashi adders!
+            let c = ctrls[0];
+            for &q in reg { self.cx(c, q); }
+            for &q in &d_reg { self.cx(c, q); }
+            self.sub_mod(&d_reg, reg);
+            for &q in reg { self.cx(c, q); }
+            for &q in &d_reg { self.cx(c, q); }
+            self.add_mod(&d_reg, reg);
+            return;
+        }
+        if ctrls.len() == 2 {
+            // Exact 8n - 4 CCX (~12n ops) 2-control dirty decrement (vs 12n CCX / ~50n ops via 2x cadd_mod)!
+            let (c0, c1) = (ctrls[0], ctrls[1]);
+            for &q in reg { self.ccx(c0, c1, q); }
+            for &q in &d_reg { self.ccx(c0, c1, q); }
+            self.sub_mod(&d_reg, reg);
+            for &q in reg { self.ccx(c0, c1, q); }
+            for &q in &d_reg { self.ccx(c0, c1, q); }
+            self.add_mod(&d_reg, reg);
+            return;
+        }
+        if rest.len() < ctrls.len() {
+            let mut full_pool: Vec<u16> = Vec::with_capacity(dirty.len() + n);
+            full_pool.extend_from_slice(&rest);
+            full_pool.extend_from_slice(reg);
+            full_pool.extend_from_slice(&d_reg);
+            self.cadd_mod(ctrls, &d_reg, reg, &full_pool);
+            self.xs(&d_reg);
+            self.cadd_mod(ctrls, &d_reg, reg, &full_pool);
+            self.xs(&d_reg);
+            return;
+        }
+        self.cadd_mod(ctrls, &d_reg, reg, &rest);
+        self.xs(&d_reg);
+        self.cadd_mod(ctrls, &d_reg, reg, &rest);
+        self.xs(&d_reg);
+    }
+
+    pub fn cinc_dirty(&mut self, ctrls: &[u16], reg: &[u16], dirty: &[u16]) {
+        self.reverse(|e| e.cdec_dirty(ctrls, reg, dirty));
+    }
+
+    /// Exact `4n` CCX 1-control dirty increment WITH carry-out:
+    /// `if ctrl: reg <- (reg + 1) mod 2^n, cout ^= [reg_old == 2^n - 1]`.
+    pub fn cinc_dirty_cout(&mut self, ctrl: u16, reg: &[u16], cout: u16, dirty: &[u16]) {
+        let n = reg.len();
+        if n == 0 {
+            self.cx(ctrl, cout);
+            return;
+        }
+        if n == 1 {
+            self.ccx(ctrl, reg[0], cout);
+            self.cx(ctrl, reg[0]);
+            return;
+        }
+        let mut d_reg: Vec<u16> = Vec::with_capacity(n);
+        for &q in dirty {
+            if q != ctrl && q != cout && !reg.contains(&q) {
+                d_reg.push(q);
+                if d_reg.len() == n { break; }
+            }
+        }
+        if d_reg.len() < n {
+            let mut cc = Vec::with_capacity(n + 1);
+            cc.push(ctrl);
+            cc.extend_from_slice(reg);
+            self.mcx_dirty(&cc, cout, dirty);
+            self.cinc_dirty(&[ctrl], reg, dirty);
+            return;
+        }
+        self.sub_cout(&d_reg, reg, cout);
+        for &q in reg { self.cx(ctrl, q); }
+        for &q in &d_reg { self.cx(ctrl, q); }
+        self.add_cout(&d_reg, reg, cout);
+        for &q in reg { self.cx(ctrl, q); }
+        for &q in &d_reg { self.cx(ctrl, q); }
+        self.cx(ctrl, cout);
+    }
+
+    /// Exact `4n` CCX 1-control dirty decrement WITH borrow-out:
+    /// `if ctrl: reg <- (reg - 1) mod 2^n, bout ^= [reg_old == 0]`.
+    pub fn cdec_dirty_bout(&mut self, ctrl: u16, reg: &[u16], bout: u16, dirty: &[u16]) {
+        let n = reg.len();
+        if n == 0 {
+            self.cx(ctrl, bout);
+            return;
+        }
+        if n == 1 {
+            self.x(reg[0]);
+            self.ccx(ctrl, reg[0], bout);
+            self.x(reg[0]);
+            self.cx(ctrl, reg[0]);
+            return;
+        }
+        let mut d_reg: Vec<u16> = Vec::with_capacity(n);
+        for &q in dirty {
+            if q != ctrl && q != bout && !reg.contains(&q) {
+                d_reg.push(q);
+                if d_reg.len() == n { break; }
+            }
+        }
+        if d_reg.len() < n {
+            self.zero_test(&[ctrl], reg, bout, dirty);
+            self.cdec_dirty(&[ctrl], reg, dirty);
+            return;
+        }
+        self.add_cout(&d_reg, reg, bout);
+        for &q in reg { self.cx(ctrl, q); }
+        for &q in &d_reg { self.cx(ctrl, q); }
+        self.sub_cout(&d_reg, reg, bout);
+        for &q in reg { self.cx(ctrl, q); }
+        for &q in &d_reg { self.cx(ctrl, q); }
+        self.cx(ctrl, bout);
+    }
+
+    /// Exact `8n + 1` CCX 2-control (or `4n` CCX 1-control) dirty increment WITH carry-out:
+    /// `if all(ctrls): reg <- (reg + 1) mod 2^n, cout ^= [reg_old == 2^n - 1]`.
+    pub fn cinc_dirty_cout_multi(&mut self, ctrls: &[u16], reg: &[u16], cout: u16, dirty: &[u16]) {
+        if ctrls.len() == 1 {
+            self.cinc_dirty_cout(ctrls[0], reg, cout, dirty);
+            return;
+        }
+        let n = reg.len();
+        if n == 0 {
+            self.mcx_dirty(ctrls, cout, dirty);
+            return;
+        }
+        if n == 1 {
+            let mut cc = Vec::with_capacity(ctrls.len() + 1);
+            cc.extend_from_slice(ctrls);
+            cc.push(reg[0]);
+            self.mcx_dirty(&cc, cout, dirty);
+            self.mcx_dirty(ctrls, reg[0], dirty);
+            return;
+        }
+        if ctrls.len() == 2 {
+            let (c0, c1) = (ctrls[0], ctrls[1]);
+            let mut d_reg: Vec<u16> = Vec::with_capacity(n);
+            for &q in dirty {
+                if q != c0 && q != c1 && q != cout && !reg.contains(&q) {
+                    d_reg.push(q);
+                    if d_reg.len() == n { break; }
+                }
+            }
+            if d_reg.len() == n {
+                self.sub_cout(&d_reg, reg, cout);
+                for &q in reg { self.ccx(c0, c1, q); }
+                for &q in &d_reg { self.ccx(c0, c1, q); }
+                self.add_cout(&d_reg, reg, cout);
+                for &q in reg { self.ccx(c0, c1, q); }
+                for &q in &d_reg { self.ccx(c0, c1, q); }
+                self.ccx(c0, c1, cout);
+                return;
+            }
+        }
+        let mut cc = Vec::with_capacity(ctrls.len() + n);
+        cc.extend_from_slice(ctrls);
+        cc.extend_from_slice(reg);
+        self.mcx_dirty(&cc, cout, dirty);
+        self.cinc_dirty(ctrls, reg, dirty);
+    }
+
+    /// Exact `8n + 1` CCX 2-control (or `4n` CCX 1-control) dirty decrement WITH borrow-out:
+    /// `if all(ctrls): reg <- (reg - 1) mod 2^n, bout ^= [reg_old == 0]`.
+    pub fn cdec_dirty_bout_multi(&mut self, ctrls: &[u16], reg: &[u16], bout: u16, dirty: &[u16]) {
+        if ctrls.len() == 1 {
+            self.cdec_dirty_bout(ctrls[0], reg, bout, dirty);
+            return;
+        }
+        let n = reg.len();
+        if n == 0 {
+            self.mcx_dirty(ctrls, bout, dirty);
+            return;
+        }
+        if n == 1 {
+            self.x(reg[0]);
+            let mut cc = Vec::with_capacity(ctrls.len() + 1);
+            cc.extend_from_slice(ctrls);
+            cc.push(reg[0]);
+            self.mcx_dirty(&cc, bout, dirty);
+            self.x(reg[0]);
+            self.mcx_dirty(ctrls, reg[0], dirty);
+            return;
+        }
+        if ctrls.len() == 2 {
+            let (c0, c1) = (ctrls[0], ctrls[1]);
+            let mut d_reg: Vec<u16> = Vec::with_capacity(n);
+            for &q in dirty {
+                if q != c0 && q != c1 && q != bout && !reg.contains(&q) {
+                    d_reg.push(q);
+                    if d_reg.len() == n { break; }
+                }
+            }
+            if d_reg.len() == n {
+                self.add_cout(&d_reg, reg, bout);
+                for &q in reg { self.ccx(c0, c1, q); }
+                for &q in &d_reg { self.ccx(c0, c1, q); }
+                self.sub_cout(&d_reg, reg, bout);
+                for &q in reg { self.ccx(c0, c1, q); }
+                for &q in &d_reg { self.ccx(c0, c1, q); }
+                self.ccx(c0, c1, bout);
+                return;
+            }
+        }
+        self.zero_test(ctrls, reg, bout, dirty);
+        self.cdec_dirty(ctrls, reg, dirty);
+    }
+
+    /// Hybrid clean-ancilla increment: `if all(ctrls): reg <- (reg + 1) mod 2^L`.
+    /// Uses up to `L - 2` clean ancillas (`2*L - 3` CCX / `3*L - 3` ops when full, >2x fewer CCX & >5x fewer ops vs `cinc_dirty`!).
+    /// Caller contract: `clean` must be clean `0` and disjoint from `ctrls`, `reg`, and `dirty`.
+    pub fn cinc_hybrid(&mut self, ctrls: &[u16], reg: &[u16], clean: &[u16], dirty: &[u16]) {
+        let l = reg.len();
+        if l == 0 { return; }
+        if l == 1 {
+            self.mcx_hybrid(ctrls, reg[0], clean, dirty);
+            return;
+        }
+        if l == 2 {
+            let mut cc = Vec::with_capacity(ctrls.len() + 1);
+            cc.extend_from_slice(ctrls);
+            cc.push(reg[0]);
+            self.mcx_hybrid(&cc, reg[1], clean, dirty);
+            self.mcx_hybrid(ctrls, reg[0], clean, dirty);
+            return;
+        }
+        if clean.is_empty() {
+            if l == 3 && ctrls.len() <= 1 {
+                let mut cc = Vec::with_capacity(ctrls.len() + 2);
+                cc.extend_from_slice(ctrls);
+                cc.push(reg[0]);
+                cc.push(reg[1]);
+                self.mcx_dirty(&cc, reg[2], dirty);
+                cc.pop();
+                self.mcx_dirty(&cc, reg[1], dirty);
+                cc.pop();
+                self.mcx_dirty(&cc, reg[0], dirty);
+            } else {
+                self.cinc_dirty(ctrls, reg, dirty);
+            }
+            return;
+        }
+        if ctrls.len() >= 2 {
+            let en = clean[0];
+            let rest_c = &clean[1..];
+            let mut d_ext = Vec::with_capacity(dirty.len() + ctrls.len());
+            d_ext.extend_from_slice(dirty);
+            d_ext.extend_from_slice(ctrls);
+            self.mcx_hybrid(ctrls, en, rest_c, dirty);
+            self.cinc_hybrid(&[en], reg, rest_c, &d_ext);
+            self.mcx_hybrid(ctrls, en, rest_c, dirty);
+            return;
+        }
+        if ctrls.is_empty() {
+            let c_use = clean.len().min(l - 2);
+            self.ccx(reg[0], reg[1], clean[0]);
+            for i in 1..c_use {
+                self.ccx(clean[i - 1], reg[i + 1], clean[i]);
+            }
+            let tail = &reg[c_use + 1..l];
+            if tail.len() == 1 {
+                self.cx(clean[c_use - 1], tail[0]);
+            } else if tail.len() == 2 {
+                self.ccx(clean[c_use - 1], tail[0], tail[1]);
+                self.cx(clean[c_use - 1], tail[0]);
+            } else {
+                let mut d_tail = Vec::with_capacity(dirty.len() + c_use + 1);
+                d_tail.extend_from_slice(dirty);
+                d_tail.extend_from_slice(&reg[..c_use + 1]);
+                self.cinc_dirty(&[clean[c_use - 1]], tail, &d_tail);
+            }
+            for i in (1..c_use).rev() {
+                self.ccx(clean[i - 1], reg[i + 1], clean[i]);
+                self.cx(clean[i - 1], reg[i + 1]);
+            }
+            self.ccx(reg[0], reg[1], clean[0]);
+            self.cx(reg[0], reg[1]);
+            self.x(reg[0]);
+            return;
+        }
+        // Hot path: `ctrls.len() == 1`, `l >= 3`, `!clean.is_empty()`
+        let ctrl = ctrls[0];
+        let c_use = clean.len().min(l - 2);
+        self.ccx(ctrl, reg[0], clean[0]);
+        for i in 1..c_use {
+            self.ccx(clean[i - 1], reg[i], clean[i]);
+        }
+        let tail = &reg[c_use..l];
+        if tail.len() == 2 {
+            self.ccx(clean[c_use - 1], tail[0], tail[1]);
+            self.cx(clean[c_use - 1], tail[0]);
+        } else {
+            let mut d_tail = Vec::with_capacity(dirty.len() + c_use + 1);
+            d_tail.extend_from_slice(dirty);
+            d_tail.push(ctrl);
+            d_tail.extend_from_slice(&reg[..c_use]);
+            if tail.len() == 3 {
+                self.mcx_dirty(&[clean[c_use - 1], tail[0], tail[1]], tail[2], &d_tail);
+                self.ccx(clean[c_use - 1], tail[0], tail[1]);
+                self.cx(clean[c_use - 1], tail[0]);
+            } else {
+                self.cinc_dirty(&[clean[c_use - 1]], tail, &d_tail);
+            }
+        }
+        for i in (1..c_use).rev() {
+            self.ccx(clean[i - 1], reg[i], clean[i]);
+            self.cx(clean[i - 1], reg[i]);
+        }
+        self.ccx(ctrl, reg[0], clean[0]);
+        self.cx(ctrl, reg[0]);
+    }
+
+    pub fn cdec_hybrid(&mut self, ctrls: &[u16], reg: &[u16], clean: &[u16], dirty: &[u16]) {
+        self.reverse(|e| e.cinc_hybrid(ctrls, reg, clean, dirty));
+    }
+
+    /// Midpoint-fused hybrid increment with carry-out:
+    /// Computes `cout ^= ctrl & [reg_old == 2^L - 1]`, invokes `mid_fn(self)` (disjoint from `ctrl, reg, clean, cout`),
+    /// restores `cout`, and increments `reg <- (reg + ctrl) mod 2^L`!
+    /// Full clean (`clean.len() >= L - 1`): ONLY `2*L` CCX / `3*L` ops (vs `6..8*L` CCX / `~24*L` ops!).
+    pub fn cinc_hybrid_cout_with_mid<F: FnOnce(&mut Self)>(
+        &mut self,
+        ctrl: u16,
+        reg: &[u16],
+        cout: u16,
+        clean: &[u16],
+        dirty: &[u16],
+        mid_fn: F,
+    ) {
+        let l = reg.len();
+        if l == 0 {
+            self.cx(ctrl, cout);
+            mid_fn(self);
+            self.cx(ctrl, cout);
+            return;
+        }
+        if l == 1 {
+            self.ccx(ctrl, reg[0], cout);
+            mid_fn(self);
+            self.ccx(ctrl, reg[0], cout);
+            self.cx(ctrl, reg[0]);
+            return;
+        }
+        if clean.is_empty() {
+            self.cinc_dirty_cout(ctrl, reg, cout, dirty);
+            mid_fn(self);
+            self.zero_test(&[ctrl], reg, cout, dirty);
+            return;
+        }
+        let c_use = clean.len().min(l - 1);
+        self.ccx(ctrl, reg[0], clean[0]);
+        for i in 1..c_use {
+            self.ccx(clean[i - 1], reg[i], clean[i]);
+        }
+        if c_use == l - 1 {
+            self.ccx(clean[l - 2], reg[l - 1], cout);
+            mid_fn(self);
+            self.ccx(clean[l - 2], reg[l - 1], cout);
+            self.cx(clean[l - 2], reg[l - 1]);
+        } else {
+            let tail = &reg[c_use..l];
+            let mut d_tail = Vec::with_capacity(dirty.len() + c_use + 1);
+            d_tail.extend_from_slice(dirty);
+            d_tail.push(ctrl);
+            d_tail.extend_from_slice(&reg[..c_use]);
+            self.cinc_dirty_cout(clean[c_use - 1], tail, cout, &d_tail);
+            mid_fn(self);
+            self.zero_test(&[clean[c_use - 1]], tail, cout, &d_tail);
+        }
+        for i in (1..c_use).rev() {
+            self.ccx(clean[i - 1], reg[i], clean[i]);
+            self.cx(clean[i - 1], reg[i]);
+        }
+        self.ccx(ctrl, reg[0], clean[0]);
+        self.cx(ctrl, reg[0]);
+    }
+
+    /// Exact adjoint of `cinc_hybrid_cout_with_mid`: midpoint-fused hybrid decrement with borrow-out!
+    pub fn cdec_hybrid_bout_with_mid<F: FnOnce(&mut Emit)>(
+        &mut self,
+        ctrl: u16,
+        reg: &[u16],
+        bout: u16,
+        clean: &[u16],
+        dirty: &[u16],
+        mid_fn: F,
+    ) {
+        self.reverse(|e| e.cinc_hybrid_cout_with_mid(ctrl, reg, bout, clean, dirty, |m| m.reverse(mid_fn)));
+    }
+
+    /// Add/sub a constant specified in signed NAF `(bit_pos, is_neg)` to `reg` mod `2^{reg.len()}`.
+    pub fn cadd_const_naf(&mut self, ctrls: &[u16], reg: &[u16], naf: &[(usize, bool)], dirty: &[u16]) {
+        for &(pos, is_neg) in naf {
+            if pos >= reg.len() {
+                continue;
+            }
+            if is_neg {
+                self.cdec_dirty(ctrls, &reg[pos..], dirty);
+            } else {
+                self.cinc_dirty(ctrls, &reg[pos..], dirty);
+            }
+        }
+    }
+
+    pub fn csub_const_naf(&mut self, ctrls: &[u16], reg: &[u16], naf: &[(usize, bool)], dirty: &[u16]) {
+        for &(pos, is_neg) in naf {
+            if pos >= reg.len() {
+                continue;
+            }
+            if is_neg {
+                self.cinc_dirty(ctrls, &reg[pos..], dirty);
+            } else {
+                self.cdec_dirty(ctrls, &reg[pos..], dirty);
+            }
+        }
+    }
+
+    /// Add `a` (`len <= b.len()`) into `b` mod `2^{b.len()}` with midpoint-fused carry propagation (ZERO `clt`!)
+    /// and optional clean ancillas `clean` for `cinc_hybrid` (`clean` must be disjoint from `ctrls, a, b, tmp_c, dirty`).
+    pub fn cadd_asym_hybrid(
+        &mut self,
+        ctrls: &[u16],
+        a: &[u16],
+        b: &[u16],
+        tmp_c: u16,
+        clean: &[u16],
+        dirty: &[u16],
+    ) {
+        let la = a.len();
+        let lb = b.len();
+        assert!(la <= lb);
+        if la == 0 { return; }
+        if la == lb {
+            self.cadd_mod(ctrls, a, b, dirty);
+            return;
+        }
+        self.cadd_cout_with_mid(ctrls, a, &b[..la], tmp_c, dirty, |e| {
+            e.cinc_hybrid(&[tmp_c], &b[la..lb], clean, dirty);
+        });
+    }
+
+    pub fn csub_asym_hybrid(
+        &mut self,
+        ctrls: &[u16],
+        a: &[u16],
+        b: &[u16],
+        tmp_c: u16,
+        clean: &[u16],
+        dirty: &[u16],
+    ) {
+        self.reverse(|e| e.cadd_asym_hybrid(ctrls, a, b, tmp_c, clean, dirty));
+    }
+
+    /// Add `a` (`len <= b.len()`) into `b` mod `2^{b.len()}` with midpoint-fused carry propagation (ZERO `clt`!).
+    pub fn cadd_asym(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], tmp_c: u16, dirty: &[u16]) {
+        self.cadd_asym_hybrid(ctrls, a, b, tmp_c, &[], dirty);
+    }
+
+    pub fn csub_asym(&mut self, ctrls: &[u16], a: &[u16], b: &[u16], tmp_c: u16, dirty: &[u16]) {
+        self.reverse(|e| e.cadd_asym(ctrls, a, b, tmp_c, dirty));
+    }
+
+    pub fn cadd_asym_guarded(&mut self, guard: u16, ctrls: &[u16], a: &[u16], b: &[u16], tmp_c: u16, dirty: &[u16]) {
+        let la = a.len();
+        let lb = b.len();
+        assert!(la <= lb);
+        if la == 0 { return; }
+        if la == lb {
+            self.cadd_mod(ctrls, a, b, dirty);
+            return;
+        }
+        self.cadd_cout_with_mid(ctrls, a, &b[..la], tmp_c, dirty, |e| {
+            e.cinc_hybrid(&[guard, tmp_c], &b[la..lb], &[], dirty);
+        });
+    }
+
+    pub fn csub_asym_guarded(&mut self, guard: u16, ctrls: &[u16], a: &[u16], b: &[u16], tmp_c: u16, dirty: &[u16]) {
+        self.reverse(|e| e.cadd_asym_guarded(guard, ctrls, a, b, tmp_c, dirty));
+    }
+
+    /// Add `a` into `b` mod `2^W` where `b` has length `m_x + len_e` (`X || E`) with `E[j]` active
+    /// iff `j < active_e` (dynamic `v` bits). Used in `case123_replace` when `v` is constant or dynamic!
+    /// Here `a` has length `<= m_x` and `X` has length `m_x`, `E` has length `len_e` (fixed `v` constant).
+    pub fn cadd_const_v_overflow(
+        &mut self,
+        ctrls: &[u16],
+        a: &[u16],
+        x_slice: &[u16],
+        e_slice: &[u16],
+        tmp_c: u16,
+        dirty: &[u16],
+    ) {
+        let mut target = Vec::with_capacity(x_slice.len() + e_slice.len());
+        target.extend_from_slice(x_slice);
+        target.extend_from_slice(e_slice);
+        let la = a.len().min(target.len());
+        self.cadd_asym(ctrls, &a[..la], &target, tmp_c, dirty);
+    }
+
+    /// Compute `v = ctz(reg)` into `v_reg` (`0` when `ctrls == 0`), assuming `reg != 0` when `all(ctrls) == 1`.
+    /// Also normalizes `reg` RIGHT by `v` in-place (`reg' = reg >> v`, top `v` bits become `0^v`!)
+    /// when `all(ctrls) == 1`! For `v_reg` of length `b` bits (`2^b >= reg.len()`):
+    /// Standard logarithmic barrel-ctz (uses ZERO extra clean qubits beyond `v_reg`!).
+    pub fn ctz_and_norm_right(&mut self, ctrls: &[u16], reg: &[u16], v_reg: &[u16], dirty: &[u16]) {
+        let len = reg.len();
+        let nb = v_reg.len();
+        // Top-down bit `bit = nb - 1` down to `0`:
+        // If lowest `s = 1 << bit` bits of `reg` are all 0 (and `all(ctrls)`), set `v_reg[bit] = 1`
+        // and rotate `reg` RIGHT by `s` controlled on `v_reg[bit]` (since `v_reg[bit] == 0` when inactive!).
+        for bit in (0..nb).rev() {
+            let s = 1usize << bit;
+            if s >= len {
+                continue;
+            }
+            self.zero_test(ctrls, &reg[..s], v_reg[bit], dirty);
+            let mut cc = Vec::with_capacity(ctrls.len() + 1);
+            cc.extend_from_slice(ctrls);
+            cc.push(v_reg[bit]);
+            self.crot_right(&cc, reg, s, dirty);
+        }
+    }
+
+    /// Exact inverse of `ctz_and_norm_right`: restores `reg` and clears `v_reg` back to `0`!
+    pub fn un_ctz_and_norm_right(&mut self, ctrls: &[u16], reg: &[u16], v_reg: &[u16], dirty: &[u16]) {
+        self.reverse(|e| e.ctz_and_norm_right(ctrls, reg, v_reg, dirty));
+    }
+
+    /// Compute `d = clz(reg)` into `d_reg` (`0` when `ctrls == 0`) and normalize `reg` LEFT by `d`
+    /// (`reg[len - 1] = 1`, `reg[0..d] = 0^d`) when `all(ctrls) == 1`!
+    pub fn clz_and_norm_left(&mut self, ctrls: &[u16], reg: &[u16], d_reg: &[u16], dirty: &[u16]) {
+        let len = reg.len();
+        let nb = d_reg.len();
+        for bit in (0..nb).rev() {
+            let s = 1usize << bit;
+            if s >= len {
+                continue;
+            }
+            self.zero_test(ctrls, &reg[len - s..len], d_reg[bit], dirty);
+            let mut cc = Vec::with_capacity(ctrls.len() + 1);
+            cc.extend_from_slice(ctrls);
+            cc.push(d_reg[bit]);
+            self.crot_left(&cc, reg, s, dirty);
+        }
+    }
+
+    pub fn un_clz_and_norm_left(&mut self, ctrls: &[u16], reg: &[u16], d_reg: &[u16], dirty: &[u16]) {
+        self.reverse(|e| e.clz_and_norm_left(ctrls, reg, d_reg, dirty));
+    }
+}
+
+/// Helper: smallest `b` such that `2^b >= x` (0 for `x <= 1`).
+pub fn ceil_log2(x: usize) -> usize {
+    if x <= 1 {
+        0
+    } else {
+        (usize::BITS - (x - 1).leading_zeros()) as usize
+    }
+}
+
+/// Build a disjoint dirty pool from `base_dirty` plus optional extra wires, skipping `exclude`.
+pub fn make_dirty(base_dirty: &[u16], extra: &[u16], exclude: &[&[u16]]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(base_dirty.len() + extra.len());
+    let is_excl = |q: u16| exclude.iter().any(|s| s.contains(&q));
+    for &q in base_dirty {
+        if !is_excl(q) && !out.contains(&q) {
+            out.push(q);
+        }
+    }
+    for &q in extra {
+        if !is_excl(q) && !out.contains(&q) {
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// Core exact modular in-place remainder replacement `case123_replace`:
+///
+/// When `all(ctrls) == 1`: replaces `X` (`m_x` bits) with `y = ((P - B * X) / A) mod 2^{m_x}`
+/// (or `((P + B * X) / A) mod 2^{m_x}` when `add_b == Some(q)` and `q == 1`).
+/// When `all(ctrls) == 0`: exact **IDENTITY** for arbitrary `X, A, B` (including `A = 0` or `B = 0`)!
+pub fn case123_replace(
+    e: &mut Emit,
+    p: &WalkParams,
+    ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+) {
+    case123_replace_ex(e, p, ctrls, x_reg, a_reg, b_reg, free_clean, dirty, sign_cleanup, None);
+}
+
+/// Extended `case123_replace` supporting runtime-selectable sign `P - B*X` (`add_b == 0` or `None`)
+/// vs `P + B*X` (`add_b == Some(q)` with `q == 1`), plus unified single-pass `B_odd*X` / `A_odd^{-1}*X`
+/// and precomputed `mask` / running-prefix `EqPrefix` acceleration!
+pub fn case123_replace_ex(
+    e: &mut Emit,
+    p: &WalkParams,
+    ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+    add_b: Option<u16>,
+) {
+    case123_replace_ex_cap(e, p, ctrls, x_reg, a_reg, b_reg, free_clean, dirty, sign_cleanup, add_b, usize::MAX);
+}
+
+/// Domain-capped `case123_replace_ex` (`ctz_cap`: exact whenever `ctz(A) < ctz_cap && ctz(B) < ctz_cap`;
+/// pass `usize::MAX` for 100% exact unbounded `ctz`).
+pub fn case123_replace_ex_cap(
+    e: &mut Emit,
+    p: &WalkParams,
+    ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+    add_b: Option<u16>,
+    ctz_cap: usize,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let lb = b_reg.len();
+    assert!(la >= 1 && lb >= 1 && m_x >= 1);
+    assert!(!free_clean.is_empty(), "case123_replace requires >= 1 clean helper");
+
+    let add_dyn = add_b.filter(|&q| q != NONE);
+    let nz_need = if add_dyn.is_some() { 1 } else { 0 };
+    let w_unm = la.max(lb);
+    let b_unm = ceil_log2(w_unm);
+    let hdr_unm = w_unm + b_unm + 5 + nz_need + if sign_cleanup { 1 } else { 0 };
+    if lb >= 2 && free_clean.len() >= hdr_unm {
+        case123_unmasked(e, p, ctrls, x_reg, a_reg, b_reg, free_clean, dirty, sign_cleanup, add_b);
+        return;
+    }
+
+    let eff_la = la.min(ctz_cap);
+    let eff_lb = lb.min(ctz_cap);
+    let b_need = ceil_log2(eff_la.max(eff_lb));
+    let en_need = if ctrls.len() == 1 { 0 } else { 1 };
+    let hdr = (if b_need <= 4 { 2 } else { 3 }) + en_need + b_need + nz_need;
+    if lb >= 2 && free_clean.len() >= hdr && (eff_la - 1) < m_x && (eff_lb - 1) < m_x {
+        case123_unified(e, p, ctrls, x_reg, a_reg, b_reg, free_clean, dirty, sign_cleanup, add_b, ctz_cap);
+        return;
+    }
+
+    // Fallback (tight tail levels or `lb == 1`): separate Branch 1 + Branch 2
+    {
+        let mut c1 = Vec::with_capacity(ctrls.len() + 1);
+        c1.extend_from_slice(ctrls);
+        c1.push(b_reg[0]);
+        case123_branch1(e, p, &c1, x_reg, a_reg, b_reg, free_clean, dirty, add_b, ctz_cap);
+    }
+
+    if lb >= 2 {
+        e.x(b_reg[0]);
+        let mut c2 = Vec::with_capacity(ctrls.len() + 1);
+        c2.extend_from_slice(ctrls);
+        c2.push(b_reg[0]);
+        case123_branch2(e, p, &c2, x_reg, a_reg, b_reg, free_clean, dirty, sign_cleanup, add_b, ctz_cap);
+        e.x(b_reg[0]);
+    }
+}
+
+/// Running binary-prefix tree for amortized ~2-8 CCX/step `v_reg == val` equality checks.
+/// If `guard_en == Some(g)`, `en` and `pref` are guaranteed `0` when `g == 1` and may hold live data when `g == 0`,
+/// so every gate modifying `pref` or `tgt` includes `g` as a control (100% identity when `g == 0`)!
+struct EqPrefix<'a> {
+    en: u16,
+    guard_en: Option<u16>,
+    v_reg: &'a [u16],
+    pref: &'a [u16],
+    dpool: &'a [u16],
+    cur_hi: Option<usize>,
+}
+
+impl<'a> EqPrefix<'a> {
+    fn new(en: u16, v_reg: &'a [u16], pref: &'a [u16], dpool: &'a [u16]) -> Self {
+        Self { en, guard_en: None, v_reg, pref, dpool, cur_hi: None }
+    }
+
+    fn new_guarded(guard_en: u16, en: u16, v_reg: &'a [u16], pref: &'a [u16], dpool: &'a [u16]) -> Self {
+        Self { en, guard_en: Some(guard_en), v_reg, pref, dpool, cur_hi: None }
+    }
+
+    fn use_tree(&self) -> bool {
+        self.v_reg.len() >= 2 && !self.pref.is_empty()
+    }
+
+    fn n_pref(&self) -> usize {
+        self.pref.len().min(self.v_reg.len().saturating_sub(1))
+    }
+
+    fn toggle_level(&self, e: &mut Emit, r: usize, hi_val: usize) {
+        let b = self.v_reg.len();
+        let np = self.n_pref();
+        let q = self.v_reg[b - 1 - r];
+        let bit = (hi_val >> (np - 1 - r)) & 1;
+        let prev = if r == 0 { self.en } else { self.pref[r - 1] };
+        if bit == 0 { e.x(q); }
+        match self.guard_en {
+            Some(g) if prev != g => e.mcx_dirty(&[g, prev, q], self.pref[r], self.dpool),
+            _ => e.ccx(prev, q, self.pref[r]),
+        }
+        if bit == 0 { e.x(q); }
+    }
+
+    fn move_to(&mut self, e: &mut Emit, new_hi: usize) {
+        let np = self.n_pref();
+        match self.cur_hi {
+            None => {
+                for r in 0..np {
+                    self.toggle_level(e, r, new_hi);
+                }
+                self.cur_hi = Some(new_hi);
+            }
+            Some(old_hi) if old_hi == new_hi => {}
+            Some(old_hi) => {
+                let mut diff_r = np;
+                for r in 0..np {
+                    if ((old_hi >> (np - 1 - r)) & 1) != ((new_hi >> (np - 1 - r)) & 1) {
+                        diff_r = r;
+                        break;
+                    }
+                }
+                for r in (diff_r..np).rev() {
+                    self.toggle_level(e, r, old_hi);
+                }
+                for r in diff_r..np {
+                    self.toggle_level(e, r, new_hi);
+                }
+                self.cur_hi = Some(new_hi);
+            }
+        }
+    }
+
+    fn emit_eq(&mut self, e: &mut Emit, val: usize, tgt: u16) {
+        let b = self.v_reg.len();
+        if b == 0 {
+            if val == 0 {
+                match self.guard_en {
+                    Some(g) if self.en != g => e.ccx(g, self.en, tgt),
+                    _ => e.cx(self.en, tgt),
+                }
+            }
+            return;
+        }
+        if b == 1 {
+            if val & 1 == 0 { e.x(self.v_reg[0]); }
+            match self.guard_en {
+                Some(g) if self.en != g => e.mcx_dirty(&[g, self.en, self.v_reg[0]], tgt, self.dpool),
+                _ => e.ccx(self.en, self.v_reg[0], tgt),
+            }
+            if val & 1 == 0 { e.x(self.v_reg[0]); }
+            return;
+        }
+        if self.use_tree() {
+            let np = self.n_pref();
+            let rem_b = b - np;
+            self.move_to(e, val >> rem_b);
+            let mut negs = Vec::with_capacity(rem_b);
+            for bit in 0..rem_b {
+                if (val >> bit) & 1 == 0 { negs.push(self.v_reg[bit]); }
+            }
+            e.xs(&negs);
+            if rem_b == 1 {
+                let q0 = self.v_reg[0];
+                match self.guard_en {
+                    Some(g) => e.mcx_dirty(&[g, self.pref[np - 1], q0], tgt, self.dpool),
+                    None => e.ccx(self.pref[np - 1], q0, tgt),
+                }
+            } else {
+                let mut cc = Vec::with_capacity(rem_b + 2);
+                if let Some(g) = self.guard_en { cc.push(g); }
+                cc.push(self.pref[np - 1]);
+                cc.extend_from_slice(&self.v_reg[..rem_b]);
+                e.mcx_dirty(&cc, tgt, self.dpool);
+            }
+            e.xs(&negs);
+            return;
+        }
+        let mut negs = Vec::with_capacity(b);
+        for (bit, &vq) in self.v_reg.iter().enumerate() {
+            if (val >> bit) & 1 == 0 { negs.push(vq); }
+        }
+        e.xs(&negs);
+        let mut cc = Vec::with_capacity(b + 2);
+        if let Some(g) = self.guard_en {
+            if g != self.en { cc.push(g); }
+        }
+        cc.push(self.en);
+        cc.extend_from_slice(self.v_reg);
+        e.mcx_dirty(&cc, tgt, self.dpool);
+        e.xs(&negs);
+    }
+
+    fn finish(&mut self, e: &mut Emit) {
+        if let Some(old_hi) = self.cur_hi.take() {
+            let np = self.n_pref();
+            for r in (0..np).rev() {
+                self.toggle_level(e, r, old_hi);
+            }
+        }
+    }
+}
+
+/// Masking engine for `E[0..a]` inside `case123`: precomputed `mask[0..max_e]`,
+/// running-prefix `EqPrefix`, or zero-`in_e` disjoint-cube `Direct { v_reg }` (`b in 1..=4`).
+#[derive(Clone, Copy)]
+enum MaskEngine<'a> {
+    Precomputed { mask: &'a [u16] },
+    Prefix { v_reg: &'a [u16], in_e: u16, pref: &'a [u16], in_e_guarded: Option<u16>, max_v: usize },
+    Direct { v_reg: &'a [u16] },
+}
+
+/// Exact disjoint prefix-cube decomposition of `{v in 0..2^b : v >= pos + 1}` (`1 <= b <= 4`):
+/// calls `cb(mask_bits, val_bits)` for each disjoint cube (at most `b` cubes!).
+#[inline]
+fn for_each_gt_cube(b: usize, pos: usize, mut cb: impl FnMut(u8, u8)) {
+    let t = pos + 1;
+    debug_assert!(b >= 1 && b <= 4 && t < (1usize << b), "for_each_gt_cube: b={} pos={}", b, pos);
+    let r = t.trailing_zeros() as usize;
+    for j in (r + 1..b).rev() {
+        if (t >> j) & 1 == 0 {
+            let mask = (((1usize << (b - j)) - 1) << j) as u8;
+            let val = ((t & (mask as usize)) | (1usize << j)) as u8;
+            cb(mask, val);
+        }
+    }
+    let mask = (((1usize << (b - r)) - 1) << r) as u8;
+    let val = (t & (mask as usize)) as u8;
+    cb(mask, val);
+}
+
+/// Emit `tgt ^= all(base_ctrls) & [v_reg > pos]` via exact disjoint prefix cubes (ZERO `in_e`!).
+fn emit_direct_gt_mcx(
+    e: &mut Emit,
+    v_reg: &[u16],
+    pos: usize,
+    base_ctrls: &[u16],
+    tgt: u16,
+    dpool: &[u16],
+) {
+    let b = v_reg.len();
+    let mut negs = [0u16; 4];
+    let mut cc = [0u16; 8];
+    let nb = base_ctrls.len();
+    cc[..nb].copy_from_slice(base_ctrls);
+    for_each_gt_cube(b, pos, |mask, val| {
+        let mut nn = 0usize;
+        let mut nc = nb;
+        for bit in 0..b {
+            if (mask >> bit) & 1 == 1 {
+                cc[nc] = v_reg[bit];
+                nc += 1;
+                if (val >> bit) & 1 == 0 {
+                    negs[nn] = v_reg[bit];
+                    nn += 1;
+                }
+            }
+        }
+        e.xs(&negs[..nn]);
+        e.mcx_dirty(&cc[..nc], tgt, dpool);
+        e.xs(&negs[..nn]);
+    });
+}
+
+/// Emit `cswap(a, b)` controlled on `all(base_ctrls) & [v_reg > pos]` via exact disjoint prefix cubes!
+fn emit_direct_gt_cswap(
+    e: &mut Emit,
+    v_reg: &[u16],
+    pos: usize,
+    base_ctrls: &[u16],
+    qa: u16,
+    qb: u16,
+    dpool: &[u16],
+) {
+    let b = v_reg.len();
+    let mut negs = [0u16; 4];
+    let mut cc = [0u16; 8];
+    let nb = base_ctrls.len();
+    cc[..nb].copy_from_slice(base_ctrls);
+    for_each_gt_cube(b, pos, |mask, val| {
+        let mut nn = 0usize;
+        let mut nc = nb;
+        for bit in 0..b {
+            if (mask >> bit) & 1 == 1 {
+                cc[nc] = v_reg[bit];
+                nc += 1;
+                if (val >> bit) & 1 == 0 {
+                    negs[nn] = v_reg[bit];
+                    nn += 1;
+                }
+            }
+        }
+        e.xs(&negs[..nn]);
+        e.cswap(&cc[..nc], qa, qb, dpool);
+        e.xs(&negs[..nn]);
+    });
+}
+
+fn masked_add_raw_eng(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl_opt: Option<u16>,
+    ctrl_leased: bool,
+    src: &[u16],
+    e_slots: &[u16],
+    off: usize,
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    let max_e = e_slots.len();
+    if off >= max_e { return; }
+    let l = src.len().min(max_e - off);
+    if l == 0 { return; }
+    let src = &src[..l];
+    let ee = &e_slots[off..off + l];
+    match eng {
+        MaskEngine::Direct { v_reg } => {
+            let write_bit = |e: &mut Emit, pos: usize, s: u16, t: u16| {
+                if let Some(c) = ctrl_opt {
+                    if ctrl_leased {
+                        emit_direct_gt_mcx(e, v_reg, pos, &[en_br, c, s], t, dpool);
+                    } else {
+                        emit_direct_gt_mcx(e, v_reg, pos, &[c, s], t, dpool);
+                    }
+                } else {
+                    emit_direct_gt_mcx(e, v_reg, pos, &[en_br, s], t, dpool);
+                }
+            };
+            if l == 1 {
+                write_bit(e, off, src[0], ee[0]);
+                return;
+            }
+            for t in 1..l { e.cx(src[t], ee[t]); }
+            for t in (1..l - 1).rev() { e.cx(src[t], src[t + 1]); }
+            for t in 0..l - 1 { e.ccx(ee[t], src[t], src[t + 1]); }
+            for t in (1..l).rev() {
+                write_bit(e, off + t, src[t], ee[t]);
+                e.ccx(ee[t - 1], src[t - 1], src[t]);
+            }
+            for t in 1..l - 1 { e.cx(src[t], src[t + 1]); }
+            write_bit(e, off, src[0], ee[0]);
+            for t in 1..l { e.cx(src[t], ee[t]); }
+        }
+        MaskEngine::Precomputed { mask } => {
+            let mk = &mask[off..off + l];
+            let write_bit = |e: &mut Emit, m: u16, s: u16, t: u16| {
+                if let Some(c) = ctrl_opt {
+                    e.mcx_dirty(&[c, m, s], t, dpool);
+                } else {
+                    e.ccx(m, s, t);
+                }
+            };
+            if l == 1 {
+                write_bit(e, mk[0], src[0], ee[0]);
+                return;
+            }
+            for t in 1..l { e.cx(src[t], ee[t]); }
+            for t in (1..l - 1).rev() { e.cx(src[t], src[t + 1]); }
+            for t in 0..l - 1 { e.ccx(ee[t], src[t], src[t + 1]); }
+            for t in (1..l).rev() {
+                write_bit(e, mk[t], src[t], ee[t]);
+                e.ccx(ee[t - 1], src[t - 1], src[t]);
+            }
+            for t in 1..l - 1 { e.cx(src[t], src[t + 1]); }
+            write_bit(e, mk[0], src[0], ee[0]);
+            for t in 1..l { e.cx(src[t], ee[t]); }
+        }
+        MaskEngine::Prefix { v_reg, in_e, pref, in_e_guarded, max_v } => {
+            // 1-sweep Takahashi masked adder (`5 * l` CCX instead of `14 * l`!):
+            // Forward & closing `ee[t] ^= src[t]` are unmasked `CX` (`0` CCX); carries for `t < v`
+            // never depend on `t >= v`, and the single downward sweep writes `ee[t]` iff `in_e == 1`!
+            let mv = max_v.max(max_e);
+            let mut eq = if let Some(g) = in_e_guarded {
+                EqPrefix::new_guarded(g, en_br, v_reg, pref, dpool)
+            } else {
+                EqPrefix::new(en_br, v_reg, pref, dpool)
+            };
+            let write_bit = |e: &mut Emit, s: u16, t: u16| {
+                match (in_e_guarded, ctrl_opt) {
+                    (Some(g), Some(c)) => e.mcx_dirty(&[g, c, in_e, s], t, dpool),
+                    (Some(g), None) => e.mcx_dirty(&[g, in_e, s], t, dpool),
+                    (None, Some(c)) => e.mcx_dirty(&[c, in_e, s], t, dpool),
+                    (None, None) => e.ccx(in_e, s, t),
+                }
+            };
+            if l == 1 {
+                if off + 1 == mv {
+                    eq.emit_eq(e, mv, in_e);
+                } else if off + 1 <= mv - off {
+                    e.cx(en_br, in_e);
+                    for z in 0..=off { eq.emit_eq(e, z, in_e); }
+                } else {
+                    for z in off + 1..=mv { eq.emit_eq(e, z, in_e); }
+                }
+                write_bit(e, src[0], ee[0]);
+                if off + 1 == mv {
+                    eq.emit_eq(e, mv, in_e);
+                } else if off + 1 <= mv - off {
+                    for z in (0..=off).rev() { eq.emit_eq(e, z, in_e); }
+                    e.cx(en_br, in_e);
+                } else {
+                    for z in (off + 1..=mv).rev() { eq.emit_eq(e, z, in_e); }
+                }
+                eq.finish(e);
+                return;
+            }
+            for t in 1..l { e.cx(src[t], ee[t]); }
+            for t in (1..l - 1).rev() { e.cx(src[t], src[t + 1]); }
+            for t in 0..l - 1 { e.ccx(ee[t], src[t], src[t + 1]); }
+            // Initialize `in_e = en_br & [off + l - 1 < v]` (`[v >= off + l]`)
+            let top = off + l;
+            if top == mv {
+                eq.emit_eq(e, mv, in_e);
+            } else if top <= mv - top + 1 {
+                e.cx(en_br, in_e);
+                for z in 0..top { eq.emit_eq(e, z, in_e); }
+            } else {
+                for z in top..=mv { eq.emit_eq(e, z, in_e); }
+            }
+            // Single downward sweep: write `ee[t]` iff `in_e`, undo carry, step `in_e` to `t - 1`
+            for t in (1..l).rev() {
+                write_bit(e, src[t], ee[t]);
+                e.ccx(ee[t - 1], src[t - 1], src[t]);
+                eq.emit_eq(e, off + t, in_e);
+            }
+            write_bit(e, src[0], ee[0]);
+            // Uncompute `in_e = en_br & [off < v]` (`[v >= off + 1]`)
+            if off + 1 <= mv - off {
+                for z in (0..=off).rev() { eq.emit_eq(e, z, in_e); }
+                e.cx(en_br, in_e);
+            } else {
+                for z in off + 1..=mv { eq.emit_eq(e, z, in_e); }
+            }
+            eq.finish(e);
+            for t in 1..l - 1 { e.cx(src[t], src[t + 1]); }
+            for t in 1..l { e.cx(src[t], ee[t]); }
+        }
+    }
+}
+
+fn masked_add_off_eng_ex(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    ctrl_leased: bool,
+    src: &[u16],
+    e_slots: &[u16],
+    off: usize,
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    let max_e = e_slots.len();
+    if off >= max_e || src.is_empty() { return; }
+    let (eff_en, eff_ctrl) = match eng {
+        MaskEngine::Prefix { .. } | MaskEngine::Direct { .. } if !ctrl_leased => (ctrl, None),
+        _ => (en_br, Some(ctrl)),
+    };
+    let rem = max_e - off;
+    if src.len() >= rem {
+        masked_add_raw_eng(e, eff_en, eff_ctrl, ctrl_leased, &src[..rem], e_slots, off, eng, dpool);
+        return;
+    }
+    let ls = src.len();
+    let pad = rem - ls;
+    let d_pad = &dpool[..pad];
+    let d_rest = &dpool[pad..];
+    let mut padded = Vec::with_capacity(rem);
+    padded.extend_from_slice(src);
+    padded.extend_from_slice(d_pad);
+    masked_add_raw_eng(e, eff_en, eff_ctrl, ctrl_leased, &padded, e_slots, off, eng, d_rest);
+    let rev_rows = e.capture(|sub| {
+        masked_add_raw_eng(sub, eff_en, eff_ctrl, ctrl_leased, d_pad, e_slots, off + ls, eng, d_rest);
+    });
+    e.play_rev(&rev_rows);
+}
+
+fn masked_add_off_eng(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    src: &[u16],
+    e_slots: &[u16],
+    off: usize,
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    masked_add_off_eng_ex(e, en_br, ctrl, false, src, e_slots, off, eng, dpool);
+}
+
+fn masked_sub_off_eng_ex(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    ctrl_leased: bool,
+    src: &[u16],
+    e_slots: &[u16],
+    off: usize,
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    let rows = e.capture(|sub| {
+        masked_add_off_eng_ex(sub, en_br, ctrl, ctrl_leased, src, e_slots, off, eng, dpool);
+    });
+    e.play_rev(&rows);
+}
+
+fn masked_sub_off_eng(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    src: &[u16],
+    e_slots: &[u16],
+    off: usize,
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    masked_sub_off_eng_ex(e, en_br, ctrl, false, src, e_slots, off, eng, dpool);
+}
+
+/// Fast masked dirty decrement on `e_slots[0..v]` controlled on `ctrl` using TWO UNCONTROLLED
+/// 1-sweep masked Takahashi adders + unmasked `CX` flips (`6 * max_e` Precomputed / `10 * max_e` Prefix!).
+fn masked_dec_eng_gated(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    gate: Option<(u16, bool)>, // Some((q, invert)) -> fire only when (q ^ invert) == 1 && ctrl == 1
+    e_slots: &[u16],
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    let max_e = e_slots.len();
+    if max_e == 0 { return; }
+    if let MaskEngine::Direct { v_reg } = eng {
+        if max_e == 1 && v_reg.len() == 1 {
+            let bit = v_reg[0];
+            if let Some((g, inv)) = gate {
+                if inv { e.x(g); }
+                e.mcx_dirty(&[en_br, ctrl, g, bit], e_slots[0], dpool);
+                if inv { e.x(g); }
+            } else {
+                e.mcx_dirty(&[en_br, ctrl, bit], e_slots[0], dpool);
+            }
+            return;
+        }
+    }
+    let d_e = &dpool[..max_e];
+    let d_rest = &dpool[max_e..];
+    let flip = |e: &mut Emit| {
+        if let Some((g, inv)) = gate {
+            if inv { e.x(g); }
+            for &q in e_slots { e.ccx(g, ctrl, q); }
+            for &q in d_e { e.ccx(g, ctrl, q); }
+            if inv { e.x(g); }
+        } else {
+            for &q in e_slots { e.cx(ctrl, q); }
+            for &q in d_e { e.cx(ctrl, q); }
+        }
+    };
+    flip(e);
+    let sub_rows = e.capture(|sub| {
+        masked_add_raw_eng(sub, en_br, None, false, d_e, e_slots, 0, eng, d_rest);
+    });
+    e.play_rev(&sub_rows);
+    flip(e);
+    masked_add_raw_eng(e, en_br, None, false, d_e, e_slots, 0, eng, d_rest);
+}
+
+fn masked_dec_eng(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    e_slots: &[u16],
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    masked_dec_eng_gated(e, en_br, ctrl, None, e_slots, eng, dpool);
+}
+
+fn masked_inc_eng_gated(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    gate: Option<(u16, bool)>,
+    e_slots: &[u16],
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    let rows = e.capture(|sub| {
+        masked_dec_eng_gated(sub, en_br, ctrl, gate, e_slots, eng, dpool);
+    });
+    e.play_rev(&rows);
+}
+
+fn masked_inc_eng(
+    e: &mut Emit,
+    en_br: u16,
+    ctrl: u16,
+    e_slots: &[u16],
+    eng: MaskEngine<'_>,
+    dpool: &[u16],
+) {
+    masked_inc_eng_gated(e, en_br, ctrl, None, e_slots, eng, dpool);
+}
+
+/// Zero-mask unmasked `(E || X)` `case123_replace` whenever `free_clean` can host `W = max(la, lb)` clean bits!
+/// Eliminates ALL masked arithmetic, `EqPrefix` sweeps, and carry-mask overhead (`~20x` faster for `k <= 59`!).
+fn case123_unmasked(
+    e: &mut Emit,
+    p: &WalkParams,
+    ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+    add_b: Option<u16>,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let lb = b_reg.len();
+    let w = la.max(lb);
+    let b_need = ceil_log2(w);
+    let mut pos = 0usize;
+    let en = free_clean[pos]; pos += 1;
+    let br1 = free_clean[pos]; pos += 1;
+    let br2 = free_clean[pos]; pos += 1;
+    let c_bit = free_clean[pos]; pos += 1;
+    let carry = free_clean[pos]; pos += 1;
+    let v_reg = &free_clean[pos..pos + b_need]; pos += b_need;
+    let always_add = add_b == Some(NONE);
+    let neg_z = if let Some(q_add) = add_b.filter(|&q| q != NONE) {
+        let nz = free_clean[pos]; pos += 1;
+        Some((nz, q_add))
+    } else {
+        None
+    };
+    let s_tmp = if sign_cleanup {
+        let st = free_clean[pos]; pos += 1;
+        Some(st)
+    } else {
+        None
+    };
+    let e_buf = &free_clean[pos..pos + w]; pos += w;
+    let extra_clean = &free_clean[pos..];
+
+    let mut xe: Vec<u16> = Vec::with_capacity(m_x + w);
+    xe.extend_from_slice(x_reg);
+    xe.extend_from_slice(e_buf);
+    let w_tot = m_x + w;
+
+    let add_excl: Vec<u16> = add_b.filter(|&q| q != NONE).into_iter().collect();
+    let dpool = make_dirty(dirty, extra_clean, &[&free_clean[..pos], x_reg, a_reg, b_reg, &add_excl]);
+    let dpool_hyb = make_dirty(dirty, &[], &[free_clean, x_reg, a_reg, b_reg, &add_excl]);
+
+    // 1. Setup `en`, `br1 = en & B[0]`, `br2 = en & !B[0]`, `nz`, normalize `A` (br1) or `B` (br2)
+    e.mcx_dirty(ctrls, en, &dpool);
+    e.ccx(en, b_reg[0], br1);
+    e.cx(en, br2);
+    e.cx(br1, br2);
+    if let Some((nz, q_add)) = neg_z {
+        e.x(q_add);
+        e.ccx(en, q_add, nz);
+        e.x(q_add);
+    }
+    e.ctz_and_norm_right(&[br1], a_reg, v_reg, &dpool);
+    e.ctz_and_norm_right(&[br2], b_reg, v_reg, &dpool);
+
+    // 2. SHARED UNMASKED `(E || X) <- (B_odd * X) mod 2^{m_x + W}` (`m_x` iterations, midpoint-fused + `extra_clean` hybrid!)
+    if lb > 1 {
+        for i in (0..m_x).rev() {
+            e.ccx(en, x_reg[i], c_bit);
+            let dst = &xe[i + 1..w_tot];
+            let use_b = (lb - 1).min(dst.len());
+            if use_b > 0 {
+                e.cadd_asym_hybrid(&[c_bit], &b_reg[1..1 + use_b], dst, carry, extra_clean, &dpool_hyb);
+            }
+            e.ccx(en, x_reg[i], c_bit);
+        }
+    }
+
+    // 3. Branch 2 ONLY: `barrel_rot_left` `(E || X)` by `b = v_reg` (top `b` bits of `E` are `0^b`!)
+    e.barrel_rot_left(&[br2], &xe, v_reg, &dpool);
+
+    // 4. SHARED UNMASKED `xe <- (P +/- xe) mod 2^{w_tot}`
+    let mut dpool_xe = dpool.clone();
+    dpool_xe.extend_from_slice(a_reg);
+    dpool_xe.extend_from_slice(b_reg);
+    let mut dpool_xe_hyb = dpool_hyb.clone();
+    dpool_xe_hyb.extend_from_slice(a_reg);
+    dpool_xe_hyb.extend_from_slice(b_reg);
+    if always_add {
+        e.csub_const_naf(&[en], &xe, &p.c_naf, &dpool_xe);
+    } else if let Some((nz, _)) = neg_z {
+        for &q in &xe { e.cx(nz, q); }
+        e.csub_const_naf(&[en], &xe, &p.c_naf, &dpool_xe);
+        e.cinc_hybrid(&[nz], &xe, extra_clean, &dpool_xe_hyb);
+    } else {
+        for &q in &xe { e.cx(en, q); }
+        e.csub_const_naf(&[en], &xe, &p.cm1_naf, &dpool_xe);
+    }
+    if w_tot > p.n {
+        e.cinc_hybrid(&[en], &xe[p.n..w_tot], extra_clean, &dpool_xe_hyb);
+    }
+
+    // 5. Branch 1 ONLY: arithmetic right-shift `xe` by `a = v_reg`!
+    if let Some(st) = s_tmp {
+        e.ccx(br1, xe[w_tot - 1], st);
+    }
+    e.barrel_rot_right(&[br1], &xe, v_reg, &dpool);
+    if let Some(st) = s_tmp {
+        if la > 1 {
+            let max_a = la - 1;
+            let pref = if b_need >= 2 && !extra_clean.is_empty() { &extra_clean[..extra_clean.len().min(b_need - 1)] } else { &[] };
+            let mut eq = EqPrefix::new(st, v_reg, pref, &dpool);
+            e.cx(st, carry);
+            eq.emit_eq(e, 0, carry);
+            for t in 0..max_a {
+                if t > 0 { eq.emit_eq(e, t, carry); }
+                e.cx(carry, xe[w_tot - 1 - t]);
+            }
+            eq.emit_eq(e, max_a, carry);
+            eq.finish(e);
+        }
+    }
+
+    // 6. SHARED UNMASKED `xe <- (A_odd^{-1} * xe) mod 2^{w_tot}` (midpoint-fused + `extra_clean` hybrid!)
+    if la > 1 {
+        for i in 0..w_tot - 1 {
+            e.ccx(en, xe[i], c_bit);
+            let dst = &xe[i + 1..w_tot];
+            let use_a = (la - 1).min(dst.len());
+            if use_a > 0 {
+                e.csub_asym_hybrid(&[c_bit], &a_reg[1..1 + use_a], dst, carry, extra_clean, &dpool_hyb);
+            }
+            e.ccx(en, xe[i], c_bit);
+        }
+    }
+
+    // 7. Signed cleanup (if `Y < 0`, `e_buf == 1^W` -> clear to `0^W` and uncompute `s_tmp`)!
+    if let Some(st) = s_tmp {
+        for &q in e_buf { e.ccx(en, x_reg[m_x - 1], q); }
+        e.ccx(br1, x_reg[m_x - 1], st);
+    }
+
+    // 8. Un-normalize `B` / `A`, uncompute `nz`, `br2`, `br1`, `en`!
+    e.un_ctz_and_norm_right(&[br2], b_reg, v_reg, &dpool);
+    e.un_ctz_and_norm_right(&[br1], a_reg, v_reg, &dpool);
+    if let Some((nz, q_add)) = neg_z {
+        e.x(q_add);
+        e.ccx(en, q_add, nz);
+        e.x(q_add);
+    }
+    e.cx(br1, br2);
+    e.cx(en, br2);
+    e.ccx(en, b_reg[0], br1);
+    e.mcx_dirty(ctrls, en, &dpool);
+}
+
+/// Unified single-pass `case123_replace` sharing `B_odd * X`, `P +/- Z`, and `A_odd^{-1} * X`
+/// across both Branch 1 (`B` odd) and Branch 2 (`B` even, `A` odd)!
+fn case123_unified(
+    e: &mut Emit,
+    p: &WalkParams,
+    ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+    add_b: Option<u16>,
+    ctz_cap: usize,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let lb = b_reg.len();
+    let eff_la = la.min(ctz_cap);
+    let eff_lb = lb.min(ctz_cap);
+    let b_need = ceil_log2(eff_la.max(eff_lb));
+    let mut pos = 0usize;
+    let en_owned = ctrls.len() != 1;
+    let en = if en_owned {
+        let q = free_clean[pos];
+        pos += 1;
+        q
+    } else {
+        ctrls[0]
+    };
+    let br2 = free_clean[pos]; pos += 1;
+    let v_reg = &free_clean[pos..pos + b_need]; pos += b_need;
+    let always_add = add_b == Some(NONE);
+    let nz_need = usize::from(add_b.filter(|&q| q != NONE).is_some());
+    let use_direct_uni = b_need <= 4 && free_clean.len() == pos + 1 + nz_need;
+    let in_e_opt = if !use_direct_uni {
+        let q = free_clean[pos];
+        pos += 1;
+        Some(q)
+    } else {
+        None
+    };
+    let c_bit = free_clean[pos]; pos += 1;
+    let clean_carry = free_clean.len() >= pos + nz_need + 2;
+    let (carry, ov_bit) = if clean_carry {
+        let c = free_clean[pos]; pos += 1;
+        let o = free_clean[pos]; pos += 1;
+        (c, o)
+    } else {
+        (a_reg[0], b_reg[0])
+    };
+    let (neg_z, extra) = if let Some(q_add) = add_b.filter(|&q| q != NONE) {
+        let nz = free_clean[pos];
+        pos += 1;
+        (Some((nz, q_add)), &free_clean[pos..])
+    } else {
+        (None, &free_clean[pos..])
+    };
+
+    let e_a: Vec<u16> = (0..eff_la.saturating_sub(1)).map(|t| a_reg[la - 1 - t]).collect();
+    let e_b: Vec<u16> = (0..eff_lb.saturating_sub(1)).map(|t| b_reg[lb - 1 - t]).collect();
+    let max_ea = e_a.len();
+    let max_eb = e_b.len();
+    let max_e_ab = max_ea.max(max_eb);
+
+    let add_excl_u: Vec<u16> = add_b.filter(|&q| q != NONE).into_iter().collect();
+    let dpool = make_dirty(dirty, &[], &[ctrls, free_clean, x_reg, a_reg, b_reg, &add_excl_u]);
+
+    // 1. Setup `en`, `br2 = en & !B[0]` (Branch 1 is `en & !br2`, saving 1 clean header wire!),
+    //    normalize `A` (br1) or `B` (br2) into shared `v_reg`,
+    //    then lease `a_reg[0]` (`carry`) & `b_reg[0]` (`ov_bit`) — both are `1` whenever `en == 1`!
+    if en_owned {
+        e.mcx_dirty(ctrls, en, &dpool);
+    }
+    e.x(b_reg[0]);
+    e.ccx(en, b_reg[0], br2);
+    e.x(b_reg[0]);
+    if let Some((nz, q_add)) = neg_z {
+        e.x(q_add);
+        e.ccx(en, q_add, nz);
+        e.x(q_add);
+    }
+
+    e.x(br2);
+    e.ctz_and_norm_right(&[en, br2], a_reg, v_reg, &dpool);
+    e.x(br2);
+    e.ctz_and_norm_right(&[br2], b_reg, v_reg, &dpool);
+    if !clean_carry {
+        e.cx(en, carry);
+        e.cx(en, ov_bit);
+    }
+
+    // Choose masking engine: Precomputed `mask[0..max_e_ab]`, zero-`in_e` `Direct`, or `Prefix`!
+    let use_mask = !use_direct_uni && max_e_ab > 0 && extra.len() >= max_e_ab;
+    let (eng, mcx_clean): (MaskEngine<'_>, &[u16]) = if use_direct_uni {
+        (MaskEngine::Direct { v_reg }, &[])
+    } else if use_mask {
+        let mask = &extra[..max_e_ab];
+        let pref_tmp = &extra[max_e_ab..];
+        let mut eq = EqPrefix::new(en, v_reg, pref_tmp, &dpool);
+        e.cx(en, mask[0]);
+        eq.emit_eq(e, 0, mask[0]);
+        for t in 1..max_e_ab {
+            e.cx(mask[t - 1], mask[t]);
+            eq.emit_eq(e, t, mask[t]);
+        }
+        eq.finish(e);
+        (MaskEngine::Precomputed { mask }, pref_tmp)
+    } else {
+        let n_pref = if b_need >= 2 { extra.len().min(b_need - 1) } else { 0 };
+        let (pref, rest_c) = extra.split_at(n_pref);
+        (MaskEngine::Prefix { v_reg, in_e: in_e_opt.unwrap(), pref, in_e_guarded: None, max_v: max_e_ab }, rest_c)
+    };
+
+    // Helper: apply `CCX(ctrl, mask[t], tgt[t])` (or `CX` if `ctrl == en_br`) across `e_slots`
+    let flip_e_by = |e: &mut Emit, en_br: u16, ctrl: u16, e_slots: &[u16]| {
+        let me = e_slots.len();
+        if me == 0 { return; }
+        match eng {
+            MaskEngine::Direct { v_reg } => {
+                for t in 0..me {
+                    if ctrl == en_br {
+                        emit_direct_gt_mcx(e, v_reg, t, &[en_br], e_slots[t], &dpool);
+                    } else {
+                        emit_direct_gt_mcx(e, v_reg, t, &[en_br, ctrl], e_slots[t], &dpool);
+                    }
+                }
+            }
+            MaskEngine::Precomputed { mask } => {
+                for t in 0..me { e.ccx(ctrl, mask[t], e_slots[t]); }
+            }
+            MaskEngine::Prefix { v_reg, in_e, pref, max_v, .. } => {
+                let mut eq = EqPrefix::new(en_br, v_reg, pref, &dpool);
+                e.cx(en_br, in_e);
+                eq.emit_eq(e, 0, in_e);
+                for t in 0..me {
+                    if t > 0 { eq.emit_eq(e, t, in_e); }
+                    if ctrl == en_br {
+                        e.cx(in_e, e_slots[t]);
+                    } else {
+                        e.ccx(ctrl, in_e, e_slots[t]);
+                    }
+                }
+                for z in me..=max_v.max(me) { eq.emit_eq(e, z, in_e); }
+                eq.finish(e);
+            }
+        }
+    };
+
+    // 2. SHARED `B_odd * X` into `(X || E_a)` (only `br1 = en & !br2` propagates into `E_a`!):
+    if lb > 1 {
+        for i in (0..m_x).rev() {
+            e.ccx(en, x_reg[i], c_bit);
+            let rem_x = m_x - 1 - i;
+            if rem_x == 0 {
+                if max_ea > 0 {
+                    e.x(br2);
+                    e.ccx(br2, c_bit, ov_bit);
+                    e.x(br2);
+                    masked_add_off_eng_ex(e, en, ov_bit, true, &b_reg[1..lb], &e_a, 0, eng, &dpool);
+                    e.x(br2);
+                    e.ccx(br2, c_bit, ov_bit);
+                    e.x(br2);
+                }
+            } else {
+                let x_dst = &x_reg[i + 1..m_x];
+                let use_lo = (lb - 1).min(rem_x);
+                let b_lo = &b_reg[1..1 + use_lo];
+                let b_hi = &b_reg[1 + use_lo..lb];
+                if use_lo == rem_x {
+                    if max_ea > 0 && !b_hi.is_empty() {
+                        e.x(br2);
+                        e.ccx(br2, c_bit, ov_bit);
+                        e.x(br2);
+                        masked_add_off_eng_ex(e, en, ov_bit, true, b_hi, &e_a, 0, eng, &dpool);
+                        e.x(br2);
+                        e.ccx(br2, c_bit, ov_bit);
+                        e.x(br2);
+                    }
+                    e.cadd_cout_with_mid(&[c_bit], b_lo, x_dst, carry, &dpool, |e| {
+                        if max_ea > 0 {
+                            e.x(br2);
+                            e.ccx(br2, carry, ov_bit);
+                            e.x(br2);
+                            masked_inc_eng(e, en, ov_bit, &e_a, eng, &dpool);
+                            e.x(br2);
+                            e.ccx(br2, carry, ov_bit);
+                            e.x(br2);
+                        }
+                    });
+                } else {
+                    let (x_lo, x_hi) = x_dst.split_at(use_lo);
+                    e.cadd_cout_with_mid(&[c_bit], b_lo, x_lo, carry, &dpool, |e| {
+                        if clean_carry {
+                            if max_ea > 0 {
+                                e.cinc_hybrid_cout_with_mid(carry, x_hi, ov_bit, mcx_clean, &dpool, |e| {
+                                    if use_mask {
+                                        let in_e = in_e_opt.unwrap();
+                                        e.x(br2);
+                                        e.ccx(br2, ov_bit, in_e);
+                                        e.x(br2);
+                                        masked_inc_eng(e, en, in_e, &e_a, eng, &dpool);
+                                        e.x(br2);
+                                        e.ccx(br2, ov_bit, in_e);
+                                        e.x(br2);
+                                    } else {
+                                        masked_inc_eng_gated(e, en, ov_bit, Some((br2, true)), &e_a, eng, &dpool);
+                                    }
+                                });
+                            } else {
+                                e.cinc_hybrid(&[carry], x_hi, mcx_clean, &dpool);
+                            }
+                        } else {
+                            if max_ea > 0 {
+                                let mut cc_ov = Vec::with_capacity(x_hi.len() + 3);
+                                cc_ov.push(en);
+                                cc_ov.push(br2);
+                                cc_ov.push(carry);
+                                cc_ov.extend_from_slice(x_hi);
+                                e.x(br2);
+                                e.mcx_dirty(&cc_ov, ov_bit, &dpool);
+                                e.x(br2);
+                                masked_inc_eng(e, en, ov_bit, &e_a, eng, &dpool);
+                                e.x(br2);
+                                e.mcx_dirty(&cc_ov, ov_bit, &dpool);
+                                e.x(br2);
+                            }
+                            e.cinc_hybrid(&[en, carry], x_hi, mcx_clean, &dpool);
+                        }
+                    });
+                }
+            }
+            e.ccx(en, x_reg[i], c_bit);
+        }
+    }
+
+    // 3. Branch 2 ONLY: shift `X` left by `b` into `(X || E_b[0..b])`!
+    e.barrel_rot_left(&[br2], x_reg, v_reg, &dpool);
+    if max_eb > 0 {
+        match eng {
+            MaskEngine::Direct { v_reg } => {
+                for t in 0..max_eb {
+                    emit_direct_gt_cswap(e, v_reg, t, &[br2], x_reg[t], e_b[t], &dpool);
+                }
+            }
+            MaskEngine::Precomputed { mask } => {
+                for t in 0..max_eb {
+                    e.cswap(&[br2, mask[t]], x_reg[t], e_b[t], &dpool);
+                }
+            }
+            MaskEngine::Prefix { v_reg, in_e, pref, .. } => {
+                let mut eq = EqPrefix::new(br2, v_reg, pref, &dpool);
+                e.cx(br2, in_e);
+                eq.emit_eq(e, 0, in_e);
+                for t in 0..max_eb {
+                    if t > 0 { eq.emit_eq(e, t, in_e); }
+                    e.cswap(&[in_e], x_reg[t], e_b[t], &dpool);
+                }
+                eq.emit_eq(e, max_eb, in_e);
+                eq.finish(e);
+            }
+        }
+    }
+
+    // 4. SHARED `P +/- Z`:
+    if !always_add {
+        let flip_ctrl = neg_z.map_or(en, |(nz, _)| nz);
+        for &q in x_reg { e.cx(flip_ctrl, q); }
+        if max_ea > 0 {
+            if let Some((nz, _)) = neg_z {
+                e.x(br2);
+                e.ccx(br2, nz, ov_bit);
+                e.x(br2);
+                flip_e_by(e, en, ov_bit, &e_a);
+                e.x(br2);
+                e.ccx(br2, nz, ov_bit);
+                e.x(br2);
+            } else {
+                e.x(br2);
+                match eng {
+                    MaskEngine::Direct { v_reg } => {
+                        for t in 0..max_ea {
+                            emit_direct_gt_mcx(e, v_reg, t, &[en, br2], e_a[t], &dpool);
+                        }
+                    }
+                    MaskEngine::Precomputed { mask } => {
+                        for t in 0..max_ea { e.ccx(br2, mask[t], e_a[t]); }
+                    }
+                    MaskEngine::Prefix { v_reg, in_e, pref, .. } => {
+                        let mut eq = EqPrefix::new_guarded(en, br2, v_reg, pref, &dpool);
+                        e.ccx(en, br2, in_e);
+                        eq.emit_eq(e, 0, in_e);
+                        for t in 0..max_ea {
+                            if t > 0 { eq.emit_eq(e, t, in_e); }
+                            e.cx(in_e, e_a[t]);
+                        }
+                        eq.emit_eq(e, max_ea, in_e);
+                        eq.finish(e);
+                    }
+                }
+                e.x(br2);
+            }
+        }
+        if max_eb > 0 {
+            if let Some((nz, _)) = neg_z {
+                e.ccx(br2, nz, ov_bit);
+                flip_e_by(e, br2, ov_bit, &e_b);
+                e.ccx(br2, nz, ov_bit);
+            } else {
+                flip_e_by(e, br2, br2, &e_b);
+            }
+        }
+    }
+    let mut dpool_x = dpool.clone();
+    dpool_x.extend_from_slice(&a_reg[1..]);
+    dpool_x.extend_from_slice(&b_reg[1..]);
+    let apply_naf_step = |e: &mut Emit, step_ctrl: u16, pos: usize, is_neg: bool| {
+        if pos >= m_x { return; }
+        let x_tail = &x_reg[pos..m_x];
+        if !is_neg {
+            e.cdec_hybrid_bout_with_mid(step_ctrl, x_tail, carry, mcx_clean, &dpool_x, |e| {
+                if max_ea > 0 {
+                    e.x(br2);
+                    e.ccx(br2, carry, ov_bit);
+                    e.x(br2);
+                    masked_dec_eng(e, en, ov_bit, &e_a, eng, &dpool);
+                    e.x(br2);
+                    e.ccx(br2, carry, ov_bit);
+                    e.x(br2);
+                }
+                if max_eb > 0 {
+                    e.ccx(br2, carry, ov_bit);
+                    masked_dec_eng(e, br2, ov_bit, &e_b, eng, &dpool);
+                    e.ccx(br2, carry, ov_bit);
+                }
+            });
+        } else {
+            e.cinc_hybrid_cout_with_mid(step_ctrl, x_tail, carry, mcx_clean, &dpool_x, |e| {
+                if max_ea > 0 {
+                    e.x(br2);
+                    e.ccx(br2, carry, ov_bit);
+                    e.x(br2);
+                    masked_inc_eng(e, en, ov_bit, &e_a, eng, &dpool);
+                    e.x(br2);
+                    e.ccx(br2, carry, ov_bit);
+                    e.x(br2);
+                }
+                if max_eb > 0 {
+                    e.ccx(br2, carry, ov_bit);
+                    masked_inc_eng(e, br2, ov_bit, &e_b, eng, &dpool);
+                    e.ccx(br2, carry, ov_bit);
+                }
+            });
+        }
+    };
+    if always_add {
+        for &(pos, is_neg) in &p.c_naf {
+            apply_naf_step(e, en, pos, is_neg);
+        }
+    } else if let Some((nz, _)) = neg_z {
+        for &(pos, is_neg) in &p.c_naf {
+            apply_naf_step(e, en, pos, is_neg);
+        }
+        // Add +1 when `nz == 1` (`P - Z = ~Z - c_p + 1`)
+        apply_naf_step(e, nz, 0, true);
+    } else {
+        for &(pos, is_neg) in &p.cm1_naf {
+            apply_naf_step(e, en, pos, is_neg);
+        }
+    }
+    // Exact `W == n + 1` bit-`n` flip (can occur in Branch 2 or Branch 1 if `m_x + max_e > p.n`):
+    if m_x + max_ea > p.n {
+        let t_n = p.n - m_x;
+        e.x(br2);
+        match eng {
+            MaskEngine::Direct { v_reg } => {
+                emit_direct_gt_mcx(e, v_reg, t_n, &[en, br2], e_a[t_n], &dpool);
+            }
+            MaskEngine::Precomputed { mask } => { e.ccx(br2, mask[t_n], e_a[t_n]); }
+            MaskEngine::Prefix { v_reg, in_e, pref, .. } => {
+                let mut eq = EqPrefix::new_guarded(en, br2, v_reg, pref, &dpool);
+                e.ccx(en, br2, in_e);
+                for z in 0..=t_n { eq.emit_eq(e, z, in_e); }
+                e.cx(in_e, e_a[t_n]);
+                for z in (0..=t_n).rev() { eq.emit_eq(e, z, in_e); }
+                e.ccx(en, br2, in_e);
+                eq.finish(e);
+            }
+        }
+        e.x(br2);
+    }
+    if m_x + max_eb > p.n {
+        let t_n = p.n - m_x;
+        match eng {
+            MaskEngine::Direct { v_reg } => {
+                emit_direct_gt_mcx(e, v_reg, t_n, &[br2], e_b[t_n], &dpool);
+            }
+            MaskEngine::Precomputed { mask } => { e.ccx(br2, mask[t_n], e_b[t_n]); }
+            MaskEngine::Prefix { v_reg, in_e, pref, .. } => {
+                let mut eq = EqPrefix::new(br2, v_reg, pref, &dpool);
+                e.cx(br2, in_e);
+                for z in 0..=t_n { eq.emit_eq(e, z, in_e); }
+                e.cx(in_e, e_b[t_n]);
+                for z in (0..=t_n).rev() { eq.emit_eq(e, z, in_e); }
+                e.cx(br2, in_e);
+                eq.finish(e);
+            }
+        }
+    }
+
+    // 5. Branch 1 ONLY: shift `(X || E_a)` right by `a` (`E_a[0..a]` returns to `0^a`!)
+    if max_ea > 0 {
+        e.x(br2);
+        match eng {
+            MaskEngine::Direct { v_reg } => {
+                for t in 0..max_ea {
+                    emit_direct_gt_cswap(e, v_reg, t, &[en, br2], x_reg[t], e_a[t], &dpool);
+                }
+            }
+            MaskEngine::Precomputed { mask } => {
+                for t in 0..max_ea {
+                    e.cswap(&[br2, mask[t]], x_reg[t], e_a[t], &dpool);
+                }
+            }
+            MaskEngine::Prefix { v_reg, in_e, pref, .. } => {
+                let mut eq = EqPrefix::new_guarded(en, br2, v_reg, pref, &dpool);
+                e.ccx(en, br2, in_e);
+                eq.emit_eq(e, 0, in_e);
+                for t in 0..max_ea {
+                    if t > 0 { eq.emit_eq(e, t, in_e); }
+                    e.cswap(&[in_e], x_reg[t], e_a[t], &dpool);
+                }
+                eq.emit_eq(e, max_ea, in_e);
+                eq.finish(e);
+            }
+        }
+        e.x(br2);
+    }
+    // `v_reg` is guaranteed `0` whenever `en == 0`, so `&[br2]` (flipped) suffices (2-ctrl instead of 3-ctrl)!
+    e.x(br2);
+    e.barrel_rot_right(&[br2], x_reg, v_reg, &dpool);
+    e.x(br2);
+
+    // 6. SHARED `A_odd^{-1} * X` (only `br2` propagates into `E_b`!):
+    if la > 1 {
+        for i in 0..m_x {
+            e.ccx(en, x_reg[i], c_bit);
+            let rem_x = m_x - 1 - i;
+            if rem_x == 0 {
+                if max_eb > 0 {
+                    e.ccx(br2, c_bit, ov_bit);
+                    masked_sub_off_eng_ex(e, br2, ov_bit, true, &a_reg[1..la], &e_b, 0, eng, &dpool);
+                    e.ccx(br2, c_bit, ov_bit);
+                }
+            } else {
+                let x_dst = &x_reg[i + 1..m_x];
+                let use_lo = (la - 1).min(rem_x);
+                let a_lo = &a_reg[1..1 + use_lo];
+                let a_hi = &a_reg[1 + use_lo..la];
+                if use_lo == rem_x {
+                    if max_eb > 0 && !a_hi.is_empty() {
+                        e.ccx(br2, c_bit, ov_bit);
+                        masked_sub_off_eng_ex(e, br2, ov_bit, true, a_hi, &e_b, 0, eng, &dpool);
+                        e.ccx(br2, c_bit, ov_bit);
+                    }
+                    e.csub_cout_with_mid(&[c_bit], a_lo, x_dst, carry, &dpool, |e| {
+                        if max_eb > 0 {
+                            e.ccx(br2, carry, ov_bit);
+                            masked_dec_eng(e, br2, ov_bit, &e_b, eng, &dpool);
+                            e.ccx(br2, carry, ov_bit);
+                        }
+                    });
+                } else {
+                    let (x_lo, x_hi) = x_dst.split_at(use_lo);
+                    e.csub_cout_with_mid(&[c_bit], a_lo, x_lo, carry, &dpool, |e| {
+                        if clean_carry {
+                            if max_eb > 0 {
+                                e.cdec_hybrid_bout_with_mid(carry, x_hi, ov_bit, mcx_clean, &dpool, |e| {
+                                    if use_mask {
+                                        let in_e = in_e_opt.unwrap();
+                                        e.ccx(br2, ov_bit, in_e);
+                                        masked_dec_eng(e, br2, in_e, &e_b, eng, &dpool);
+                                        e.ccx(br2, ov_bit, in_e);
+                                    } else {
+                                        masked_dec_eng_gated(e, br2, ov_bit, Some((br2, false)), &e_b, eng, &dpool);
+                                    }
+                                });
+                            } else {
+                                e.cdec_hybrid(&[carry], x_hi, mcx_clean, &dpool);
+                            }
+                        } else {
+                            if max_eb > 0 {
+                                e.zero_test(&[br2, carry], x_hi, ov_bit, &dpool);
+                                masked_dec_eng(e, br2, ov_bit, &e_b, eng, &dpool);
+                                e.zero_test(&[br2, carry], x_hi, ov_bit, &dpool);
+                            }
+                            e.cdec_hybrid(&[en, carry], x_hi, mcx_clean, &dpool);
+                        }
+                    });
+                }
+            }
+            e.ccx(en, x_reg[i], c_bit);
+        }
+        // 6(b). Branch 2 ONLY: `j = 0 .. max_eb - 1` inside `E_b`!
+        if max_eb > 1 {
+            for j in 0..max_eb - 1 {
+                match eng {
+                    MaskEngine::Direct { v_reg } => {
+                        emit_direct_gt_mcx(e, v_reg, j, &[br2, e_b[j]], c_bit, &dpool);
+                    }
+                    MaskEngine::Precomputed { mask } => {
+                        e.mcx_dirty(&[br2, mask[j], e_b[j]], c_bit, &dpool);
+                    }
+                    MaskEngine::Prefix { v_reg, in_e, pref, .. } => {
+                        let mut eq = EqPrefix::new(br2, v_reg, pref, &dpool);
+                        e.cx(br2, in_e);
+                        for z in 0..=j { eq.emit_eq(e, z, in_e); }
+                        e.ccx(in_e, e_b[j], c_bit);
+                        for z in (0..=j).rev() { eq.emit_eq(e, z, in_e); }
+                        e.cx(br2, in_e);
+                        eq.finish(e);
+                    }
+                }
+                let rem_e = max_eb - 1 - j;
+                let use_a = (la - 1).min(rem_e);
+                if use_a > 0 {
+                    masked_sub_off_eng(e, br2, c_bit, &a_reg[1..1 + use_a], &e_b, j + 1, eng, &dpool);
+                }
+                match eng {
+                    MaskEngine::Direct { v_reg } => {
+                        emit_direct_gt_mcx(e, v_reg, j, &[br2, e_b[j]], c_bit, &dpool);
+                    }
+                    MaskEngine::Precomputed { mask } => {
+                        e.mcx_dirty(&[br2, mask[j], e_b[j]], c_bit, &dpool);
+                    }
+                    MaskEngine::Prefix { v_reg, in_e, pref, .. } => {
+                        let mut eq = EqPrefix::new(br2, v_reg, pref, &dpool);
+                        e.cx(br2, in_e);
+                        for z in 0..=j { eq.emit_eq(e, z, in_e); }
+                        e.ccx(in_e, e_b[j], c_bit);
+                        for z in (0..=j).rev() { eq.emit_eq(e, z, in_e); }
+                        e.cx(br2, in_e);
+                        eq.finish(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6(c). Branch 2 ONLY: sign-bit cleanup on `E_b[0..b]`!
+    if sign_cleanup && max_eb > 0 {
+        e.ccx(br2, x_reg[m_x - 1], ov_bit);
+        flip_e_by(e, br2, ov_bit, &e_b);
+        e.ccx(br2, x_reg[m_x - 1], ov_bit);
+    }
+
+    // 7. Uncompute `mask`, release leased `ov_bit`/`carry`, un-normalize `B`/`A`, uncompute `neg_z`, `br2`, `br1`, `en`!
+    if use_mask {
+        let mask = &extra[..max_e_ab];
+        let pref_tmp = &extra[max_e_ab..];
+        let mut eq = EqPrefix::new(en, v_reg, pref_tmp, &dpool);
+        for t in (1..max_e_ab).rev() {
+            eq.emit_eq(e, t, mask[t]);
+            e.cx(mask[t - 1], mask[t]);
+        }
+        eq.emit_eq(e, 0, mask[0]);
+        e.cx(en, mask[0]);
+        eq.finish(e);
+    }
+    if !clean_carry {
+        e.cx(en, ov_bit);
+        e.cx(en, carry);
+    }
+    e.un_ctz_and_norm_right(&[br2], b_reg, v_reg, &dpool);
+    e.x(br2);
+    e.un_ctz_and_norm_right(&[en, br2], a_reg, v_reg, &dpool);
+    e.x(br2);
+    if let Some((nz, q_add)) = neg_z {
+        e.x(q_add);
+        e.ccx(en, q_add, nz);
+        e.x(q_add);
+    }
+    e.x(b_reg[0]);
+    e.ccx(en, b_reg[0], br2);
+    e.x(b_reg[0]);
+    if en_owned {
+        e.mcx_dirty(ctrls, en, &dpool);
+    }
+}
+
+/// Branch 1 (`B` odd, `A = 2^a * A_odd`, `0 <= a < la`):
+fn case123_branch1(
+    e: &mut Emit,
+    p: &WalkParams,
+    en_ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    add_b: Option<u16>,
+    ctz_cap: usize,
+) {
+    let la = a_reg.len();
+    let eff_la = la.min(ctz_cap);
+    let en = free_clean[0];
+    let rest = &free_clean[1..];
+    let nz_need = if add_b.filter(|&q| q != NONE).is_some() { 1usize } else { 0 };
+    if eff_la >= 2 && free_clean.len() >= 2 + nz_need && (eff_la - 1) < x_reg.len() {
+        branch1_chunked(e, p, en_ctrls, x_reg, a_reg, b_reg, free_clean, dirty, add_b, ctz_cap);
+        return;
+    }
+
+    // Fallback for tight levels (`rest.len() < b_need + 3`):
+    // Iterate constant `a_val` in `0 .. eff_la` (needs ONLY `1` clean helper `en`, leasing `b_reg[0]` when `rest` is empty).
+    for a_val in 0..eff_la {
+        // Compute `en_a = all(en_ctrls) & (a_reg[0..a_val] == 0) & (a_reg[a_val] == 1)` directly into `en`!
+        e.xs(&a_reg[..a_val]);
+        let mut cc = Vec::with_capacity(en_ctrls.len() + a_val + 1);
+        cc.extend_from_slice(en_ctrls);
+        cc.extend_from_slice(&a_reg[..a_val]);
+        cc.push(a_reg[a_val]);
+        e.mcx_dirty(&cc, en, dirty);
+        e.xs(&a_reg[..a_val]);
+
+        // Now `en == 1` iff Branch 1 AND `ctz(A) == a_val`!
+        let (tc, need_guard_tc) = if !rest.is_empty() {
+            (rest[0], false)
+        } else {
+            e.cx(en, b_reg[0]);
+            (b_reg[0], true)
+        };
+        branch1_const_a_body(e, p, en, a_val, x_reg, a_reg, b_reg, tc, need_guard_tc, dirty, add_b);
+        if need_guard_tc {
+            e.cx(en, b_reg[0]);
+        }
+
+        // Uncompute `en` back to `0` (`a_reg` has been restored to original!)
+        e.xs(&a_reg[..a_val]);
+        e.mcx_dirty(&cc, en, dirty);
+        e.xs(&a_reg[..a_val]);
+    }
+}
+
+/// Exact Branch 1 body for a compile-time constant `a_val` (`0 <= a_val < la`).
+/// `en == 1` guarantees `B` odd, `a_reg[0..a_val] == 0`, `a_reg[a_val] == 1`.
+/// If `need_guard_tc == true`, `tc` is `0` whenever `en == 1` (may be dirty when `en == 0`), so any
+/// gate controlled on `tc` MUST also be controlled on `en`!
+fn branch1_const_a_body(
+    e: &mut Emit,
+    p: &WalkParams,
+    en: u16,
+    a_val: usize,
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    tc: u16,
+    need_guard_tc: bool,
+    dirty: &[u16],
+    add_b: Option<u16>,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let lb = b_reg.len();
+
+    // 1. Shift `a_reg` right by `a_val`: now `a_reg[0..la - a_val] = A_odd` (with `a_reg[0] == 1`),
+    //    and `e_slice = &a_reg[la - a_val .. la]` are `a_val` clean zeros!
+    if a_val > 0 {
+        e.crot_right(&[en], a_reg, a_val, dirty);
+    }
+    let e_slice = &a_reg[la - a_val..la];
+    let a_odd = &a_reg[..la - a_val];
+    let mut xe: Vec<u16> = Vec::with_capacity(m_x + a_val);
+    xe.extend_from_slice(x_reg);
+    xe.extend_from_slice(e_slice);
+    let w_tot = m_x + a_val;
+
+    let add_excl: Vec<u16> = add_b.filter(|&q| q != NONE).into_iter().collect();
+    let dpool = make_dirty(dirty, &[], &[&[en, tc], &xe, a_odd, b_reg, &add_excl]);
+
+    // Helper: controlled asym-add `(en, bit) -> dst += src` using `tc` (safe even if `tc` dirty when `en == 0`)
+    let cadd_asym_safe = |e: &mut Emit, c2: &[u16], src: &[u16], dst: &[u16]| {
+        if need_guard_tc {
+            e.cadd_asym_guarded(en, c2, src, dst, tc, &dpool);
+        } else {
+            e.cadd_asym(c2, src, dst, tc, &dpool);
+        }
+    };
+
+    // 2. `(X || E) <- (B * X) mod 2^{m_x + a_val}`:
+    //    For `i = m_x - 1` down to `0`: if `en & X[i]`: `xe[i + 1 .. w_tot] += B[1..lb]`.
+    if lb > 1 {
+        for i in (0..m_x).rev() {
+            let dst = &xe[i + 1..w_tot];
+            if dst.is_empty() { continue; }
+            let use_b = (lb - 1).min(dst.len());
+            cadd_asym_safe(e, &[en, x_reg[i]], &b_reg[1..1 + use_b], dst);
+        }
+    }
+
+    // 3. `(X || E) <- (P +/- (X || E)) mod 2^{m_x + a_val}`:
+    if add_b == Some(NONE) {
+        e.csub_const_naf(&[en], &xe, &p.c_naf, &dpool);
+    } else if let Some(q_add) = add_b {
+        e.x(q_add);
+        for &q in &xe { e.ccx(en, q_add, q); }
+        e.x(q_add);
+        e.csub_const_naf(&[en], &xe, &p.c_naf, &dpool);
+        e.x(q_add);
+        e.cinc_dirty(&[en, q_add], &xe, &dpool);
+        e.x(q_add);
+    } else {
+        for &q in &xe { e.cx(en, q); }
+        e.csub_const_naf(&[en], &xe, &p.cm1_naf, &dpool);
+    }
+    if w_tot > p.n {
+        e.cx(en, xe[p.n]);
+    }
+
+    // 4. Shift `(X || E)` right by `a_val` -> bottom `a_val` bits (known 0!) move into `E` (`e_slice` = `0^{a_val}`!),
+    //    and top `m_x` bits land in `x_reg[0..m_x]`!
+    if a_val > 0 {
+        // Exact 2-step shift: CSWAP `x_reg[j]` with `e_slice[j]` for `j < a_val`, then rotate `x_reg` right by `a_val`!
+        // Wait: check! Suppose `m_x = 5, a_val = 2`: `xe = [x0, x1, x2, x3, x4, e0, e1]` with `x0 == 0, x1 == 0`.
+        // Swap `x0 <-> e0`, `x1 <-> e1`: `x = [e0, e1, x2, x3, x4]`, `e = [0, 0]`.
+        // Rotate `x` right by `2`: `x = [x2, x3, x4, e0, e1]`! EXACT!
+        // Note: `a_val < la <= m_x`? CHECK! Could `a_val >= m_x`?
+        // In `W1`: `la <= k <= 127`, `m_x >= m - 1 >= 129`, so `a_val < la < m_x` ALWAYS!
+        // What about in `N = 16`? `la <= 7`, `m_x >= 9`, so `a_val < m_x` ALWAYS!
+        assert!(a_val < m_x, "branch1_const_a_body: a_val={} >= m_x={}", a_val, m_x);
+        for j in 0..a_val {
+            e.cswap(&[en], x_reg[j], e_slice[j], &dpool);
+        }
+        e.crot_right(&[en], x_reg, a_val, &dpool);
+    }
+
+    // 5. In-place exact odd division `X <- A_odd^{-1} * X mod 2^{m_x}`:
+    //    For `i = 0 .. m_x - 1`: if `en & X[i]`: `X[i+1..m_x] -= A_odd[1..]`.
+    if a_odd.len() > 1 {
+        for i in 0..m_x - 1 {
+            let dst = &x_reg[i + 1..m_x];
+            let use_a = (a_odd.len() - 1).min(dst.len());
+            if use_a == 0 { continue; }
+            let src = &a_odd[1..1 + use_a];
+            if need_guard_tc {
+                e.csub_asym_guarded(en, &[en, x_reg[i]], src, dst, tc, &dpool);
+            } else {
+                e.csub_asym(&[en, x_reg[i]], src, dst, tc, &dpool);
+            }
+        }
+    }
+
+    // 6. Un-normalize `a_reg` left by `a_val`!
+    if a_val > 0 {
+        e.crot_left(&[en], a_reg, a_val, dirty);
+    }
+}
+
+fn pick_chunk_blo(span: usize, f: usize, nz: usize) -> usize {
+    let b_max = ceil_log2(span).max(1);
+    // `f in 2+nz ..= 5+nz`: `leased_cbit` + `MaskEngine::Direct` (`b_lo = f - 1 - nz <= 4`, ZERO `in_e`!)
+    if f <= 5 + nz {
+        return f.saturating_sub(1 + nz).min(4).min(b_max).max(1);
+    }
+    // `f >= 6+nz`: `clean_cbit` (`en, c_bit, [nz], v_reg[b_lo]` = `2 + nz + b_lo`)
+    if b_max <= 4 {
+        return b_max;
+    }
+    let avail = f.saturating_sub(2 + nz);
+    let b_tree = (avail / 2).min(b_max);
+    let b_lo = if b_tree < 5 {
+        avail.min(5).min(b_max).max(b_tree)
+    } else {
+        b_tree
+    };
+    b_lo.max(1)
+}
+
+/// True iff lending an `en`-guarded wire as `free_clean.last()` (`new_fc_len` total) stays in chunked mode
+/// AND lands strictly in `v_reg[last]` (never in `case123_unified` and never in `pref` / `dpool`) for BOTH branches!
+fn can_lend_vlast(new_fc_len: usize, eff_ctz: usize) -> bool {
+    let b_max_u = ceil_log2(eff_ctz).max(1);
+    let hdr_uni = (if b_max_u <= 4 { 2 } else { 3 }) + b_max_u;
+    if new_fc_len >= hdr_uni {
+        return false;
+    }
+    let b_max_b2 = ceil_log2(eff_ctz.saturating_sub(1)).max(1);
+    if new_fc_len >= 2 && new_fc_len <= 5 {
+        (new_fc_len - 1) <= b_max_b2
+    } else if new_fc_len == 6 || new_fc_len == 7 {
+        (new_fc_len - 2) <= b_max_b2
+    } else {
+        false
+    }
+}
+
+/// Chunked dynamic Branch 1 (`B` odd, `A = 2^{base + r} * A_odd`):
+/// Leases `b_reg[0]` (`= 1` when `en == 1`) as `carry`, and `a_rem[0]` (`= 1` when `en == 1` after norm) as
+/// `c_bit` (for `f in 2+nz..=5+nz` with `MaskEngine::Direct`, `b_lo in 1..=4`) or `in_e` (`Prefix`)!
+fn branch1_chunked(
+    e: &mut Emit,
+    p: &WalkParams,
+    en_ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    add_b: Option<u16>,
+    ctz_cap: usize,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let eff_la = la.min(ctz_cap);
+    let lb = b_reg.len();
+    let always_add = add_b == Some(NONE);
+    let nz_need = if add_b.filter(|&q| q != NONE).is_some() { 1usize } else { 0 };
+    let b_lo = pick_chunk_blo(eff_la, free_clean.len(), nz_need);
+    let chunk_s = 1usize << b_lo;
+
+    let leased_cbit = free_clean.len() <= 5 + nz_need && b_lo == free_clean.len().saturating_sub(1 + nz_need);
+    let en = free_clean[0];
+    let mut pos = 1usize;
+    let clean_cbit_opt = if !leased_cbit {
+        let q = free_clean[pos];
+        pos += 1;
+        Some(q)
+    } else {
+        None
+    };
+    let neg_z = if let Some(q_add) = add_b.filter(|&q| q != NONE) {
+        let nz = free_clean[pos];
+        pos += 1;
+        Some((nz, q_add))
+    } else {
+        None
+    };
+    let use_direct = leased_cbit || b_lo == 1 || (b_lo <= 4 && free_clean.len() == 2 + nz_need + b_lo);
+    let leased_in_e = !use_direct && b_lo >= 2 && free_clean.len() == 2 + nz_need + b_lo;
+    let clean_in_e_opt = if !use_direct && !leased_in_e {
+        let q = free_clean[pos];
+        pos += 1;
+        Some(q)
+    } else {
+        None
+    };
+    let v_reg = &free_clean[pos..pos + b_lo];
+    pos += b_lo;
+    let extra = &free_clean[pos..];
+    let pref = if (clean_in_e_opt.is_some() || leased_in_e) && b_lo >= 2 && !extra.is_empty() { &extra[..extra.len().min(b_lo - 1)] } else { &[] };
+    let extra_d = &extra[pref.len()..];
+    let carry = b_reg[0];
+
+    let add_excl: Vec<u16> = add_b.filter(|&q| q != NONE).into_iter().collect();
+    let dpool = make_dirty(dirty, extra_d, &[en_ctrls, &free_clean[..pos + pref.len()], x_reg, a_reg, b_reg, &add_excl]);
+
+    let mut base = 0usize;
+    while base < eff_la {
+        let hi = (base + chunk_s).min(eff_la);
+        let span = hi - base;
+        if span == 1 {
+            e.xs(&a_reg[..base]);
+            let mut cc = Vec::with_capacity(en_ctrls.len() + base + 1);
+            cc.extend_from_slice(en_ctrls);
+            cc.extend_from_slice(&a_reg[..base]);
+            cc.push(a_reg[base]);
+            e.mcx_dirty(&cc, en, &dpool);
+            e.xs(&a_reg[..base]);
+            if let Some(cb) = clean_cbit_opt {
+                branch1_const_a_body(e, p, en, base, x_reg, a_reg, b_reg, cb, false, dirty, add_b);
+            } else {
+                e.cx(en, b_reg[0]);
+                branch1_const_a_body(e, p, en, base, x_reg, a_reg, b_reg, b_reg[0], true, dirty, add_b);
+                e.cx(en, b_reg[0]);
+            }
+            e.xs(&a_reg[..base]);
+            e.mcx_dirty(&cc, en, &dpool);
+            e.xs(&a_reg[..base]);
+            base = hi;
+            continue;
+        }
+
+        let toggle_en = |e: &mut Emit| {
+            e.xs(&a_reg[..base]);
+            let mut cc0 = Vec::with_capacity(en_ctrls.len() + base);
+            cc0.extend_from_slice(en_ctrls);
+            cc0.extend_from_slice(&a_reg[..base]);
+            e.mcx_dirty(&cc0, en, &dpool);
+            e.xs(&a_reg[..base]);
+            if hi < la {
+                e.xs(&a_reg[..hi]);
+                let mut cc1 = Vec::with_capacity(en_ctrls.len() + hi);
+                cc1.extend_from_slice(en_ctrls);
+                cc1.extend_from_slice(&a_reg[..hi]);
+                e.mcx_dirty(&cc1, en, &dpool);
+                e.xs(&a_reg[..hi]);
+            }
+        };
+        toggle_en(e);
+        if let Some((nz, q_add)) = neg_z {
+            e.x(q_add);
+            e.ccx(en, q_add, nz);
+            e.x(q_add);
+        }
+        // Lease `b_reg[0]` (`= 1` when `en == 1`) as `carry` (`0` when `en == 1`, dirty when `en == 0`)!
+        e.cx(en, carry);
+
+        let a_rem = &a_reg[base..la];
+        let len_rem = a_rem.len();
+        let max_ed = span - 1;
+        let e_dyn: Vec<u16> = (0..max_ed).map(|t| a_rem[len_rem - 1 - t]).collect();
+        let mut xe_static: Vec<u16> = Vec::with_capacity(m_x + base);
+        xe_static.extend_from_slice(x_reg);
+        xe_static.extend_from_slice(&a_reg[..base]);
+        let m_s = xe_static.len();
+
+        let mut dpool_xs = dpool.clone();
+        dpool_xs.extend_from_slice(&a_rem[1..]);
+        dpool_xs.extend_from_slice(&b_reg[1..]);
+
+        // 1. Normalize `a_rem` right by `r = ctz(a_rem) in [0, span)`, then lease `a_rem[0]` if needed!
+        e.ctz_and_norm_right(&[en], a_rem, v_reg, &dpool);
+        if leased_cbit || leased_in_e {
+            e.cx(en, a_rem[0]);
+        }
+        let c_bit = clean_cbit_opt.unwrap_or(a_rem[0]);
+        let in_e_opt = if leased_in_e { Some(a_rem[0]) } else { clean_in_e_opt };
+        let in_e_guarded = if leased_in_e { Some(en) } else { None };
+        let eng = if let Some(in_e) = in_e_opt {
+            MaskEngine::Prefix { v_reg, in_e, pref, in_e_guarded, max_v: span - 1 }
+        } else {
+            MaskEngine::Direct { v_reg }
+        };
+        let c_ctrls: &[u16] = if leased_cbit { &[en, c_bit] } else { &[c_bit] };
+
+        // 2. `(xe_static || e_dyn) <- (B * X) mod 2^{m_s + r}` (`m_x` iterations!)
+        if lb > 1 {
+            for i in (0..m_x).rev() {
+                let rem_s = m_s - 1 - i;
+                if rem_s == 0 {
+                    e.ccx(en, x_reg[i], c_bit);
+                    masked_add_off_eng_ex(e, en, c_bit, leased_cbit, &b_reg[1..lb], &e_dyn, 0, eng, &dpool);
+                    e.ccx(en, x_reg[i], c_bit);
+                } else {
+                    let dst = &xe_static[i + 1..m_s];
+                    let use_lo = (lb - 1).min(rem_s);
+                    let b_lo_s = &b_reg[1..1 + use_lo];
+                    let b_hi = &b_reg[1 + use_lo..lb];
+                    if use_lo == rem_s {
+                        e.ccx(en, x_reg[i], c_bit);
+                        if !b_hi.is_empty() {
+                            masked_add_off_eng_ex(e, en, c_bit, leased_cbit, b_hi, &e_dyn, 0, eng, &dpool);
+                        }
+                        e.cadd_cout_with_mid(c_ctrls, b_lo_s, dst, carry, &dpool, |e| {
+                            masked_inc_eng(e, en, carry, &e_dyn, eng, &dpool);
+                        });
+                        e.ccx(en, x_reg[i], c_bit);
+                    } else {
+                        let (x_lo, x_hi) = dst.split_at(use_lo);
+                        e.ccx(en, x_reg[i], c_bit);
+                        e.cadd_cout_with_mid(c_ctrls, b_lo_s, x_lo, carry, &dpool, |e| {
+                            e.ccx(en, x_reg[i], c_bit);
+                            e.cinc_dirty_cout_multi(&[en, carry], x_hi, c_bit, &dpool);
+                            masked_inc_eng(e, en, c_bit, &e_dyn, eng, &dpool);
+                            e.zero_test(&[en, carry], x_hi, c_bit, &dpool);
+                            e.ccx(en, x_reg[i], c_bit);
+                        });
+                        e.ccx(en, x_reg[i], c_bit);
+                    }
+                }
+            }
+        }
+
+        // 3. `P +/- (xe_static || e_dyn)`
+        if !always_add {
+            let flip_ctrl = neg_z.map_or(en, |(nz, _)| nz);
+            for &q in &xe_static { e.cx(flip_ctrl, q); }
+            if let Some(in_e) = in_e_opt {
+                let mut eq = if leased_in_e {
+                    EqPrefix::new_guarded(en, flip_ctrl, v_reg, pref, &dpool)
+                } else {
+                    EqPrefix::new(flip_ctrl, v_reg, pref, &dpool)
+                };
+                e.cx(flip_ctrl, in_e);
+                eq.emit_eq(e, 0, in_e);
+                for t in 0..max_ed {
+                    if t > 0 { eq.emit_eq(e, t, in_e); }
+                    if leased_in_e { e.ccx(en, in_e, e_dyn[t]); } else { e.cx(in_e, e_dyn[t]); }
+                }
+                eq.emit_eq(e, max_ed, in_e);
+                eq.finish(e);
+            } else {
+                for t in 0..max_ed {
+                    emit_direct_gt_mcx(e, v_reg, t, &[flip_ctrl], e_dyn[t], &dpool);
+                }
+            }
+        }
+        let apply_naf = |e: &mut Emit, step_ctrl: u16, pos_b: usize, is_neg: bool| {
+            if pos_b >= m_s { return; }
+            let x_tail = &xe_static[pos_b..m_s];
+            if !is_neg {
+                e.cdec_dirty_bout(step_ctrl, x_tail, carry, &dpool_xs);
+                masked_dec_eng(e, en, carry, &e_dyn, eng, &dpool);
+                let mut cc1 = Vec::with_capacity(x_tail.len() + 1);
+                cc1.push(step_ctrl);
+                cc1.extend_from_slice(x_tail);
+                e.mcx_dirty(&cc1, carry, &dpool_xs);
+            } else {
+                e.cinc_dirty_cout(step_ctrl, x_tail, carry, &dpool_xs);
+                masked_inc_eng(e, en, carry, &e_dyn, eng, &dpool);
+                e.zero_test(&[step_ctrl], x_tail, carry, &dpool_xs);
+            }
+        };
+        if always_add {
+            for &(pb, is_neg) in &p.c_naf { apply_naf(e, en, pb, is_neg); }
+        } else if let Some((nz, _)) = neg_z {
+            for &(pb, is_neg) in &p.c_naf { apply_naf(e, en, pb, is_neg); }
+            apply_naf(e, nz, 0, true);
+        } else {
+            for &(pb, is_neg) in &p.cm1_naf { apply_naf(e, en, pb, is_neg); }
+        }
+        if m_s > p.n {
+            apply_naf(e, en, p.n, true);
+        } else if m_s + max_ed > p.n {
+            let t_n = p.n - m_s;
+            if in_e_opt.is_some() {
+                e.cx(en, c_bit);
+                e.cx(en, carry);
+                masked_add_off_eng_ex(e, en, c_bit, leased_cbit, &[carry], &e_dyn, t_n, eng, &dpool);
+                e.cx(en, carry);
+                e.cx(en, c_bit);
+            } else {
+                emit_direct_gt_mcx(e, v_reg, t_n, &[en], e_dyn[t_n], &dpool);
+            }
+        }
+
+        // 4. Right shift `(xe_static || e_dyn)` by `base + r` (`e_dyn` and `a_reg[0..base]` return to `0`!)
+        if let Some(in_e) = in_e_opt {
+            let mut eq = if leased_in_e {
+                EqPrefix::new_guarded(en, en, v_reg, pref, &dpool)
+            } else {
+                EqPrefix::new(en, v_reg, pref, &dpool)
+            };
+            e.cx(en, in_e);
+            eq.emit_eq(e, 0, in_e);
+            for t in 0..max_ed {
+                if t > 0 { eq.emit_eq(e, t, in_e); }
+                if leased_in_e { e.cswap(&[en, in_e], xe_static[t], e_dyn[t], &dpool); } else { e.cswap(&[in_e], xe_static[t], e_dyn[t], &dpool); }
+            }
+            eq.emit_eq(e, max_ed, in_e);
+            eq.finish(e);
+        } else {
+            for t in 0..max_ed {
+                emit_direct_gt_cswap(e, v_reg, t, &[en], xe_static[t], e_dyn[t], &dpool);
+            }
+        }
+        e.barrel_rot_right(&[en], &xe_static, v_reg, &dpool);
+        if base > 0 {
+            e.crot_right(&[en], &xe_static, base, &dpool);
+        }
+
+        // 5. `X <- (A_odd^{-1} * X) mod 2^{m_x}` (`100%` unmasked, `a_rem` holds zero-padded `A_odd`!)
+        if len_rem > 1 {
+            for i in 0..m_x - 1 {
+                e.ccx(en, x_reg[i], c_bit);
+                let dst = &x_reg[i + 1..m_x];
+                let use_a = (len_rem - 1).min(dst.len());
+                e.csub_asym_guarded(en, c_ctrls, &a_rem[1..1 + use_a], dst, carry, &dpool);
+                e.ccx(en, x_reg[i], c_bit);
+            }
+        }
+
+        // 6. Release leased `a_rem[0]`, un-normalize `a_rem`, release leased `b_reg[0]`, uncompute `nz` & `en`
+        if leased_cbit || leased_in_e {
+            e.cx(en, a_rem[0]);
+        }
+        e.un_ctz_and_norm_right(&[en], a_rem, v_reg, &dpool);
+        e.cx(en, carry);
+        if let Some((nz, q_add)) = neg_z {
+            e.x(q_add);
+            e.ccx(en, q_add, nz);
+            e.x(q_add);
+        }
+        toggle_en(e);
+        base = hi;
+    }
+}
+
+/// Branch 2 (`A` odd, `B = 2^b * B_odd`, `1 <= b < lb`):
+///   1. Normalize `B` right by `b` -> `E[0..b]` are `b` clean zeros (`B_odd` is zero-padded in `b_reg[0..lb-b]`).
+///   2. `X <- (B_odd * X) mod 2^{m_x}` (`0` touches on `E`!).
+///   3. Shift `X` left by `b` into `(X || E[0..b])` (`barrel_rot_left(X, b)` + `CSWAP(X[t], E[t])`).
+///   4. `(X || E[0..b]) <- (P - (X || E[0..b])) mod 2^{m_x + b}` (incl. `W == n + 1` bit-`n` flip!).
+///   5. `(X || E[0..b]) <- A^{-1} * (X || E[0..b]) mod 2^{m_x + b}`.
+///   6. If `sign_cleanup`: `for t < b: CCX(in_e, X[m_x - 1], E[t])` clears `1^b -> 0^b` when `y < 0`!
+///   7. Un-normalize `B` left by `b`.
+fn case123_branch2(
+    e: &mut Emit,
+    p: &WalkParams,
+    en_ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+    add_b: Option<u16>,
+    ctz_cap: usize,
+) {
+    let _m_x = x_reg.len();
+    let lb = b_reg.len();
+    let eff_lb = lb.min(ctz_cap);
+    let en = free_clean[0];
+    let rest = &free_clean[1..];
+    let nz_need = if add_b.filter(|&q| q != NONE).is_some() { 1usize } else { 0 };
+    if eff_lb >= 3 && free_clean.len() >= 2 + nz_need && (eff_lb - 1) < x_reg.len() {
+        branch2_chunked(e, p, en_ctrls, x_reg, a_reg, b_reg, free_clean, dirty, sign_cleanup, add_b, ctz_cap);
+        return;
+    }
+
+    // Tight-tail constant-`b_val` fallback (`1 <= b_val < eff_lb`, needs ONLY `1` clean helper `en` + conditional `a_reg[0]`!)
+    for b_val in 1..eff_lb {
+        // Compute `en_b = all(en_ctrls) & (b_reg[1..b_val] == 0) & (b_reg[b_val] == 1)` directly into `en`!
+        // Note: `b_reg[0]` is ALREADY flipped to `1` by caller (`en_ctrls` contains `b_reg[0]`)!
+        e.xs(&b_reg[1..b_val]);
+        let mut cc = Vec::with_capacity(en_ctrls.len() + b_val);
+        cc.extend_from_slice(en_ctrls);
+        cc.extend_from_slice(&b_reg[1..b_val]);
+        cc.push(b_reg[b_val]);
+        e.mcx_dirty(&cc, en, dirty);
+        e.xs(&b_reg[1..b_val]);
+
+        let (tc, need_guard_tc) = if !rest.is_empty() {
+            (rest[0], false)
+        } else {
+            e.cx(en, a_reg[0]);
+            (a_reg[0], true)
+        };
+        branch2_const_b_body(e, p, en, b_val, x_reg, a_reg, b_reg, tc, need_guard_tc, dirty, sign_cleanup, add_b);
+        if need_guard_tc {
+            e.cx(en, a_reg[0]);
+        }
+
+        e.xs(&b_reg[1..b_val]);
+        e.mcx_dirty(&cc, en, dirty);
+        e.xs(&b_reg[1..b_val]);
+    }
+}
+
+fn branch2_const_b_body(
+    e: &mut Emit,
+    p: &WalkParams,
+    en: u16,
+    b_val: usize,
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    tc: u16,
+    need_guard_tc: bool,
+    dirty: &[u16],
+    sign_cleanup: bool,
+    add_b: Option<u16>,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let lb = b_reg.len();
+    assert!(b_val >= 1 && b_val < lb && b_val < m_x);
+
+    // Remember caller flipped `b_reg[0]` (`X(b_reg[0])`), so before rotating `b_reg`, temporarily restore `b_reg[0] = 0`!
+    e.cx(en, b_reg[0]);
+    e.crot_right(&[en], b_reg, b_val, dirty);
+    let b_odd = &b_reg[..lb - b_val];
+    let e_slice = &b_reg[lb - b_val..lb];
+    let mut xe: Vec<u16> = Vec::with_capacity(m_x + b_val);
+    xe.extend_from_slice(x_reg);
+    xe.extend_from_slice(e_slice);
+    let w_tot = m_x + b_val;
+
+    let add_excl: Vec<u16> = add_b.filter(|&q| q != NONE).into_iter().collect();
+    let dpool = make_dirty(dirty, &[], &[&[en, tc], &xe, a_reg, b_odd, &add_excl]);
+
+    let cadd_asym_safe = |e: &mut Emit, c2: &[u16], src: &[u16], dst: &[u16]| {
+        if need_guard_tc {
+            e.cadd_asym_guarded(en, c2, src, dst, tc, &dpool);
+        } else {
+            e.cadd_asym(c2, src, dst, tc, &dpool);
+        }
+    };
+
+    // 2. `X <- (B_odd * X) mod 2^{m_x}` (`0` touches on `e_slice`!)
+    if b_odd.len() > 1 {
+        for i in (0..m_x).rev() {
+            let dst = &x_reg[i + 1..m_x];
+            if dst.is_empty() { continue; }
+            let use_b = (b_odd.len() - 1).min(dst.len());
+            cadd_asym_safe(e, &[en, x_reg[i]], &b_odd[1..1 + use_b], dst);
+        }
+    }
+
+    // 3. Shift `X` left by `b_val` into `(X || E)`:
+    //    Rotate `X` left by `b_val` (`[x_{m-b}..x_{m-1}, x_0..x_{m-b-1}]`), then CSWAP `X[j]` with `E[j]` (`0..b_val`)!
+    //    Now `X = [0^b, x_0..x_{m-b-1}]` and `E = [x_{m-b}..x_{m-1}]`, so `(X || E) == (X << b_val) mod 2^{m_x + b_val}`!
+    e.crot_left(&[en], x_reg, b_val, &dpool);
+    for j in 0..b_val {
+        e.cswap(&[en], x_reg[j], e_slice[j], &dpool);
+    }
+
+    // 4. `(X || E) <- (P +/- (X || E)) mod 2^{m_x + b_val}` (incl. bit `p.n` flip when `w_tot > p.n`!)
+    if add_b == Some(NONE) {
+        e.csub_const_naf(&[en], &xe, &p.c_naf, &dpool);
+    } else if let Some(q_add) = add_b {
+        e.x(q_add);
+        for &q in &xe { e.ccx(en, q_add, q); }
+        e.x(q_add);
+        e.csub_const_naf(&[en], &xe, &p.c_naf, &dpool);
+        e.x(q_add);
+        e.cinc_dirty(&[en, q_add], &xe, &dpool);
+        e.x(q_add);
+    } else {
+        for &q in &xe { e.cx(en, q); }
+        e.csub_const_naf(&[en], &xe, &p.cm1_naf, &dpool);
+    }
+    if w_tot > p.n {
+        e.cx(en, xe[p.n]);
+    }
+
+    // 5. `(X || E) <- A^{-1} * (X || E) mod 2^{m_x + b_val}`:
+    if la > 1 {
+        for i in 0..w_tot - 1 {
+            let dst = &xe[i + 1..w_tot];
+            let use_a = (la - 1).min(dst.len());
+            if use_a == 0 { continue; }
+            let src = &a_reg[1..1 + use_a];
+            if need_guard_tc {
+                e.csub_asym_guarded(en, &[en, xe[i]], src, dst, tc, &dpool);
+            } else {
+                e.csub_asym(&[en, xe[i]], src, dst, tc, &dpool);
+            }
+        }
+    }
+
+    // 6. Sign-bit cleanup on `E`: when `y < 0`, `E == 1^{b_val}` and `X[m_x - 1] == 1`!
+    if sign_cleanup {
+        for &eq in e_slice {
+            e.ccx(en, x_reg[m_x - 1], eq);
+        }
+    }
+
+    // 7. Un-normalize `b_reg` left by `b_val` and restore `b_reg[0] = 1` (caller's flipped state)!
+    e.crot_left(&[en], b_reg, b_val, dirty);
+    e.cx(en, b_reg[0]);
+}
+
+/// Chunked dynamic Branch 2 (`A` odd, `B = 2^{base + r} * B_odd`, `base >= 1`):
+/// Leases `a_reg[0]` (`= 1` when `en == 1`) as `carry` (`en`-guarded!), reducing clean header to
+/// `3 + nz` (`b_lo = 1`, `MaskEngine::Bit`) or `3 + b_lo + nz` (`b_lo >= 2`, `MaskEngine::Prefix`)!
+fn branch2_chunked(
+    e: &mut Emit,
+    p: &WalkParams,
+    en_ctrls: &[u16],
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    free_clean: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+    add_b: Option<u16>,
+    ctz_cap: usize,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let lb = b_reg.len();
+    let eff_lb = lb.min(ctz_cap);
+    let always_add = add_b == Some(NONE);
+    let nz_need = if add_b.filter(|&q| q != NONE).is_some() { 1usize } else { 0 };
+    let b_lo = pick_chunk_blo(eff_lb - 1, free_clean.len(), nz_need);
+    let chunk_s = 1usize << b_lo;
+
+    let leased_cbit = free_clean.len() <= 5 + nz_need && b_lo == free_clean.len().saturating_sub(1 + nz_need);
+    let en = free_clean[0];
+    let mut pos = 1usize;
+    let clean_cbit_opt = if !leased_cbit {
+        let q = free_clean[pos];
+        pos += 1;
+        Some(q)
+    } else {
+        None
+    };
+    let neg_z = if let Some(q_add) = add_b.filter(|&q| q != NONE) {
+        let nz = free_clean[pos];
+        pos += 1;
+        Some((nz, q_add))
+    } else {
+        None
+    };
+    let use_direct = leased_cbit || b_lo == 1 || (b_lo <= 4 && free_clean.len() == 2 + nz_need + b_lo);
+    let leased_in_e = !use_direct && b_lo >= 2 && free_clean.len() == 2 + nz_need + b_lo;
+    let clean_in_e_opt = if !use_direct && !leased_in_e {
+        let q = free_clean[pos];
+        pos += 1;
+        Some(q)
+    } else {
+        None
+    };
+    let v_reg = &free_clean[pos..pos + b_lo];
+    pos += b_lo;
+    let extra = &free_clean[pos..];
+    let pref = if (clean_in_e_opt.is_some() || leased_in_e) && b_lo >= 2 && !extra.is_empty() { &extra[..extra.len().min(b_lo - 1)] } else { &[] };
+    let extra_d = &extra[pref.len()..];
+    let carry = a_reg[0];
+
+    let add_excl: Vec<u16> = add_b.filter(|&q| q != NONE).into_iter().collect();
+    let dpool = make_dirty(dirty, extra_d, &[en_ctrls, &free_clean[..pos + pref.len()], x_reg, a_reg, b_reg, &add_excl]);
+
+    let mut base = 1usize;
+    while base < eff_lb {
+        let hi = (base + chunk_s).min(eff_lb);
+        let span = hi - base;
+        if span == 1 {
+            e.xs(&b_reg[1..base]);
+            let mut cc = Vec::with_capacity(en_ctrls.len() + base);
+            cc.extend_from_slice(en_ctrls);
+            cc.extend_from_slice(&b_reg[1..base]);
+            cc.push(b_reg[base]);
+            e.mcx_dirty(&cc, en, &dpool);
+            e.xs(&b_reg[1..base]);
+            if let Some(cb) = clean_cbit_opt {
+                branch2_const_b_body(e, p, en, base, x_reg, a_reg, b_reg, cb, false, dirty, sign_cleanup, add_b);
+            } else {
+                e.cx(en, a_reg[0]);
+                branch2_const_b_body(e, p, en, base, x_reg, a_reg, b_reg, a_reg[0], true, dirty, sign_cleanup, add_b);
+                e.cx(en, a_reg[0]);
+            }
+            e.xs(&b_reg[1..base]);
+            e.mcx_dirty(&cc, en, &dpool);
+            e.xs(&b_reg[1..base]);
+            base = hi;
+            continue;
+        }
+
+        let toggle_en = |e: &mut Emit| {
+            e.xs(&b_reg[1..base]);
+            let mut cc0 = Vec::with_capacity(en_ctrls.len() + base - 1);
+            cc0.extend_from_slice(en_ctrls);
+            cc0.extend_from_slice(&b_reg[1..base]);
+            e.mcx_dirty(&cc0, en, &dpool);
+            e.xs(&b_reg[1..base]);
+            if hi < lb {
+                e.xs(&b_reg[1..hi]);
+                let mut cc1 = Vec::with_capacity(en_ctrls.len() + hi - 1);
+                cc1.extend_from_slice(en_ctrls);
+                cc1.extend_from_slice(&b_reg[1..hi]);
+                e.mcx_dirty(&cc1, en, &dpool);
+                e.xs(&b_reg[1..hi]);
+            }
+        };
+        toggle_en(e);
+        if let Some((nz, q_add)) = neg_z {
+            e.x(q_add);
+            e.ccx(en, q_add, nz);
+            e.x(q_add);
+        }
+        e.cx(en, b_reg[0]);
+        e.cx(en, carry);
+
+        let b_rem = &b_reg[base..lb];
+        let len_rem = b_rem.len();
+        let max_ed = span - 1;
+        let e_dyn: Vec<u16> = (0..max_ed).map(|t| b_rem[len_rem - 1 - t]).collect();
+        let mut xe_static: Vec<u16> = Vec::with_capacity(m_x + base);
+        xe_static.extend_from_slice(x_reg);
+        xe_static.extend_from_slice(&b_reg[..base]);
+        let m_s = xe_static.len();
+
+        let mut dpool_xs = dpool.clone();
+        dpool_xs.extend_from_slice(&a_reg[1..]);
+        dpool_xs.extend_from_slice(&b_rem[1..]);
+
+        // 1. Normalize `b_rem` right by `r = ctz(b_rem) in [0, span)`, then lease `b_rem[0]` if needed!
+        e.ctz_and_norm_right(&[en], b_rem, v_reg, &dpool);
+        if leased_cbit || leased_in_e {
+            e.cx(en, b_rem[0]);
+        }
+        let c_bit = clean_cbit_opt.unwrap_or(b_rem[0]);
+        let in_e_opt = if leased_in_e { Some(b_rem[0]) } else { clean_in_e_opt };
+        let in_e_guarded = if leased_in_e { Some(en) } else { None };
+        let eng = if let Some(in_e) = in_e_opt {
+            MaskEngine::Prefix { v_reg, in_e, pref, in_e_guarded, max_v: span - 1 }
+        } else {
+            MaskEngine::Direct { v_reg }
+        };
+        let c_ctrls: &[u16] = if leased_cbit { &[en, c_bit] } else { &[c_bit] };
+
+        // 2. `X <- (B_odd * X) mod 2^{m_x}` (`100%` unmasked, ZERO `E`!)
+        if len_rem > 1 {
+            for i in (0..m_x).rev() {
+                let dst = &x_reg[i + 1..m_x];
+                if dst.is_empty() { continue; }
+                let use_b = (len_rem - 1).min(dst.len());
+                e.ccx(en, x_reg[i], c_bit);
+                e.cadd_asym_guarded(en, c_ctrls, &b_rem[1..1 + use_b], dst, carry, &dpool);
+                e.ccx(en, x_reg[i], c_bit);
+            }
+        }
+
+        // 3. Left shift `(e_dyn || b_reg[0..base] || x_reg)` by `base + r`!
+        e.crot_left(&[en], &xe_static, base, &dpool);
+        e.barrel_rot_left(&[en], &xe_static, v_reg, &dpool);
+        if let Some(in_e) = in_e_opt {
+            let mut eq = if leased_in_e {
+                EqPrefix::new_guarded(en, en, v_reg, pref, &dpool)
+            } else {
+                EqPrefix::new(en, v_reg, pref, &dpool)
+            };
+            e.cx(en, in_e);
+            eq.emit_eq(e, 0, in_e);
+            for t in 0..max_ed {
+                if t > 0 { eq.emit_eq(e, t, in_e); }
+                if leased_in_e { e.cswap(&[en, in_e], xe_static[t], e_dyn[t], &dpool); } else { e.cswap(&[in_e], xe_static[t], e_dyn[t], &dpool); }
+            }
+            eq.emit_eq(e, max_ed, in_e);
+            eq.finish(e);
+        } else {
+            for t in 0..max_ed {
+                emit_direct_gt_cswap(e, v_reg, t, &[en], xe_static[t], e_dyn[t], &dpool);
+            }
+        }
+
+        // 4. `P +/- (xe_static || e_dyn)`
+        if !always_add {
+            let flip_ctrl = neg_z.map_or(en, |(nz, _)| nz);
+            for &q in &xe_static { e.cx(flip_ctrl, q); }
+            if let Some(in_e) = in_e_opt {
+                let mut eq = if leased_in_e {
+                    EqPrefix::new_guarded(en, flip_ctrl, v_reg, pref, &dpool)
+                } else {
+                    EqPrefix::new(flip_ctrl, v_reg, pref, &dpool)
+                };
+                e.cx(flip_ctrl, in_e);
+                eq.emit_eq(e, 0, in_e);
+                for t in 0..max_ed {
+                    if t > 0 { eq.emit_eq(e, t, in_e); }
+                    if leased_in_e { e.ccx(en, in_e, e_dyn[t]); } else { e.cx(in_e, e_dyn[t]); }
+                }
+                eq.emit_eq(e, max_ed, in_e);
+                eq.finish(e);
+            } else {
+                for t in 0..max_ed {
+                    emit_direct_gt_mcx(e, v_reg, t, &[flip_ctrl], e_dyn[t], &dpool);
+                }
+            }
+        }
+        let apply_naf = |e: &mut Emit, step_ctrl: u16, pos_b: usize, is_neg: bool| {
+            if pos_b >= m_s { return; }
+            let x_tail = &xe_static[pos_b..m_s];
+            if !is_neg {
+                e.cdec_dirty_bout(step_ctrl, x_tail, carry, &dpool_xs);
+                masked_dec_eng(e, en, carry, &e_dyn, eng, &dpool);
+                let mut cc1 = Vec::with_capacity(x_tail.len() + 1);
+                cc1.push(step_ctrl);
+                cc1.extend_from_slice(x_tail);
+                e.mcx_dirty(&cc1, carry, &dpool_xs);
+            } else {
+                e.cinc_dirty_cout(step_ctrl, x_tail, carry, &dpool_xs);
+                masked_inc_eng(e, en, carry, &e_dyn, eng, &dpool);
+                e.zero_test(&[step_ctrl], x_tail, carry, &dpool_xs);
+            }
+        };
+        if always_add {
+            for &(pb, is_neg) in &p.c_naf { apply_naf(e, en, pb, is_neg); }
+        } else if let Some((nz, _)) = neg_z {
+            for &(pb, is_neg) in &p.c_naf { apply_naf(e, en, pb, is_neg); }
+            apply_naf(e, nz, 0, true);
+        } else {
+            for &(pb, is_neg) in &p.cm1_naf { apply_naf(e, en, pb, is_neg); }
+        }
+        if m_s > p.n {
+            apply_naf(e, en, p.n, true);
+        } else if m_s + max_ed > p.n {
+            let t_n = p.n - m_s;
+            if in_e_opt.is_some() {
+                e.cx(en, c_bit);
+                e.cx(en, carry);
+                masked_add_off_eng_ex(e, en, c_bit, leased_cbit, &[carry], &e_dyn, t_n, eng, &dpool);
+                e.cx(en, carry);
+                e.cx(en, c_bit);
+            } else {
+                emit_direct_gt_mcx(e, v_reg, t_n, &[en], e_dyn[t_n], &dpool);
+            }
+        }
+
+        // 5. `(xe_static || e_dyn) <- A^{-1} * (xe_static || e_dyn) mod 2^{m_s + r}`
+        if la > 1 {
+            for i in 0..m_s {
+                let rem_s = m_s - 1 - i;
+                if rem_s == 0 {
+                    e.ccx(en, xe_static[i], c_bit);
+                    masked_sub_off_eng_ex(e, en, c_bit, leased_cbit, &a_reg[1..la], &e_dyn, 0, eng, &dpool);
+                    e.ccx(en, xe_static[i], c_bit);
+                } else {
+                    let dst = &xe_static[i + 1..m_s];
+                    let use_lo = (la - 1).min(rem_s);
+                    let a_lo = &a_reg[1..1 + use_lo];
+                    let a_hi = &a_reg[1 + use_lo..la];
+                    if use_lo == rem_s {
+                        e.ccx(en, xe_static[i], c_bit);
+                        if !a_hi.is_empty() {
+                            masked_sub_off_eng_ex(e, en, c_bit, leased_cbit, a_hi, &e_dyn, 0, eng, &dpool);
+                        }
+                        e.csub_cout_with_mid(c_ctrls, a_lo, dst, carry, &dpool, |e| {
+                            masked_dec_eng(e, en, carry, &e_dyn, eng, &dpool);
+                        });
+                        e.ccx(en, xe_static[i], c_bit);
+                    } else {
+                        let (x_lo, x_hi) = dst.split_at(use_lo);
+                        e.ccx(en, xe_static[i], c_bit);
+                        e.csub_cout_with_mid(c_ctrls, a_lo, x_lo, carry, &dpool, |e| {
+                            e.ccx(en, xe_static[i], c_bit);
+                            e.cdec_dirty_bout_multi(&[en, carry], x_hi, c_bit, &dpool);
+                            masked_dec_eng(e, en, c_bit, &e_dyn, eng, &dpool);
+                            let mut cc1 = Vec::with_capacity(x_hi.len() + 2);
+                            cc1.push(en);
+                            cc1.push(carry);
+                            cc1.extend_from_slice(x_hi);
+                            e.mcx_dirty(&cc1, c_bit, &dpool);
+                            e.ccx(en, xe_static[i], c_bit);
+                        });
+                        e.ccx(en, xe_static[i], c_bit);
+                    }
+                }
+            }
+            if let Some(in_e) = in_e_opt {
+                if max_ed > 1 {
+                    for j in 0..max_ed - 1 {
+                        let toggle_cbit_j = |e: &mut Emit| {
+                            let mut eq = if leased_in_e {
+                                EqPrefix::new_guarded(en, en, v_reg, pref, &dpool)
+                            } else {
+                                EqPrefix::new(en, v_reg, pref, &dpool)
+                            };
+                            let write_cb = |e: &mut Emit| {
+                                if leased_in_e {
+                                    e.mcx_dirty(&[en, in_e, e_dyn[j]], c_bit, &dpool);
+                                } else {
+                                    e.ccx(in_e, e_dyn[j], c_bit);
+                                }
+                            };
+                            if j + 1 <= max_ed - j {
+                                e.cx(en, in_e);
+                                for z in 0..=j { eq.emit_eq(e, z, in_e); }
+                                write_cb(e);
+                                for z in (0..=j).rev() { eq.emit_eq(e, z, in_e); }
+                                e.cx(en, in_e);
+                            } else {
+                                for z in j + 1..=max_ed { eq.emit_eq(e, z, in_e); }
+                                write_cb(e);
+                                for z in (j + 1..=max_ed).rev() { eq.emit_eq(e, z, in_e); }
+                            }
+                            eq.finish(e);
+                        };
+                        toggle_cbit_j(e);
+                        let rem_e = max_ed - 1 - j;
+                        let use_a = (la - 1).min(rem_e);
+                        if use_a > 0 {
+                            masked_sub_off_eng(e, en, c_bit, &a_reg[1..1 + use_a], &e_dyn, j + 1, eng, &dpool);
+                        }
+                        toggle_cbit_j(e);
+                    }
+                }
+            } else if max_ed > 1 {
+                for j in 0..max_ed - 1 {
+                    emit_direct_gt_mcx(e, v_reg, j, &[en, e_dyn[j]], c_bit, &dpool);
+                    let rem_e = max_ed - 1 - j;
+                    let use_a = (la - 1).min(rem_e);
+                    if use_a > 0 {
+                        masked_sub_off_eng_ex(e, en, c_bit, leased_cbit, &a_reg[1..1 + use_a], &e_dyn, j + 1, eng, &dpool);
+                    }
+                    emit_direct_gt_mcx(e, v_reg, j, &[en, e_dyn[j]], c_bit, &dpool);
+                }
+            }
+        }
+
+        // 6. Sign-bit cleanup on `b_reg[0..base]` and `e_dyn[0..r]`
+        if sign_cleanup {
+            for &q in &b_reg[..base] {
+                e.ccx(en, x_reg[m_x - 1], q);
+            }
+            if let Some(in_e) = in_e_opt {
+                e.ccx(en, x_reg[m_x - 1], c_bit);
+                let mut eq = if leased_in_e {
+                    EqPrefix::new_guarded(en, c_bit, v_reg, pref, &dpool)
+                } else {
+                    EqPrefix::new(c_bit, v_reg, pref, &dpool)
+                };
+                e.cx(c_bit, in_e);
+                eq.emit_eq(e, 0, in_e);
+                for t in 0..max_ed {
+                    if t > 0 { eq.emit_eq(e, t, in_e); }
+                    if leased_in_e { e.ccx(en, in_e, e_dyn[t]); } else { e.cx(in_e, e_dyn[t]); }
+                }
+                eq.emit_eq(e, max_ed, in_e);
+                eq.finish(e);
+                e.ccx(en, x_reg[m_x - 1], c_bit);
+            } else {
+                for t in 0..max_ed {
+                    emit_direct_gt_mcx(e, v_reg, t, &[en, x_reg[m_x - 1]], e_dyn[t], &dpool);
+                }
+            }
+        }
+
+        // 7. Release leased `b_rem[0]`, un-normalize `b_rem`, release `a_reg[0]` (`carry`) & restore `b_reg[0] = 1`, uncompute `nz` & `en`
+        if leased_cbit || leased_in_e {
+            e.cx(en, b_rem[0]);
+        }
+        e.un_ctz_and_norm_right(&[en], b_rem, v_reg, &dpool);
+        e.cx(en, carry);
+        e.cx(en, b_reg[0]);
+        if let Some((nz, q_add)) = neg_z {
+            e.x(q_add);
+            e.ccx(en, q_add, nz);
+            e.x(q_add);
+        }
+        toggle_en(e);
+        base = hi;
+    }
+}
+
+
+// =================================================================================================
+// LAYER 2: `WalkConfig`, Exact `Q_hi` / `divmod_inplace` / `compute_T_hat`, Coupled `(W1, W2)` Core,
+//          and Clean-Room `emit_t_final`!
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub struct WalkConfig {
+    /// Max `ctz` width inside `case123_replace_ex_cap` (`usize::MAX` for exact N=16; `32` for N=256).
+    pub ctz_cap: usize,
+    /// Max `d = k - bl(T)` handled in Band A `compute_T_hat` (`usize::MAX` for exact N=16; `28` for N=256).
+    pub d_cap: usize,
+    /// Max `d = k - bl(T)` handled in tight Band C `compute_T_hat` (`usize::MAX` for exact N=16; `16..24` for N=256).
+    pub d_cap_c: usize,
+    /// Levels `2..=k_fast_w1` use single-call Band A in `W1` (`0` for exact N=16; `92` for N=256).
+    pub k_fast_w1: usize,
+    /// Levels `2..=k_fast_w2` use single-call Band A in `W2` (`0` for exact N=16; `92` for N=256).
+    pub k_fast_w2: usize,
+}
+
+impl WalkConfig {
+    pub fn exact() -> Self {
+        Self { ctz_cap: usize::MAX, d_cap: usize::MAX, d_cap_c: usize::MAX, k_fast_w1: 0, k_fast_w2: 0 }
+    }
+
+    pub fn n256_fast() -> Self {
+        Self { ctz_cap: 24, d_cap: 24, d_cap_c: 20, k_fast_w1: 103, k_fast_w2: 103 }
+    }
+
+    #[inline]
+    pub fn ctz_for(&self, p: &WalkParams, k: usize) -> usize {
+        if self.ctz_cap == usize::MAX {
+            usize::MAX
+        } else if k >= p.v_lim.saturating_sub(5) {
+            self.ctz_cap.min(16)
+        } else {
+            self.ctz_cap
+        }
+    }
+
+    #[inline]
+    pub fn d_cap_c_for(&self, p: &WalkParams, k: usize) -> usize {
+        if self.d_cap_c == usize::MAX {
+            usize::MAX
+        } else if k >= p.v_lim.saturating_sub(5) {
+            self.d_cap_c.min(19)
+        } else if k > 103 {
+            self.d_cap_c.min(20)
+        } else {
+            self.d_cap_c
+        }
+    }
+}
+
+impl WalkParams {
+    #[inline] pub fn b_t_final(&self, j: usize) -> u16 { self.bit_base + j as u16 }
+    #[inline] pub fn b_fire1(&self, k: usize) -> u16 { self.bit_base + self.v_lim as u16 + 4 * (k - 1) as u16 }
+    #[inline] pub fn b_ov(&self, k: usize) -> u16 { self.bit_base + self.v_lim as u16 + 4 * (k - 1) as u16 + 1 }
+    #[inline] pub fn b_sbit(&self, k: usize) -> u16 { self.bit_base + self.v_lim as u16 + 4 * (k - 1) as u16 + 2 }
+    #[inline] pub fn b_fire2(&self, k: usize) -> u16 { self.bit_base + self.v_lim as u16 + 4 * (k - 1) as u16 + 3 }
+
+    /// Return `P >> shift` for `P = 2^n - c_p` as `u128` (requires `n - shift <= 128`).
+    pub fn p_shr_u128(&self, shift: usize) -> u128 {
+        assert!(shift <= self.n && self.n - shift <= 128, "p_shr_u128 overflow: n={} shift={}", self.n, shift);
+        let bits = self.n - shift;
+        if bits == 0 { return 0; }
+        let pow2 = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        // `P = 2^n - c_p = (2^n - 1) - (c_p - 1)`.
+        // Floor `(2^n - c_p) / 2^shift = (2^{n-shift} - 1) - floor((c_p - 1) / 2^shift)`?
+        // Check: `2^n - c_p = (2^{n-shift} - 1)*2^shift + (2^shift - c_p)`.
+        // Wait: if `c_p <= 2^shift`: `floor((2^shift - c_p) / 2^shift) = 0`, so `(P >> shift) = 2^{n-shift} - 1`!
+        // In general: `c_sub = (c_p - 1) >> shift` if `shift < 64` else `0`!
+        // Check with `c_p = 15, shift = 3`: `2^3 = 8`, `P = 65521 = 8190 * 8 + 1`, `65521 >> 3 = 8190 = (8191) - 1`,
+        // and `(15 - 1) >> 3 = 14 >> 3 = 1`!
+        // Check with `c_p = 15, shift = 4`: `65521 >> 4 = 4095 = 4095 - 0`, `(14 >> 4) = 0`!
+        // Check with `c_p = 15, shift = 0`: `65521 = 65535 - 14`, `(14 >> 0) = 14`!
+        let c_sub = if shift < 64 { ((self.c_p - 1) >> shift) as u128 } else { 0u128 };
+        pow2 - c_sub
+    }
+
+    /// Reversed `t` register slice at level `k` (`t[j] = r_lanes[n - 1 - j]` for `0 <= j < k`).
+    pub fn t_reg(&self, k: usize) -> Vec<u16> {
+        (0..k).map(|j| self.r_lanes[self.n - 1 - j]).collect()
+    }
+}
+
+/// Minimal signed NAF representation of `val` (`sum (-1)^is_neg * 2^pos == val`).
+pub fn to_naf_u64(mut val: u64) -> Vec<(usize, bool)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while val > 0 {
+        if val & 1 == 1 {
+            let neg = (val & 3) == 3;
+            out.push((pos, neg));
+            if neg {
+                val = (val + 1) >> 1;
+            } else {
+                val = (val - 1) >> 1;
+            }
+        } else {
+            val >>= 1;
+        }
+        pos += 1;
+    }
+    out
+}
+
+impl<'a> Emit<'a> {
+    /// Controlled 2's complement negation: `if all(ctrls): reg <- (-reg) mod 2^{reg.len()}`.
+    pub fn cneg_mod(&mut self, ctrls: &[u16], reg: &[u16], dirty: &[u16]) {
+        if reg.is_empty() { return; }
+        for &q in reg {
+            self.mcx_dirty(ctrls, q, dirty);
+        }
+        self.cinc_dirty(ctrls, reg, dirty);
+    }
+
+    /// Controlled addition of compile-time constant `val` into `reg` mod `2^{reg.len()}`.
+    pub fn cadd_const_u64(&mut self, ctrls: &[u16], reg: &[u16], val: u64, dirty: &[u16]) {
+        if val == 0 || reg.is_empty() { return; }
+        let naf = to_naf_u64(val);
+        self.cadd_const_naf(ctrls, reg, &naf, dirty);
+    }
+
+    pub fn csub_const_u64(&mut self, ctrls: &[u16], reg: &[u16], val: u64, dirty: &[u16]) {
+        if val == 0 || reg.is_empty() { return; }
+        let naf = to_naf_u64(val);
+        self.csub_const_naf(ctrls, reg, &naf, dirty);
+    }
+
+    /// Compare `win >= (2^{lt - 1} + t_lo)` (where `t_lo` has length `lt - 1`, MSB of divisor is known `1`!)
+    /// and XOR result into `out`, controlled on `ctrls`!
+    /// Requires `win.len() == lt || win.len() == lt + 1`, and when `all(ctrls) == 1`: `win < 2 * (2^{lt-1} + t_lo)`.
+    /// Does NOT touch any qubit representing the MSB of the divisor!
+    pub fn cge_norm_div(&mut self, ctrls: &[u16], win: &[u16], t_lo: &[u16], out: u16, dirty: &[u16]) {
+        let lt = t_lo.len() + 1;
+        assert!(win.len() == lt || win.len() == lt + 1);
+        let mut cc = Vec::with_capacity(ctrls.len() + 2);
+        if win.len() == lt + 1 {
+            // `win >= D` <=> `win[lt] == 1` OR (`win[lt] == 0 && win[lt - 1] == 1 && win[0..lt-1] >= t_lo`)
+            cc.extend_from_slice(ctrls);
+            cc.push(win[lt]);
+            self.mcx_dirty(&cc, out, dirty);
+            self.x(win[lt]);
+            cc.push(win[lt - 1]);
+            if t_lo.is_empty() {
+                self.mcx_dirty(&cc, out, dirty);
+            } else {
+                self.cge(&cc, &win[..lt - 1], t_lo, out, dirty);
+            }
+            self.x(win[lt]);
+        } else {
+            // `win.len() == lt`: `win >= 2^{lt-1} + t_lo` <=> `win[lt - 1] == 1 && win[0..lt-1] >= t_lo`
+            cc.extend_from_slice(ctrls);
+            cc.push(win[lt - 1]);
+            if t_lo.is_empty() {
+                self.mcx_dirty(&cc, out, dirty);
+            } else {
+                self.cge(&cc, &win[..lt - 1], t_lo, out, dirty);
+            }
+        }
+    }
+
+    /// Subtract `(2^{lt - 1} + t_lo)` from `win` (`len == lt` or `lt + 1`) controlled on `ctrls`
+    /// with ZERO extra clean carry qubit (and ZERO reads of divisor MSB)!
+    pub fn csub_norm_div(&mut self, ctrls: &[u16], t_lo: &[u16], win: &[u16], dirty: &[u16]) {
+        let lt = t_lo.len() + 1;
+        assert!(win.len() == lt || win.len() == lt + 1);
+        let mut cc = Vec::with_capacity(ctrls.len() + 1);
+        if win.len() == lt {
+            // Subtract `2^{lt - 1}` (flips `win[lt - 1]`), then subtract `t_lo` with borrow into `win[lt - 1]` (ZERO `clt`!)
+            self.mcx_dirty(ctrls, win[lt - 1], dirty);
+            if !t_lo.is_empty() {
+                self.csub_cout(ctrls, t_lo, &win[..lt - 1], win[lt - 1], dirty);
+            }
+        } else {
+            // `win.len() == lt + 1`:
+            // 1. Subtract `2^{lt - 1}` from `[win[lt - 1], win[lt]]`:
+            self.x(win[lt - 1]);
+            cc.extend_from_slice(ctrls);
+            cc.push(win[lt - 1]);
+            self.mcx_dirty(&cc, win[lt], dirty);
+            self.x(win[lt - 1]);
+            self.mcx_dirty(ctrls, win[lt - 1], dirty);
+            // 2. Subtract `t_lo` from `win[..lt - 1]` with zero-ancilla 2-bit borrow into `[win[lt - 1], win[lt]]` (ZERO `clt`s!)
+            if !t_lo.is_empty() {
+                self.csub_cout2(ctrls, t_lo, &win[..lt - 1], win[lt - 1], win[lt], dirty);
+            }
+        }
+    }
+
+    pub fn cadd_norm_div(&mut self, ctrls: &[u16], t_lo: &[u16], win: &[u16], dirty: &[u16]) {
+        self.reverse(|e| e.csub_norm_div(ctrls, t_lo, win, dirty));
+    }
+
+    /// Zero-extra-ancilla in-place restoring division:
+    /// When `all(ctrls) == 1`: `(X = t + q * D, 0^{lq}) -> (t, q)` where `0 <= t < D`, `0 <= q < 2^{lq}`,
+    /// `D = 2^{j - 1} + d_lo` (`j >= 2`, MSB `D[j - 1] == 1`!).
+    /// Its exact reverse `play_rev(divmod_inplace)` maps `(t, q) -> (t + q * D, 0^{lq})`!
+    pub fn divmod_inplace_norm(
+        &mut self,
+        ctrls: &[u16],
+        x_reg: &[u16],
+        d_lo: &[u16],
+        q_reg: &[u16],
+        and_bit: Option<u16>,
+        dirty: &[u16],
+    ) {
+        let j = d_lo.len() + 1;
+        let lx = x_reg.len();
+        let lq = q_reg.len();
+        let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+        let dpool = make_dirty(dirty, &[], &[ctrls, x_reg, d_lo, q_reg, &ab_excl]);
+        let mut c_sub = Vec::with_capacity(ctrls.len() + 1);
+        for s in (0..lq).rev() {
+            if s + j > lx { continue; }
+            let hi = (s + j + 1).min(lx);
+            let win = &x_reg[s..hi];
+            self.cge_norm_div(ctrls, win, d_lo, q_reg[s], &dpool);
+            c_sub.clear();
+            c_sub.extend_from_slice(ctrls);
+            c_sub.push(q_reg[s]);
+            if let Some(ab) = and_bit {
+                self.mcx_dirty(&c_sub, ab, &dpool);
+                self.csub_norm_div(&[ab], d_lo, win, &dpool);
+                self.mcx_dirty(&c_sub, ab, &dpool);
+            } else {
+                self.csub_norm_div(&c_sub, d_lo, win, &dpool);
+            }
+        }
+    }
+
+    /// Zero-extra-ancilla in-place restoring division for ANY unnormalized divisor `d_reg` (`>= 2`):
+    /// When `all(ctrls) == 1`: `(X = t + q * D, 0^{lq}) -> (t, q)` where `0 <= t < D`, `0 <= q < 2^{lq}`,
+    /// `D = d_reg` (`ld >= 2` bits, unknown leading zeros!), `lx = x_reg.len() >= ld`.
+    /// Requires `ok_bit` (1 clean bit) disjoint from `ctrls, x_reg, d_reg, q_reg`.
+    /// Optional `and_bit` (1 clean bit) drops every 2-ctrl `csub_mod`/`csub_asym` (`6n` CCX) to 1-ctrl (`3n + 2` CCX)!
+    pub fn divmod_inplace_any_d(
+        &mut self,
+        ctrls: &[u16],
+        x_reg: &[u16],
+        d_reg: &[u16],
+        q_reg: &[u16],
+        ok_bit: u16,
+        and_bit: Option<u16>,
+        dirty: &[u16],
+    ) {
+        let ld = d_reg.len();
+        let lx = x_reg.len();
+        let lq = q_reg.len();
+        assert!(lx >= ld && ld >= 1);
+        let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+        let dpool = make_dirty(dirty, &[], &[ctrls, x_reg, d_reg, q_reg, &[ok_bit], &ab_excl]);
+        let mut c_sub = Vec::with_capacity(ctrls.len() + 2);
+        for s in (0..lq).rev() {
+            if s >= lx { continue; }
+            let hi_len = lx - s;
+            if hi_len <= ld {
+                // `D << s` fits in `lx` bits iff `d_reg[hi_len..ld] == 0`:
+                self.zero_test(ctrls, &d_reg[hi_len..ld], ok_bit, &dpool);
+                self.cge(&[ok_bit], &x_reg[s..lx], &d_reg[..hi_len], q_reg[s], &dpool);
+                if let Some(ab) = and_bit {
+                    self.ccx(ok_bit, q_reg[s], ab);
+                    self.csub_mod(&[ab], &d_reg[..hi_len], &x_reg[s..lx], &dpool);
+                    self.ccx(ok_bit, q_reg[s], ab);
+                } else {
+                    self.csub_mod(&[ok_bit, q_reg[s]], &d_reg[..hi_len], &x_reg[s..lx], &dpool);
+                }
+                self.zero_test(ctrls, &d_reg[hi_len..ld], ok_bit, &dpool);
+            } else {
+                // `hi_len > ld`: `D << s` always fits in `x_reg[s..lx]` (`hi_len` bits vs `ld` bits)!
+                // `x_reg[s..lx] >= D` <=> `x_reg[s + ld .. lx] != 0` OR (`x_reg[s + ld .. lx] == 0 && x_reg[s..s+ld] >= D`)!
+                let top = &x_reg[s + ld..lx];
+                self.nonzero_test(ctrls, top, q_reg[s], &dpool);
+                self.zero_test(ctrls, top, ok_bit, &dpool);
+                self.cge(&[ok_bit], &x_reg[s..s + ld], d_reg, q_reg[s], &dpool);
+                self.zero_test(ctrls, top, ok_bit, &dpool);
+                c_sub.clear();
+                c_sub.extend_from_slice(ctrls);
+                c_sub.push(q_reg[s]);
+                if let Some(ab) = and_bit {
+                    self.mcx_dirty(&c_sub, ab, &dpool);
+                    self.csub_asym(&[ab], d_reg, &x_reg[s..lx], ok_bit, &dpool);
+                    self.mcx_dirty(&c_sub, ab, &dpool);
+                } else {
+                    self.csub_asym(&c_sub, d_reg, &x_reg[s..lx], ok_bit, &dpool);
+                }
+            }
+        }
+    }
+}
+
+/// Zero-`R_div` Gray-code QROM XOR: `if en: tgt ^= table[addr]` (`table.len() == 1 << addr.len()`).
+/// If `c_bit_guarded == true`, `c_bit` is `0` when `en == 1` and may be dirty when `en == 0`.
+/// Uses full `EqPrefix` when `extra_clean.len() >= b - 1`, partial outer+inner `EqPrefix` when
+/// `1 <= extra_clean.len() < b - 1`, and direct 1-pass `mcx_dirty` when `tgt.len() == 1`!
+fn gray_qrom_xor(
+    e: &mut Emit,
+    en: u16,
+    addr: &[u16],
+    tgt: &[u16],
+    table: &[u64],
+    c_bit: u16,
+    c_bit_guarded: bool,
+    extra_clean: &[u16],
+    dirty: &[u16],
+) {
+    gray_qrom_xor_ex(e, en, addr, tgt, table, c_bit, c_bit_guarded, extra_clean, false, dirty);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gray_qrom_xor_ex(
+    e: &mut Emit,
+    en: u16,
+    addr: &[u16],
+    tgt: &[u16],
+    table: &[u64],
+    c_bit: u16,
+    c_bit_guarded: bool,
+    extra_clean: &[u16],
+    extra_guarded: bool,
+    dirty: &[u16],
+) {
+    let b = addr.len();
+    assert_eq!(table.len(), 1usize << b);
+    let dpool = make_dirty(dirty, &[], &[&[en, c_bit], addr, tgt, extra_clean]);
+    if b == 0 {
+        let v = table[0];
+        for (j, &q) in tgt.iter().enumerate() {
+            if (v >> j) & 1 == 1 {
+                e.cx(en, q);
+            }
+        }
+        return;
+    }
+    // 1. Full prefix tree (`extra_clean.len() >= b - 1`, works even if `c_bit_guarded` or `extra_guarded`!):
+    if extra_clean.len() >= b.saturating_sub(1) {
+        let pref = &extra_clean[..b - 1];
+        let mut eq = if extra_guarded {
+            EqPrefix::new_guarded(en, en, addr, pref, &dpool)
+        } else {
+            EqPrefix::new(en, addr, pref, &dpool)
+        };
+        for idx in 0..(1usize << b) {
+            let v = table[idx];
+            if v == 0 { continue; }
+            if v.count_ones() == 1 {
+                let bit = v.trailing_zeros() as usize;
+                eq.emit_eq(e, idx, tgt[bit]);
+            } else {
+                eq.emit_eq(e, idx, c_bit);
+                for (j, &q) in tgt.iter().enumerate() {
+                    if (v >> j) & 1 == 1 {
+                        if c_bit_guarded { e.ccx(en, c_bit, q); } else { e.cx(c_bit, q); }
+                    }
+                }
+                eq.emit_eq(e, idx, c_bit);
+            }
+        }
+        eq.finish(e);
+        return;
+    }
+    // 2. Partial prefix tree (`1 <= m_c < b - 1`): outer Gray-code over `addr[m_c..b]` into `outer_bit`,
+    //    inner `EqPrefix` over `addr[0..m_c]` using `inner_pref` (`m_c - 1` bits) -> amortizes `mcx_dirty` by `2^{m_c}`!
+    //    Note: for 1-bit `tgt` (`tgt.len() == 1`), `m_c == 1` pays `2 * 2^{b-1} = 2^b` `mcx(b)` vs fallback #3's
+    //    single-pass `~0.5 * 2^b` `mcx(b+1)` (`1.7x` cheaper!), so require `m_c >= 2` when `tgt.len() == 1`!
+    let m_c = extra_clean.len();
+    if m_c >= 2 || (m_c == 1 && tgt.len() >= 2) {
+        let b_out = b - m_c;
+        let addr_in = &addr[..m_c];
+        let addr_out = &addr[m_c..b];
+        let outer_bit = extra_clean[0];
+        let inner_pref = &extra_clean[1..m_c];
+        let n_in = 1usize << m_c;
+        let mut cur_mask = 0usize;
+        let mut cc = Vec::with_capacity(b_out + 1);
+        cc.push(en);
+        cc.extend_from_slice(addr_out);
+        for step in 0..(1usize << b_out) {
+            let hi = step ^ (step >> 1);
+            let base = hi << m_c;
+            if table[base..base + n_in].iter().all(|&v| v == 0) {
+                continue;
+            }
+            let want_mask = (!hi) & ((1usize << b_out) - 1);
+            let diff = cur_mask ^ want_mask;
+            for i in 0..b_out {
+                if (diff >> i) & 1 == 1 { e.x(addr_out[i]); }
+            }
+            cur_mask = want_mask;
+            e.mcx_dirty(&cc, outer_bit, &dpool);
+            let mut eq = if extra_guarded {
+                EqPrefix::new_guarded(en, outer_bit, addr_in, inner_pref, &dpool)
+            } else {
+                EqPrefix::new(outer_bit, addr_in, inner_pref, &dpool)
+            };
+            for lo in 0..n_in {
+                let v = table[base | lo];
+                if v == 0 { continue; }
+                if v.count_ones() == 1 {
+                    let bit = v.trailing_zeros() as usize;
+                    eq.emit_eq(e, lo, tgt[bit]);
+                } else {
+                    eq.emit_eq(e, lo, c_bit);
+                    for (j, &q) in tgt.iter().enumerate() {
+                        if (v >> j) & 1 == 1 {
+                            if c_bit_guarded { e.ccx(en, c_bit, q); } else { e.cx(c_bit, q); }
+                        }
+                    }
+                    eq.emit_eq(e, lo, c_bit);
+                }
+            }
+            eq.finish(e);
+            e.mcx_dirty(&cc, outer_bit, &dpool);
+        }
+        for i in 0..b_out {
+            if (cur_mask >> i) & 1 == 1 { e.x(addr_out[i]); }
+        }
+        return;
+    }
+    // 3. Zero-clean-prefix Gray-code fallback (with 1-pass `mcx_dirty` when `v.count_ones() == 1`!):
+    let mut cur_mask = 0usize; // bit `i` == 1 means `addr[i]` currently X-flipped
+    let mut cc = Vec::with_capacity(b + 1);
+    cc.push(en);
+    cc.extend_from_slice(addr);
+    for step in 0..(1usize << b) {
+        let idx = step ^ (step >> 1);
+        let v = table[idx];
+        if v == 0 { continue; }
+        let want_mask = (!idx) & ((1usize << b) - 1);
+        let diff = cur_mask ^ want_mask;
+        for i in 0..b {
+            if (diff >> i) & 1 == 1 {
+                e.x(addr[i]);
+            }
+        }
+        cur_mask = want_mask;
+        if v.count_ones() == 1 {
+            let bit = v.trailing_zeros() as usize;
+            e.mcx_dirty(&cc, tgt[bit], &dpool);
+        } else {
+            e.mcx_dirty(&cc, c_bit, &dpool);
+            for (j, &q) in tgt.iter().enumerate() {
+                if (v >> j) & 1 == 1 {
+                    if c_bit_guarded {
+                        e.ccx(en, c_bit, q);
+                    } else {
+                        e.cx(c_bit, q);
+                    }
+                }
+            }
+            e.mcx_dirty(&cc, c_bit, &dpool);
+        }
+    }
+    for i in 0..b {
+        if (cur_mask >> i) & 1 == 1 {
+            e.x(addr[i]);
+        }
+    }
+}
+
+/// Shared compile-time segment coefficient optimizer for Path 3 `QROM-MAC` (`emit_q_hi_into_rem` & `eval_q_hi_hw`).
+/// Minimizes worst-case hardware rounding spread `max(exact + lin - quad) - min(exact + lin - quad)` over a tiny
+/// neighborhood of Chebyshev `(b_0, c_0)` while preserving every hardware borrow/range invariant (`0` extra gates!).
+fn qrom_mac_seg_coeffs(
+    p_hi: u128,
+    w: usize,
+    lo: usize,
+    seg_bits: usize,
+    c_w: usize,
+    is_quad: bool,
+    s: usize,
+    quad_pairs: &[(usize, usize, usize)],
+) -> (u64, u64, u64) {
+    let b_lo = lo + 1;
+    let h_len = w - b_lo;
+    let max_prod = (1u64 << b_lo) - 1;
+    let max_rem = (1u64 << w) - 1;
+    let hi_msb = 1u64 << (h_len - 1);
+    let dx_max = (1usize << lo) - 1;
+    let c_max_val = if is_quad { (1u64 << c_w) - 1 } else { 0 };
+    let eval_hw_lin = |b_s: u64, dx: usize| -> u64 {
+        let mut acc = 0u64;
+        for i in 0..lo {
+            if (dx >> i) & 1 == 1 {
+                acc += (b_s >> (lo - i)) + ((b_s >> (lo - 1 - i)) & 1);
+            }
+        }
+        acc
+    };
+    let eval_hw_quad = |c_s: u64, dx: usize| -> u64 {
+        let mut acc = 0u64;
+        for &(i, j, sh) in quad_pairs {
+            if ((dx >> i) & 1 == 1) && ((dx >> j) & 1 == 1) {
+                acc += (c_s >> sh) + if sh >= 1 { (c_s >> (sh - 1)) & 1 } else { 0 };
+            }
+        }
+        acc
+    };
+    const U0: f64 = 0.06698729810778067;
+    const U1: f64 = 0.5;
+    const U2: f64 = 0.9330127018922193;
+    let x0 = ((1u128 << seg_bits) + s as u128) << lo;
+    let (mut b0, c0): (u64, u64) = if is_quad {
+        let l_f = (1u64 << lo) as f64;
+        let x0_f = x0 as f64;
+        let p_f = p_hi as f64;
+        let y0 = p_f / (x0_f + U0 * l_f);
+        let y1 = p_f / (x0_f + U1 * l_f);
+        let y2 = p_f / (x0_f + U2 * l_f);
+        let d01 = (y1 - y0) / (U1 - U0);
+        let d12 = (y2 - y1) / (U2 - U1);
+        let c_f = (d12 - d01) / (U2 - U0);
+        let b_f = -(d01 - c_f * (U0 + U1));
+        ((b_f.round().max(0.0) as u64).min(max_prod), (c_f.round().max(0.0) as u64).min(c_max_val))
+    } else {
+        let xm = (x0 as f64) + ((1u64 << (lo - 1)) as f64);
+        let slope = (p_hi as f64) / (xm * xm);
+        (((slope * ((1u64 << lo) as f64)).round() as u64).min(max_prod), 0)
+    };
+    while b0 > 0 && eval_hw_lin(b0, dx_max) > max_prod {
+        b0 -= 1;
+    }
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u128, usize, bool, usize), (u64, u64, u64)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (p_hi, w, is_quad, s);
+    if let Some(&hit) = cache.lock().unwrap().get(&key) {
+        return hit;
+    }
+    let exacts: Vec<u64> = (0..=dx_max).map(|dx| (p_hi / (x0 + dx as u128)) as u64).collect();
+    let (b_lo_rng, b_hi_rng, c_lo_rng, c_hi_rng) = if lo <= 10 {
+        (
+            b0.saturating_sub(4),
+            (b0 + 4).min(max_prod),
+            if is_quad { c0.saturating_sub(2) } else { 0 },
+            if is_quad { (c0 + 2).min(c_max_val) } else { 0 },
+        )
+    } else {
+        (b0, b0, c0, c0)
+    };
+    let mut best: Option<(u64, u64, u64, u64)> = None;
+    for b_cand in b_lo_rng..=b_hi_rng {
+        if eval_hw_lin(b_cand, dx_max) > max_prod { continue; }
+        let lins: Vec<u64> = (0..=dx_max).map(|dx| eval_hw_lin(b_cand, dx)).collect();
+        for c_cand in c_lo_rng..=c_hi_rng {
+            let mut ok = true;
+            let mut mn = u64::MAX;
+            let mut mx = 0u64;
+            let mut max_net = 0u64;
+            for dx in 0..=dx_max {
+                let lin = lins[dx];
+                let quad = if is_quad { eval_hw_quad(c_cand, dx) } else { 0 };
+                if lin < quad { ok = false; break; }
+                let net = lin - quad;
+                if net > max_prod { ok = false; break; }
+                if net > max_net { max_net = net; }
+                let cand = exacts[dx].saturating_add(net);
+                if cand < mn { mn = cand; }
+                if cand > mx { mx = cand; }
+            }
+            if !ok { continue; }
+            let a_s = mx.min(max_rem);
+            let a_lo = a_s & max_prod;
+            let a_hi = a_s >> b_lo;
+            if a_hi < hi_msb || (a_hi == hi_msb && a_lo < max_net) { continue; }
+            let spread = mx - mn;
+            if best.map_or(true, |b| spread < b.0) {
+                best = Some((spread, a_s, b_cand, c_cand));
+            }
+        }
+    }
+    let (_, a_s, b_s, c_s) = best.expect("qrom_mac_seg_coeffs: no valid (b,c)");
+    let res = (a_s, b_s, c_s);
+    cache.lock().unwrap().insert(key, res);
+    res
+}
+
+/// Exact hardware replica of `emit_q_hi_into_rem` (`Q_hi(r_hi)` for Path 1/2 exact restoring vs Path 3 linear/Chebyshev quadratic).
+/// Used by `domain_audit` to test the exact shipped hardware `Q_hi` across all 131,072 real secp256k1 adds.
+pub fn eval_q_hi_hw(p_hi: u128, w: usize, r_lo_val: u64, can_restoring: bool) -> u64 {
+    let var_bits = w - 1;
+    let r_full = (1u128 << var_bits) | (r_lo_val as u128);
+    if var_bits <= 8 || can_restoring || w < 10 {
+        return (p_hi / r_full) as u64;
+    }
+    let is_quad = w >= 15;
+    let lo = if is_quad { (2 * w - 5) / 3 } else { w / 2 };
+    let seg_bits = var_bits - lo;
+    let b_lo = lo + 1;
+    let chunk = w - 1 - b_lo;
+    let dx_max = (1usize << lo) - 1;
+    let s = (r_lo_val >> lo) as usize;
+    let dx_q = (r_lo_val & (dx_max as u64)) as usize;
+    let c_w: usize = if is_quad {
+        let denom = (1u128 << (w - 1)) as f64;
+        let c_max_est = ((p_hi as f64) * ((1u64 << (2 * lo)) as f64) / (denom * denom * denom)).ceil() as u64 + 2;
+        ((64 - c_max_est.leading_zeros()) as usize).clamp(1, chunk)
+    } else {
+        0
+    };
+    let mut quad_pairs: Vec<(usize, usize, usize)> = Vec::new();
+    if is_quad {
+        for i in 0..lo {
+            for j in i..lo {
+                let sh = 2 * lo - i - j - usize::from(i != j);
+                if sh <= c_w {
+                    quad_pairs.push((i, j, sh));
+                }
+            }
+        }
+    }
+    let (a_s, b_s, c_s) = qrom_mac_seg_coeffs(p_hi, w, lo, seg_bits, c_w, is_quad, s, &quad_pairs);
+    let mut lin_q = 0u64;
+    for i in 0..lo {
+        if (dx_q >> i) & 1 == 1 {
+            lin_q += (b_s >> (lo - i)) + ((b_s >> (lo - 1 - i)) & 1);
+        }
+    }
+    let mut quad_q = 0u64;
+    if is_quad {
+        for &(i, j, sh) in &quad_pairs {
+            if ((dx_q >> i) & 1 == 1) && ((dx_q >> j) & 1 == 1) {
+                quad_q += (c_s >> sh) + if sh >= 1 { (c_s >> (sh - 1)) & 1 } else { 0 };
+            }
+        }
+    }
+    a_s - lin_q + quad_q
+}
+
+/// Zero-`R_div` exact/piecewise-quadratic `Q_hi(r_hi)` XOR/ADD into `rem` (`w` bits):
+/// Computes `Q_hi = P_hi // r_hi` where `r_hi = 2^{lr - 1} + r_lo`, `P_hi = p.p_shr_u128(sr + st + sh_q)`.
+/// - When `lr - 1 <= 12` (`w <= 13`): 100% EXACT Gray-code QROM XOR (`err == 0`)!
+/// - When `lr - 1 > 12` (`w >= 14`):
+///   - If `extra_clean.len() >= lr + w` (`k <= 96`): uses exact restoring division (`err == 0`, `O(w^2)` CCX)!
+///   - Else (tight tail `k >= 97`, `d >= 10`): uses zero-`R_div` piecewise-quadratic `Q_poly` (`ADD` / `SUB`, `inv = true` reverses)!
+fn emit_q_hi_into_rem(
+    e: &mut Emit,
+    p: &WalkParams,
+    en: u16,
+    r_lo: &[u16],
+    rem: &[u16],
+    p_hi: u128,
+    c_bit: u16,
+    c_bit_guarded: bool,
+    extra_clean: &[u16],
+    dirty: &[u16],
+    inv: bool,
+) {
+    let var_bits = r_lo.len();
+    let lr = var_bits + 1;
+    let w = rem.len();
+    let base_r = 1u128 << var_bits;
+
+    // Path 1: Small exact QROM (`var_bits <= 9` when `can_restoring`, `<= 8` when `!can_restoring` -> <= 256/512 entries!)
+    // Path 2 (`can_restoring`): exact restoring division (`O(w^2)` CCX, needs only `extra_clean.len() >= lr`, works guarded too!).
+    // Path 3 (`!can_restoring`, `var_bits >= 9`, `w >= 10`): `lo = w / 2` chunked `QROM-MAC` (`seg_bits = (w - 2) / 2`!).
+    let can_restoring = extra_clean.len() >= lr;
+    if var_bits <= 8 || (var_bits <= 9 && can_restoring) {
+        let mut table = vec![0u64; 1usize << var_bits];
+        for x in 0..(1usize << var_bits) {
+            let q = p_hi / (base_r + x as u128);
+            debug_assert!(q < (1u128 << w), "Q_hi {} >= 2^{}", q, w);
+            table[x] = q as u64;
+        }
+        gray_qrom_xor(e, en, r_lo, rem, &table, c_bit, c_bit_guarded, extra_clean, dirty);
+        return;
+    }
+
+    // Path 2: Exact restoring division of compile-time constant `p_hi` by `r_hi = 2^{lr-1} + r_lo`
+    // using `r_div` (`lr` bits) from `extra_clean` (`err = 0`, `O(w * lr)` CCX, ZERO extra clean bits beyond `lr`!)
+    if can_restoring {
+        let r_div = &extra_clean[..lr];
+        let dpool = make_dirty(dirty, &extra_clean[lr..], &[&[en, c_bit], r_lo, rem, r_div]);
+        let fwd = |e: &mut Emit| {
+            let init_rem = (p_hi >> w) as u64;
+            for j in 0..lr {
+                if (init_rem >> j) & 1 == 1 {
+                    e.cx(en, r_div[j]);
+                }
+            }
+            for s in (0..w).rev() {
+                e.cswap(&[en], r_div[lr - 1], c_bit, &dpool);
+                e.crot_left(&[en], r_div, 1, &dpool);
+                if ((p_hi >> s) & 1) == 1 {
+                    e.cx(en, r_div[0]);
+                }
+                let mut win = Vec::with_capacity(lr + 1);
+                win.extend_from_slice(r_div);
+                win.push(c_bit);
+                e.cge_norm_div(&[en], &win, r_lo, rem[s], &dpool);
+                e.csub_norm_div(&[en, rem[s]], r_lo, &win, &dpool);
+            }
+            // Uncompute `r_div` via `r_div <- (r_div + Q_hi * r_hi - p_hi) mod 2^{lr}` (`== 0` ALWAYS!):
+            e.ccx(en, rem[0], r_div[lr - 1]);
+            for i in 0..w.min(lr) {
+                let dst = &r_div[i..lr];
+                let use_r = var_bits.min(dst.len());
+                if use_r == 0 { continue; }
+                e.ccx(en, rem[i], c_bit);
+                if use_r == dst.len() {
+                    if c_bit_guarded {
+                        e.cadd_mod(&[en, c_bit], &r_lo[..use_r], dst, &dpool);
+                    } else {
+                        e.cadd_mod(&[c_bit], &r_lo[..use_r], dst, &dpool);
+                    }
+                } else {
+                    debug_assert_eq!(use_r + 1, dst.len());
+                    if c_bit_guarded {
+                        e.cadd_cout(&[en, c_bit], &r_lo[..use_r], &dst[..use_r], dst[use_r], &dpool);
+                    } else {
+                        e.cadd_cout(&[c_bit], &r_lo[..use_r], &dst[..use_r], dst[use_r], &dpool);
+                    }
+                }
+                e.ccx(en, rem[i], c_bit);
+            }
+            let p_mod = (p_hi & ((1u128 << lr) - 1)) as u64;
+            e.csub_const_u64(&[en], r_div, p_mod, &dpool);
+        };
+        if !inv {
+            fwd(e);
+        } else {
+            e.reverse(fwd);
+        }
+        return;
+    }
+
+    // Path 3: Tight tail (`!can_restoring`, `var_bits >= 9`, `w >= 10`): zero-`R_div` direct-`A_lo` `QROM-MAC`!
+    // - For `w = 10..=14` (or `var_bits != w - 1`): linear `lo = w / 2` (`n_seg = 16..64`), direct Step-0 `A_lo` load!
+    // - For `w >= 15 && var_bits == w - 1`: Chebyshev quadratic `lo = (2 * w - 5) / 3` (`n_seg = 64..512`, `2x–4x` smaller!),
+    //   direct Step-0 `A_lo` load (`100%` full `EqPrefix` even with `extra_clean = []`!), 2-chunk `B * dx` sub, 1-chunk `C * dx^2` add!
+    let is_quad = w >= 15 && var_bits == w - 1;
+    let lo = if is_quad { (2 * w - 5) / 3 } else { w / 2 };
+    let seg_bits = var_bits - lo;
+    let b_lo = lo + 1;
+    let chunk = w - 1 - b_lo;
+    let tail = b_lo - chunk;
+    let h_len = w - b_lo;
+    assert!(chunk >= tail && tail >= 1 && seg_bits >= 1 && h_len == chunk + 1,
+        "QROM-MAC invalid split: w={} lo={} seg={} b_lo={} chunk={} tail={} quad={}",
+        w, lo, seg_bits, b_lo, chunk, tail, is_quad);
+    let r_top = &r_lo[lo..var_bits];     // `seg_bits` bits
+    let r_dx = &r_lo[..lo];              // `lo` bits
+    let rem_lo = &rem[..b_lo];           // `b_lo` bits
+    let rem_tmp = &rem[b_lo..w - 1];     // `chunk` bits (`== rem_hi_lo`)
+    let rem_hi_lo = rem_tmp;
+    let rem_top = rem[w - 1];            // `borrow` during Step 1..5, then MSB `1` of `Q_hi`!
+    let n_seg = 1usize << seg_bits;
+
+    let c_w: usize = if is_quad {
+        let denom = (1u128 << (w - 1)) as f64;
+        let c_max_est = ((p_hi as f64) * ((1u64 << (2 * lo)) as f64) / (denom * denom * denom)).ceil() as u64 + 2;
+        let bits = (64 - c_max_est.leading_zeros()) as usize;
+        bits.clamp(1, chunk)
+    } else {
+        0
+    };
+    let mut quad_pairs: Vec<(usize, usize, usize)> = Vec::new();
+    if is_quad {
+        for i in 0..lo {
+            for j in i..lo {
+                let sh = 2 * lo - i - j - usize::from(i != j);
+                if sh <= c_w {
+                    quad_pairs.push((i, j, sh));
+                }
+            }
+        }
+    }
+
+    let tail_mask = (1u64 << tail) - 1;
+    let mut tbl_b_hi = vec![0u64; n_seg];
+    let mut tbl_b_lo = vec![0u64; n_seg];
+    let mut tbl_c = if is_quad { vec![0u64; n_seg] } else { Vec::new() };
+    let mut tbl_alo = vec![0u64; n_seg];
+    let mut tbl_ahi_lo = vec![0u64; n_seg];
+    let mut tbl_ahi_lsb = vec![0u64; n_seg];
+    let max_prod = (1u64 << b_lo) - 1;
+    let hi_msb = 1u64 << (h_len - 1);
+    for s in 0..n_seg {
+        let (a_s, b_s, c_s) = qrom_mac_seg_coeffs(p_hi, w, lo, seg_bits, c_w, is_quad, s, &quad_pairs);
+        let a_lo = a_s & max_prod;
+        let a_hi = a_s >> b_lo;
+        tbl_b_hi[s] = b_s >> tail;
+        tbl_b_lo[s] = b_s & tail_mask;
+        if is_quad { tbl_c[s] = c_s; }
+        tbl_alo[s] = a_lo;
+        tbl_ahi_lo[s] = a_hi - hi_msb;
+        tbl_ahi_lsb[s] = a_hi & 1;
+    }
+
+    let dpool = make_dirty(dirty, &[], &[&[en, c_bit], r_lo, rem, extra_clean]);
+    let qrom_smart = |e: &mut Emit, tgt: &[u16], tbl: &[u64], is_uncompute: bool| {
+        if !extra_clean.is_empty() || tgt.len() <= 1 {
+            gray_qrom_xor(e, en, r_top, tgt, tbl, c_bit, c_bit_guarded, extra_clean, &dpool);
+            return;
+        }
+        let l = tgt.len();
+        let mut slices: Vec<(usize, usize)> = Vec::new();
+        if l >= 5 {
+            let mid = l / 2;
+            slices.push((0, mid));
+            slices.push((mid, l - 2));
+            slices.push((l - 2, l - 1));
+            slices.push((l - 1, l));
+        } else if l >= 3 {
+            slices.push((0, l - 2));
+            slices.push((l - 2, l - 1));
+            slices.push((l - 1, l));
+        } else {
+            slices.push((0, 1));
+            slices.push((1, 2));
+        }
+        if is_uncompute {
+            slices.reverse();
+        }
+        for &(a, b_end) in &slices {
+            let sub_tgt = &tgt[a..b_end];
+            let mask = (1u64 << (b_end - a)) - 1;
+            let sub_tbl: Vec<u64> = tbl.iter().map(|&v| (v >> a) & mask).collect();
+            let free_hi = &tgt[b_end..];
+            if !free_hi.is_empty() {
+                gray_qrom_xor_ex(e, en, r_top, sub_tgt, &sub_tbl, c_bit, c_bit_guarded, free_hi, true, &dpool);
+            } else {
+                gray_qrom_xor(e, en, r_top, sub_tgt, &sub_tbl, c_bit, c_bit_guarded, &[], &dpool);
+            }
+        }
+    };
+    let qrom_sub = |e: &mut Emit, width: usize, tbl: &[u64], is_uncompute: bool| {
+        let free_hi = &rem_tmp[width..chunk];
+        if !free_hi.is_empty() && extra_clean.len() < seg_bits.saturating_sub(1) {
+            let mut pref = Vec::with_capacity(extra_clean.len() + free_hi.len());
+            pref.extend_from_slice(extra_clean);
+            pref.extend_from_slice(free_hi);
+            gray_qrom_xor_ex(e, en, r_top, &rem_tmp[..width], tbl, c_bit, c_bit_guarded, &pref, true, &dpool);
+        } else {
+            qrom_smart(e, &rem_tmp[..width], tbl, is_uncompute);
+        }
+    };
+    let mut rem_lo_top = Vec::with_capacity(b_lo + 1);
+    rem_lo_top.extend_from_slice(rem_lo);
+    rem_lo_top.push(rem_top);
+
+    let fwd_qrom_mac = |e: &mut Emit| {
+        // 0. Direct `A_lo[s]` load into `rem_lo` (`1` single call, `0` uncompute!) using `extra_clean + rem_tmp + rem_top`
+        //    (`chunk + 1 >= seg_bits - 1` ALWAYS for `w = 10..=23` -> `100%` FULL `EqPrefix` even with `extra_clean = []`!)
+        if extra_clean.len() >= seg_bits.saturating_sub(1) {
+            gray_qrom_xor(e, en, r_top, rem_lo, &tbl_alo, c_bit, c_bit_guarded, extra_clean, &dpool);
+        } else {
+            let mut pref0 = Vec::with_capacity(extra_clean.len() + chunk + 1);
+            pref0.extend_from_slice(extra_clean);
+            pref0.extend_from_slice(rem_tmp);
+            pref0.push(rem_top);
+            gray_qrom_xor_ex(e, en, r_top, rem_lo, &tbl_alo, c_bit, c_bit_guarded, &pref0, true, &dpool);
+        }
+
+        // 1. Load `B_hi[s]` (`chunk` bits) into `rem_tmp` (`rem_top` is STILL clean `0` when `en == 1`!),
+        //    SUBTRACT `B_hi * dx` from `rem_lo_top`, uncompute `B_hi[s]`:
+        if extra_clean.len() < seg_bits.saturating_sub(1) && !extra_clean.is_empty() {
+            let mut pref1 = Vec::with_capacity(extra_clean.len() + 1);
+            pref1.extend_from_slice(extra_clean);
+            pref1.push(rem_top);
+            gray_qrom_xor_ex(e, en, r_top, rem_tmp, &tbl_b_hi, c_bit, c_bit_guarded, &pref1, true, &dpool);
+        } else {
+            qrom_smart(e, rem_tmp, &tbl_b_hi, false);
+        }
+        for i in 0..lo {
+            let sh = lo - i;
+            if sh >= tail {
+                let src = &rem_tmp[sh - tail..chunk];
+                if src.len() == 1 {
+                    e.cdec_dirty(&[en, r_dx[i], src[0]], &rem_lo_top, &dpool);
+                } else if c_bit_guarded {
+                    e.csub_asym_guarded(en, &[en, r_dx[i]], src, &rem_lo_top, c_bit, &dpool);
+                } else {
+                    e.csub_asym(&[en, r_dx[i]], src, &rem_lo_top, c_bit, &dpool);
+                }
+                if sh - 1 >= tail {
+                    e.cdec_dirty(&[en, r_dx[i], rem_tmp[sh - 1 - tail]], &rem_lo_top, &dpool);
+                }
+            } else {
+                let shift_l = tail - sh;
+                let dst = &rem_lo_top[shift_l..b_lo + 1];
+                if c_bit_guarded {
+                    e.csub_asym_guarded(en, &[en, r_dx[i]], rem_tmp, dst, c_bit, &dpool);
+                } else {
+                    e.csub_asym(&[en, r_dx[i]], rem_tmp, dst, c_bit, &dpool);
+                }
+            }
+        }
+        qrom_smart(e, rem_tmp, &tbl_b_hi, true);
+
+        // 2. Load `B_lo[s]` (`tail` bits) into `rem_tmp[..tail]`, SUBTRACT `B_lo * dx` from `rem_lo_top`, uncompute `B_lo[s]`:
+        qrom_sub(e, tail, &tbl_b_lo, false);
+        for i in 0..lo {
+            let sh = lo - i;
+            if sh < tail {
+                let src = &rem_tmp[sh..tail];
+                if src.len() == 1 {
+                    e.cdec_dirty(&[en, r_dx[i], src[0]], &rem_lo_top, &dpool);
+                } else if c_bit_guarded {
+                    e.csub_asym_guarded(en, &[en, r_dx[i]], src, &rem_lo_top, c_bit, &dpool);
+                } else {
+                    e.csub_asym(&[en, r_dx[i]], src, &rem_lo_top, c_bit, &dpool);
+                }
+            }
+            if sh - 1 < tail {
+                e.cdec_dirty(&[en, r_dx[i], rem_tmp[sh - 1]], &rem_lo_top, &dpool);
+            }
+        }
+        qrom_sub(e, tail, &tbl_b_lo, true);
+
+        // 3. Quadratic term (`w >= 15`): load `C[s]` (`c_w <= chunk` bits) into `rem_tmp[..c_w]`,
+        //    ADD `C * dx^2` into `rem_lo_top`, uncompute `C[s]`:
+        if is_quad {
+            qrom_sub(e, c_w, &tbl_c, false);
+            for &(i, j, sh) in &quad_pairs {
+                let c_ij: Vec<u16> = if i == j { vec![en, r_dx[i]] } else { vec![en, r_dx[i], r_dx[j]] };
+                if sh < c_w {
+                    let src = &rem_tmp[sh..c_w];
+                    if src.len() == 1 {
+                        let mut c1 = c_ij.clone();
+                        c1.push(src[0]);
+                        e.cinc_dirty(&c1, &rem_lo_top, &dpool);
+                    } else if c_bit_guarded {
+                        e.cadd_asym_guarded(en, &c_ij, src, &rem_lo_top, c_bit, &dpool);
+                    } else {
+                        e.cadd_asym(&c_ij, src, &rem_lo_top, c_bit, &dpool);
+                    }
+                }
+                if sh >= 1 && sh - 1 < c_w {
+                    let mut cr = c_ij;
+                    cr.push(rem_tmp[sh - 1]);
+                    e.cinc_dirty(&cr, &rem_lo_top, &dpool);
+                }
+            }
+            qrom_sub(e, c_w, &tbl_c, true);
+        }
+
+        // 4-5. Now `rem_lo = (A_lo - net) mod 2^{b_lo}` and `rem_top = borrow = [A_lo < net]`!
+        //      Load `A_hi_lo[s]` into `rem_hi_lo`, decrement by `rem_top`, clear `rem_top` via
+        //      1-bit parity `(A_hi & 1) ^ rem_hi_lo[0] == borrow`, then set MSB `rem_top = 1`!
+        qrom_smart(e, rem_hi_lo, &tbl_ahi_lo, false);
+        e.cdec_dirty(&[en, rem_top], rem_hi_lo, &dpool);
+        e.ccx(en, rem_hi_lo[0], rem_top);
+        gray_qrom_xor(e, en, r_top, &[rem_top], &tbl_ahi_lsb, c_bit, c_bit_guarded, extra_clean, &dpool);
+        e.cx(en, rem_top);
+    };
+    if !inv {
+        fwd_qrom_mac(e);
+    } else {
+        e.reverse(fwd_qrom_mac);
+    }
+    let _ = p;
+}
+
+/// Core exact `q_hat` calculator (`w = d + 4`, `0` `b_sub`, `0` `R_div` when tight):
+/// When `en_d == 1`: computes `q_hat` (`d + 2` bits, guaranteed `q_hat in {q_1, q_1 + 1}`, `>= 1`) into `q_reg`!
+/// Restores `rem` (`w = d + 4` bits) to `0^w` before returning!
+/// When `en_d == 0`: exact IDENTITY on ALL qubits (even if `c_bit` or `q_reg[d + 1]` are leased dirty!).
+/// Note: NEVER reads `T_reg[j - 1]` or `r_reg[m - 1]` (treats both MSBs as known `1` when `en_d == 1`)!
+fn compute_q_hat_d_exact(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d: usize,
+    en_d: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],
+    c_bit: u16,
+    c_bit_guarded: bool,
+    extra_clean: &[u16],
+    dirty: &[u16],
+) {
+    let m = p.n - k;
+    let j = k - d;
+    let w = d + 4;
+    assert_eq!(q_reg.len(), d + 2);
+    assert_eq!(rem.len(), w);
+    let sr = m.saturating_sub(w);
+    let st = j.saturating_sub(w);
+    let _lr = m - sr;
+    let lt = j - st;
+    let sh_q = lt.saturating_sub(3);
+    let p_hi = p.p_shr_u128(sr + st + sh_q);
+
+    let r_lo = &r_reg[sr..m - 1];       // `lr - 1` bits (MSB `r_reg[m - 1] == 1`)
+    let t_lo = &t_big[st..j - 1];       // `lt - 1` bits (MSB `t_big[j - 1] == 1`)
+    let t_hi = &t_small[st..j];         // `lt` bits
+    let t_top = &t_hi[sh_q..lt];        // `lt - sh_q` bits (`<= 3` bits!)
+    let dpool = make_dirty(dirty, extra_clean, &[&[en_d, c_bit], r_lo, t_lo, t_hi, q_reg, rem]);
+
+    // 1. Load `Q_hi` into `rem` (`0^w -> Q_hi`)
+    emit_q_hi_into_rem(e, p, en_d, r_lo, rem, p_hi, c_bit, c_bit_guarded, extra_clean, &dpool, false);
+
+    // 2. Subtract `t_top = t_hi >> sh_q` from `rem` (0-ancilla if `t_top.len() <= w` using zero-ancilla sub!):
+    let sub_t_top = |e: &mut Emit| {
+        if !t_top.is_empty() {
+            let ltt = t_top.len();
+            if ltt == w {
+                e.csub_mod(&[en_d], t_top, rem, &dpool);
+            } else {
+                // Use `c_bit` (`0` when `en_d == 1`, guarded if `c_bit_guarded`) for `csub_asym`!
+                if c_bit_guarded {
+                    e.csub_asym_guarded(en_d, &[en_d], t_top, rem, c_bit, &dpool);
+                } else {
+                    e.csub_asym(&[en_d], t_top, rem, c_bit, &dpool);
+                }
+            }
+        }
+    };
+    sub_t_top(e);
+
+    // 3. Forward restoring division of `Q_up - t_hi` by `T_hi` (`d + 2` steps: `s = d + 1` down to `0`)!
+    //    Sets `q_reg[s]` and reduces `rem` to `rem_final = (Q_up - t_hi) % T_hi`!
+    let ab_opt = extra_clean.first().copied();
+    let dpool_s = if let Some(ab) = ab_opt {
+        make_dirty(dirty, &extra_clean[1..], &[&[en_d, c_bit, ab], r_lo, t_lo, t_hi, q_reg, rem])
+    } else {
+        dpool.clone()
+    };
+    let sub_nd = |e: &mut Emit, qbit: u16, win: &[u16]| {
+        if let Some(ab) = ab_opt {
+            e.ccx(en_d, qbit, ab);
+            e.csub_norm_div(&[ab], t_lo, win, &dpool_s);
+            e.ccx(en_d, qbit, ab);
+        } else {
+            e.csub_norm_div(&[en_d, qbit], t_lo, win, &dpool_s);
+        }
+    };
+    let add_nd = |e: &mut Emit, qbit: u16, win: &[u16]| {
+        if let Some(ab) = ab_opt {
+            e.ccx(en_d, qbit, ab);
+            e.cadd_norm_div(&[ab], t_lo, win, &dpool_s);
+            e.ccx(en_d, qbit, ab);
+        } else {
+            e.cadd_norm_div(&[en_d, qbit], t_lo, win, &dpool_s);
+        }
+    };
+    for s in (0..d + 2).rev() {
+        if s >= sh_q {
+            let off = s - sh_q;
+            let hi = (off + lt + 1).min(w);
+            let win = &rem[off..hi];
+            e.cge_norm_div(&[en_d], win, t_lo, q_reg[s], &dpool_s);
+            sub_nd(e, q_reg[s], win);
+        } else {
+            if lt < w {
+                e.crot_left(&[en_d], &rem[..lt + 1], 1, &dpool_s);
+                e.x(t_hi[s]);
+                e.ccx(en_d, t_hi[s], rem[0]);
+                e.x(t_hi[s]);
+                let win = &rem[..lt + 1];
+                e.cge_norm_div(&[en_d], win, t_lo, q_reg[s], &dpool_s);
+                sub_nd(e, q_reg[s], win);
+            } else {
+                e.cswap(&[en_d], rem[w - 1], c_bit, &dpool_s);
+                e.crot_left(&[en_d], rem, 1, &dpool_s);
+                e.x(t_hi[s]);
+                e.ccx(en_d, t_hi[s], rem[0]);
+                e.x(t_hi[s]);
+                let mut win = Vec::with_capacity(w + 1);
+                win.extend_from_slice(rem);
+                win.push(c_bit);
+                e.cge_norm_div(&[en_d], &win, t_lo, q_reg[s], &dpool_s);
+                sub_nd(e, q_reg[s], &win);
+            }
+        }
+    }
+
+    // 4. Reverse Step 3 WITHOUT touching `q_reg` (`rem_final -> Q_hi - t_top`), add `t_top`, uncompute `Q_hi`!
+    for s in 0..d + 2 {
+        if s >= sh_q {
+            let off = s - sh_q;
+            let hi = (off + lt + 1).min(w);
+            let win = &rem[off..hi];
+            add_nd(e, q_reg[s], win);
+        } else if lt < w {
+            let win = &rem[..lt + 1];
+            add_nd(e, q_reg[s], win);
+            e.x(t_hi[s]);
+            e.ccx(en_d, t_hi[s], rem[0]);
+            e.x(t_hi[s]);
+            e.crot_right(&[en_d], &rem[..lt + 1], 1, &dpool_s);
+        } else {
+            let mut win = Vec::with_capacity(w + 1);
+            win.extend_from_slice(rem);
+            win.push(c_bit);
+            add_nd(e, q_reg[s], &win);
+            e.x(t_hi[s]);
+            e.ccx(en_d, t_hi[s], rem[0]);
+            e.x(t_hi[s]);
+            e.crot_right(&[en_d], rem, 1, &dpool_s);
+            e.cswap(&[en_d], rem[w - 1], c_bit, &dpool_s);
+        }
+    }
+    e.reverse(sub_t_top);
+    emit_q_hi_into_rem(e, p, en_d, r_lo, rem, p_hi, c_bit, c_bit_guarded, extra_clean, &dpool, true);
+}
+
+/// Exact `W2` quotient-difference check (`diff ^= en_d & [q_hat == q_1 + 1]`):
+/// Given `q_reg` ALREADY holding `q_1` (`d + 2` bits), runs `Q_hi - t_top` shift-and-subtract driven by `q_1`,
+/// tests `[rem >= T_hi]` into `out_diff`, and cleanly reverses `rem` back to `0^w`!
+/// Uses ONLY `rem` (`w = d + 4` bits) + `c_bit` (`1` bit) — ZERO modification to `q_reg`!
+fn check_q_hat_gt_q1_d_exact(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d: usize,
+    en_d: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],
+    out_diff: u16,
+    c_bit: u16,
+    c_bit_guarded: bool,
+    extra_clean: &[u16],
+    dirty: &[u16],
+) {
+    let m = p.n - k;
+    let j = k - d;
+    let w = d + 4;
+    let sr = m.saturating_sub(w);
+    let st = j.saturating_sub(w);
+    let lt = j - st;
+    let sh_q = lt.saturating_sub(3);
+    let p_hi = p.p_shr_u128(sr + st + sh_q);
+
+    let r_lo = &r_reg[sr..m - 1];
+    let t_lo = &t_big[st..j - 1];
+    let t_hi = &t_small[st..j];
+    let t_top = &t_hi[sh_q..lt];
+    let dpool = make_dirty(dirty, extra_clean, &[&[en_d, c_bit, out_diff], r_lo, t_lo, t_hi, q_reg, rem]);
+
+    // Forward: compute `rem = (Q_up - t_hi) - q_1 * T_hi` (guaranteed in `[0, 2 * T_hi)`)!
+    // NOTE: Because `q_1` can be `q_hat - 1`, at step `s = 0` `rem` can be `>= T_hi` (`< 2 * T_hi`),
+    // so when `lt == w`, `c_bit` holds bit `w` of `rem` (`< 2^{w + 1}`) at the END of step `s = 0`!
+    // Wait: during steps `s > 0`, could `rem` reach `2 * T_hi` if `q_1` differed at bit `s`?
+    // YES! Example: `q_hat = 8 (1000)`, `q_1 = 7 (0111)`: at `s = 3`, `q_1[3] = 0`, so `rem >= T_hi`!
+    // At `s = 2`, `rem = 2*rem - T_hi >= T_hi`, ..., up to `s = 0` where `rem < 2 * T_hi`!
+    // Check bound: at every step `s`, `Q_up - t_hi < (q_hat + 1)*T_hi <= (q_1 + 2)*T_hi`, so the remaining
+    // unsubtracted quotient at step `s` is at most `(q_1 mod 2^s) + 1 <= 2^s` ->
+    // `rem_after_s < (2^s + 1)/2^s * T_hi <= 2 * T_hi` ALWAYS (and BEFORE step `s` shift: `< 2 * T_hi`,
+    // AFTER shift by 1: `< 4 * T_hi`?! WAIT: at `s = 2` if `q_1[3]=0, q_hat[3]=1`, BEFORE shift `rem_3 < 2*T_hi`,
+    // AFTER shift `2*rem_3 < 4*T_hi`, AFTER subtracting `q_1[2]=1 * T_hi`: `< 3*T_hi` — STILL `< 2*T_hi` because
+    // `rem_after_s = (Q_up - t_hi) >> s - (q_1 >> s) * T_hi < ((q_hat + 1) >> s - (q_1 >> s)) * T_hi`!
+    // Since `q_hat <= q_1 + 1`, `(q_hat + 1) - q_1 <= 2`, so at `s >= 1`:
+    // `(q_hat + 1)/2^s - floor(q_1 / 2^s) = (q_1 + 2)/2^s - floor(q_1 / 2^s) = (q_1 mod 2^s + 2) / 2^s <= (2^s + 1)/2^s <= 1.5` (for `s >= 2`) or `<= 2.0` (for `s = 1`, strictly `< 2` because `q_1 mod 2 <= 1` -> `(1 + 2)/2 = 1.5`? No, wait: `q_1 = 7, q_hat = 8`: at `s = 3`, `(Q_up - t_hi) / 8 < 9/8 * T_hi`, `q_1 >> 3 = 0`, so `rem_3 < 9/8 * T_hi < 2 * T_hi`! At `s = 2`, `(Q_up - t_hi)/4 < 9/4 * T_hi`, `q_1 >> 2 = 1`, so `rem_2 < 5/4 * T_hi < 2 * T_hi`! At `s = 1`, `rem_1 < 3/2 * T_hi < 2 * T_hi`! At `s = 0`, `rem_0 < 2 * T_hi`!!).
+    // THEREFORE AFTER EVERY SINGLE STEP `s`, `rem_after_s < 2 * T_hi` STRICTLY, AND BEFORE SUBTRACTING `q_1[s]*T_hi`:
+    // - If `q_1[s] == 0`: `rem_before_s == rem_after_s < 2 * T_hi`!
+    // - If `q_1[s] == 1`: `rem_before_s = rem_after_s + T_hi < 3 * T_hi`!
+    // So when `lt == w`, `rem_before_s` could briefly reach `3 * T_hi < 3 * 2^w` (`w + 2` bits) if `q_1` lags `q_hat`!
+    // EVEN SIMPLER (ZERO OVERFLOW EVER!): just use `compute_q_hat_d_exact`? Wait: `q_reg` holds `q_1` (`d + 2` bits),
+    // so we CAN'T run `compute_q_hat_d_exact` into `q_reg`... UNLESS we XOR `q_hat` into `q_reg` bit-by-bit!
+    // WAIT A SECOND!! CHECK `rem` WITH `q_hat` COMPUTED ON-THE-FLY USING `1` SINGLE BIT `q_cur`!
+    // If we compute `q_hat` bit-by-bit into `q_cur`, we STILL need `q_hat` to uncompute `rem` —
+    // AND WE *HAVE* `q_1` IN `q_reg` AND `diff` (`q_hat == q_1 + diff`)!
+    // Wait: check if `(rem_after_s)` EVER exceeds `2^w` (i.e. `>= 2^w`) during `check_q_hat_gt_q1`!
+    // For `s >= 1`, `rem_after_s < (1 + 2 / 2^s) * T_hi`:
+    //   - `s = 0`: `< 2 * T_hi < 2^{lt + 1}` (needs `1` top bit `top0`!)
+    //   - `s >= 1`, `q_1[s] == 1`: BEFORE sub, `< 3 * T_hi` -> wait: `rem_after_{s+1} < 1.5 * T_hi` for `s >= 1`,
+    //     so `2 * rem_after_{s+1} < 3 * T_hi` (needs `2` top bits `top0, top1` ONLY if `lt == w`!).
+    //   - Instead, LOOK HOW CLEAN THIS IS:
+    //     We ALREADY KNOW `q_hat == q_1` OR `q_hat == q_1 + 1`!
+    //     Check `(q_1 + 1)` vs `q_hat`!
+    //     Increment `q_reg` by `1` FIRST (`q_reg <- q_1 + 1`), THEN run the EXACT SAME `rem = (Q_up - t_hi) - (q_1 + 1) * T_hi`?
+    //     No, that can go negative by `-T_hi`!
+    //     Actually: in 2's complement mod `2^{w + 1}` (`[rem[0..w], top]`):
+    //     At step `s`: `rem_after_s` for `q_1 + 1` satisfies:
+    //     - If `q_hat == q_1 + 1`: `0 <= rem_after_s < T_hi < 2^w` ALWAYS (`top == 0` ALWAYS!!)!
+    //     - If `q_hat == q_1`: `-T_hi <= rem_after_s < 0` ALWAYS (in 2's complement `(w + 1)` bits, `top == 1` iff negative!!)!
+    //     - AND BEFORE subtracting `q_plus1[s] * T_hi`:
+    //       If `q_hat == q_1 + 1`: `0 <= rem_before_s < 2 * T_hi < 2^{w + 1}` (fits in `w + 1` bits!!)!
+    //       If `q_hat == q_1`: `-T_hi <= rem_before_s < T_hi` (`rem_before_s` lies in `[-T_hi, T_hi)` -> fits in `(w + 1)`-bit signed 2's complement WITHOUT EVER WRAPPING!!)!
+    // OH!! MY!! GOD!! CHECK THAT SIGNED RANGE!!
+    //   Let `q_p1 = q_1 + 1`.
+    //   - If `q_hat == q_1 + 1`: `0 <= (Q_up - t_hi) - q_p1 * T_hi < T_hi` => at EVERY step `s`, `0 <= rem_after_s < T_hi < 2^w`!
+    //   - If `q_hat == q_1`: `-T_hi <= (Q_up - t_hi) - q_p1 * T_hi < 0` => at EVERY step `s`, `-T_hi <= rem_after_s < T_hi`!
+    //   Wait: at `s = 3` when `q_hat = 7 (0111), q_p1 = 8 (1000)`:
+    //     `rem_after_3 = ((Q_up - t_hi) >> 3) - 1 * T_hi in [-T_hi / 8, 0)`!
+    //     `rem_after_2 = 2 * rem_after_3 - 0 * T_hi in [-T_hi / 4, 0)`!
+    //     `rem_after_1 = 2 * rem_after_2 - 0 * T_hi in [-T_hi / 2, 0)`!
+    //     `rem_after_0 = 2 * rem_after_1 - 0 * T_hi in [-T_hi, 0)`!
+    //   AT EVERY SINGLE STEP `s`, `rem_after_s` IS STRICTLY IN `(-T_hi, T_hi) subset (-2^w, 2^w)`!!
+    //   SO `(w + 1)`-BIT 2'S COMPLEMENT (`[rem[0..w], top]`) NEVER OVERFLOWS AT ANY STEP `s`!
+    //   AND AT THE END OF STEP `s = 0`:
+    //     `top == 0`  <===>  `rem_after_0 >= 0`  <===>  `q_hat == q_1 + 1` (`diff == 1`)!!
+    //     `top == 1`  <===>  `rem_after_0 < 0`   <===>  `q_hat == q_1`     (`diff == 0`)!!
+    //
+    // Wait: what if `q_1 == 2^{d + 2} - 1` so `q_1 + 1 == 2^{d + 2}` overflows `q_reg`?
+    // Impossible! Because `q_1 <= q_hat <= (2^{d + 2} - 1)` AND `q_1 + 1 <= q_hat` ONLY if `q_1 < 2^{d + 2} - 1`!
+    // Wait: what if `q_1 == 2^{d + 2} - 1` AND `q_hat == q_1` (so `q_p1` wraps `q_reg` to `0`)?
+    // Check: `q_true < 2^{d + 2}`, can `q_1 == 2^{d + 2} - 1`?
+    // `R < P / T < 2^{m + k} / 2^{k - d - 1} = 2^{m + d + 1}`, `r >= 2^{m - 1}` => `q_1 < 2^{d + 2}` (can be `2^{d + 2} - 1` ONLY if `R` is at max and `r = 2^{m - 1}` -> then `q_hat = q_1 = 2^{d + 2} - 1`, `q_1 + 1 = 2^{d + 2}` -> `diff = 0` ALWAYS when `q_1 == 2^{d + 2} - 1`!!).
+    // Handle `q_1 == all-ones` cleanly: guard with `not_max = !(q_reg == 1^{d+2})`? Even simpler:
+    // `cinc_dirty(&[en_d], q_reg)` wraps `all-ones -> 0`, so we just guard `diff` by `q_reg != 0` after increment (since `q_1 >= 1`, `q_1 + 1 == 0 mod 2^{d+2}` <=> `q_1 == 2^{d+2} - 1` <=> `diff == 0`!!)!
+    let mut win_full = Vec::with_capacity(w + 1);
+    win_full.extend_from_slice(rem);
+    win_full.push(c_bit); // bit `w` (sign bit of `(w + 1)`-bit 2's complement!)
+    let lt_win = (lt + 1).min(w + 1);
+
+    let step_fwd = |e: &mut Emit| {
+        // Increment `q_reg` (`q_1 -> q_1 + 1 mod 2^{d + 2}`):
+        e.cinc_dirty(&[en_d], q_reg, &dpool);
+        // Load `Q_hi` into `rem`, subtract `t_top`:
+        emit_q_hi_into_rem(e, p, en_d, r_lo, rem, p_hi, c_bit, c_bit_guarded, extra_clean, &dpool, false);
+        // Wait: `emit_q_hi_into_rem` uses `c_bit` temporarily and leaves `c_bit == 0` when `en_d == 1`!
+        if !t_top.is_empty() {
+            let ltt = t_top.len();
+            if ltt == w {
+                e.csub_mod(&[en_d], t_top, rem, &dpool);
+            } else if c_bit_guarded {
+                e.csub_asym_guarded(en_d, &[en_d], t_top, rem, c_bit, &dpool);
+            } else {
+                e.csub_asym(&[en_d], t_top, rem, c_bit, &dpool);
+            }
+        }
+        // Now shift-and-subtract `(q_1 + 1) * T_hi` in `(w + 1)`-bit signed 2's complement `win_full = [rem, c_bit]`!
+        let ab_opt = extra_clean.first().copied();
+        let dpool_s = if let Some(ab) = ab_opt {
+            make_dirty(dirty, &extra_clean[1..], &[&[en_d, c_bit, out_diff, ab], r_lo, t_lo, t_hi, q_reg, rem])
+        } else {
+            dpool.clone()
+        };
+        let sub_nd = |e: &mut Emit, qbit: u16, win: &[u16]| {
+            if let Some(ab) = ab_opt {
+                e.ccx(en_d, qbit, ab);
+                e.csub_norm_div(&[ab], t_lo, win, &dpool_s);
+                e.ccx(en_d, qbit, ab);
+            } else {
+                e.csub_norm_div(&[en_d, qbit], t_lo, win, &dpool_s);
+            }
+        };
+        let sign_pos = lt; // `<= w`!
+        let s_win = &win_full[..sign_pos + 1]; // `lt + 1` bits!
+        for s in (0..d + 2).rev() {
+            if s >= sh_q {
+                let off = s - sh_q;
+                let sub_slice = &win_full[off..off + lt + 1];
+                sub_nd(e, q_reg[s], sub_slice);
+            } else {
+                e.x(q_reg[s]);
+                e.mcx_dirty(&[en_d, q_reg[s], s_win[lt - 1]], s_win[lt], &dpool_s);
+                e.x(q_reg[s]);
+                e.crot_left(&[en_d], s_win, 1, &dpool_s);
+                e.x(t_hi[s]);
+                e.ccx(en_d, t_hi[s], s_win[0]);
+                e.x(t_hi[s]);
+                sub_nd(e, q_reg[s], s_win);
+            }
+        }
+        let _ = lt_win;
+    };
+
+    step_fwd(e);
+    // At end of `step_fwd`: `diff == 1` iff `en_d == 1 && (q_reg != 0) && (win_full[lt] == 0)`!
+    let sign_q = win_full[lt];
+    e.x(sign_q);
+    e.nonzero_test(&[en_d, sign_q], q_reg, out_diff, &dpool);
+    e.x(sign_q);
+    e.reverse(step_fwd);
+}
+
+/// Single-pass exact `(out_ehi, out_elo)` comparator for Band A `ExactSingle` where `q_want in {q_hat - 1, q_hat, q_hat + 1}`!
+/// Uses `(w + 3)`-bit signed `win_full = [rem (w bits), top[0..3]]` so `r_s in [-T_hi, 2 * T_hi)` never overflows or wraps!
+#[allow(clippy::too_many_arguments)]
+fn check_q_hat_vs_qwant_d_exact(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d: usize,
+    en_d: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],       // `w = d + 4` bits
+    top3: [u16; 3],    // `3` clean high bits (`win_full` has `w + 3` bits)
+    tmp_c: u16,        // `1` clean carry bit
+    out_ehi: u16,      // `q_want == q_hat + 1` (`rem < 0`)
+    out_elo: u16,      // `q_want == q_hat - 1` (`rem >= T_hi`)
+    extra_clean: &[u16],
+    dirty: &[u16],
+) {
+    let m = p.n - k;
+    let j = k - d;
+    let w = d + 4;
+    let sr = m.saturating_sub(w);
+    let st = j.saturating_sub(w);
+    let lt = j - st;
+    let sh_q = lt.saturating_sub(3);
+    let p_hi = p.p_shr_u128(sr + st + sh_q);
+
+    let r_lo = &r_reg[sr..m - 1];
+    let t_full = &t_big[st..j];
+    let t_lo = &t_big[st..j - 1];
+    let t_hi = &t_small[st..j];
+    let t_top = &t_hi[sh_q..lt];
+
+    let mut win_full = Vec::with_capacity(w + 3);
+    win_full.extend_from_slice(rem);
+    win_full.extend_from_slice(&top3);
+    let s_win = &win_full[..lt + 3];
+    let dpool = make_dirty(dirty, extra_clean, &[&[en_d, tmp_c, out_ehi, out_elo], r_lo, t_full, t_hi, q_reg, &win_full]);
+
+    let step_fwd = |e: &mut Emit| {
+        emit_q_hi_into_rem(e, p, en_d, r_lo, rem, p_hi, tmp_c, false, extra_clean, &dpool, false);
+        if !t_top.is_empty() {
+            e.csub_asym(&[en_d], t_top, &win_full, tmp_c, &dpool);
+        }
+        for s in (0..d + 2).rev() {
+            if s >= sh_q {
+                let off = s - sh_q;
+                e.csub_asym(&[en_d, q_reg[s]], t_full, &win_full[off..], tmp_c, &dpool);
+            } else {
+                e.ccx(en_d, s_win[lt + 1], s_win[lt + 2]);
+                e.crot_left(&[en_d], s_win, 1, &dpool);
+                e.x(t_hi[s]);
+                e.ccx(en_d, t_hi[s], s_win[0]);
+                e.x(t_hi[s]);
+                e.csub_asym(&[en_d, q_reg[s]], t_full, s_win, tmp_c, &dpool);
+            }
+        }
+    };
+
+    step_fwd(e);
+    e.ccx(en_d, s_win[lt + 2], out_ehi);
+    e.x(s_win[lt + 2]);
+    e.cge_norm_div(&[en_d, s_win[lt + 2]], &s_win[..lt + 1], t_lo, out_elo, &dpool);
+    e.x(s_win[lt + 2]);
+    e.reverse(step_fwd);
+}
+
+/// Level `k = 0` of `W1` (`0` `Hmr`, `100%` unitary):
+/// If `r[n - 1] == 1`: `r <- P - r`, `t[0] = 1`, `sig ^= 1`.
+pub fn emit_w1_level_0(e: &mut Emit, p: &WalkParams) {
+    let n = p.n;
+    let h0 = p.h_lanes[0];
+    let dpool = make_dirty(&p.p_lanes, &p.h_lanes[1..], &[&[h0, p.sig_lane], &p.r_lanes]);
+    e.cx(p.r_lanes[n - 1], h0);
+    for &q in &p.r_lanes { e.cx(h0, q); }
+    e.csub_const_naf(&[h0], &p.r_lanes, &p.cm1_naf, &dpool);
+    // Now `r_lanes[n - 1] == 0` ALWAYS! Set `t[0] = r_lanes[n - 1] = h0`, `sig ^= h0`, clear `h0`!
+    e.cx(h0, p.r_lanes[n - 1]);
+    e.cx(h0, p.sig_lane);
+    e.cx(p.r_lanes[n - 1], h0);
+}
+
+/// Level `k = 0` of `W2` (`0` `Hmr`, `100%` exact reverse of `emit_w1_level_0`!).
+pub fn emit_w2_level_0(e: &mut Emit, p: &WalkParams) {
+    e.reverse(|sub| emit_w1_level_0(sub, p));
+}
+
+/// Helper: exact `compute_T_hat` at level `k` (`1 <= k < v_lim`):
+/// Maps `(r [m], T [k], t [k], v_lanes[k] = 0, h_ov = 0) -> (r, T, T_hat[0..k+1], h_ov)`!
+/// When `correct_ov == true`: subtracts `T` from `t_ext` when `h_ov == 1` (leaving `h_ov == 1` and `t_ext = T_new < 2^{k+1}`).
+/// When `correct_ov == false`: leaves `[t_ext, h_ov] == t + q_hat * T` (100% reversible by `play_rev`!).
+fn emit_compute_t_hat_exact(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_cap: usize,
+    h_ov: u16,
+    correct_ov: bool,
+    h_work: &[u16],
+) {
+    let _ = (h_ov, h_work);
+    emit_compute_t_hat_exact_ex(e, p, k, d_cap, correct_ov, &p.v_lanes[k + 1..p.v_lim]);
+}
+
+fn emit_compute_t_hat_exact_ex(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_cap: usize,
+    correct_ov: bool,
+    extra_v: &[u16],
+) {
+    let m = p.n - k;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_small = p.t_reg(k);
+    let mut t_ext = t_small.clone();
+    t_ext.push(p.v_lanes[k]);
+    let h = p.h_lanes;
+    let ov_q = h[3];
+    let en_d = h[0];
+    let mut t_ext_ov = t_ext.clone();
+    t_ext_ov.push(ov_q);
+    let mut pool_w1: Vec<u16> = Vec::with_capacity(3 + extra_v.len());
+    pool_w1.push(h[1]);
+    pool_w1.push(h[2]);
+    pool_w1.push(h[4]);
+    pool_w1.extend_from_slice(extra_v);
+
+    for bkt in bucket_plan_band_c(p, k, d_cap, extra_v.len()) {
+        match bkt {
+            DBucket::QhiRange { d_lo, d_hi, w } => {
+                let span = d_hi - d_lo + 1;
+                let b_d = ceil_log2(span);
+                let j_hi = k - d_lo;
+                let dpool_en = make_dirty(&p.p_lanes, extra_v, &[&[en_d, r_reg[m - 1]], t_big]);
+                toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_d, &dpool_en);
+
+                let mut pos = 0usize;
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d_hi + 2);
+                q_reg.extend_from_slice(&t_big[j_hi..k]);
+                q_reg.extend_from_slice(&pool_w1[pos..pos + span + 1]);
+                pos += span + 1;
+
+                let scratch = &pool_w1[pos..];
+                let mut sp = 0usize;
+                let mut rem: Vec<u16> = Vec::with_capacity(w + 1);
+                rem.extend_from_slice(&t_small[j_hi..k]);
+                rem.push(p.v_lanes[k]);
+                let rem_more = (w + 1).saturating_sub(rem.len());
+                rem.extend_from_slice(&scratch[sp..sp + rem_more]);
+                sp += rem_more;
+                let d_reg = &scratch[sp..sp + b_d]; sp += b_d;
+                let in_d = scratch[sp]; sp += 1;
+                let c_bit = scratch[sp]; sp += 1;
+                // Cap `extra_q` to exact `W2 Step D` slack so `Q_hi` Path 2/3 choice matches bit-for-bit!
+                let rem_w2_more = (w + 2).saturating_sub(d_lo + 1);
+                let w2_d_slack = (2 + extra_v.len()).saturating_sub((span + 1) + rem_w2_more + b_d + 2);
+                let extra_q = &scratch[sp..sp + w2_d_slack.min(scratch.len() - sp)];
+
+                compute_q_hat_qhirange(
+                    e, p, k, d_lo, d_hi, w, en_d, r_reg, t_big, &t_small,
+                    &q_reg, &rem, d_reg, in_d, c_bit, extra_q, &p.p_lanes,
+                );
+
+                let ok_bit = pool_w1[pos];
+                let and_bit = pool_w1.get(pos + 1).copied();
+                let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+                let dpool_dm = make_dirty(
+                    &p.p_lanes,
+                    &pool_w1[(pos + 2).min(pool_w1.len())..],
+                    &[&[en_d, ok_bit, p.sig_lane], &ab_excl, &t_ext_ov, &t_big[..j_hi], &q_reg],
+                );
+                e.reverse(|sub| {
+                    sub.divmod_inplace_any_d(&[en_d], &t_ext_ov, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+                });
+
+                if correct_ov {
+                    let dpool_ov = make_dirty(&p.p_lanes, extra_v, &[&[en_d, ov_q, h[1], h[4]], &t_ext, &t_big[..j_hi]]);
+                    e.ccx(en_d, ov_q, h[1]);
+                    e.csub_asym(&[h[1]], &t_big[..j_hi], &t_ext, h[4], &dpool_ov);
+                    e.ccx(en_d, ov_q, h[1]);
+                }
+
+                toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_d, &dpool_en);
+            }
+            DBucket::ExactSingle { d } => {
+                let j = k - d;
+                // 1. Compute `en_d = r_reg[m - 1] & (t_big[j..k] == 0) & t_big[j - 1]`:
+                let toggle_en_d = |e: &mut Emit| {
+                    let dpool_e = make_dirty(&p.p_lanes, extra_v, &[&[en_d, r_reg[m - 1]], t_big]);
+                    e.xs(&t_big[j..k]);
+                    let mut cc = Vec::with_capacity(d + 2);
+                    cc.push(r_reg[m - 1]);
+                    cc.push(t_big[j - 1]);
+                    cc.extend_from_slice(&t_big[j..k]);
+                    e.mcx_dirty(&cc, en_d, &dpool_e);
+                    e.xs(&t_big[j..k]);
+                };
+                toggle_en_d(e);
+
+                let lease_r = extra_v.is_empty();
+                let lease_t = extra_v.len() < 2;
+
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d + 2);
+                q_reg.extend_from_slice(&t_big[j..k]);
+                q_reg.push(h[1]);
+                if lease_r {
+                    e.cx(en_d, r_reg[m - 1]);
+                    q_reg.push(r_reg[m - 1]);
+                } else {
+                    q_reg.push(h[2]);
+                }
+
+                let mut rem: Vec<u16> = Vec::with_capacity(d + 4);
+                rem.extend_from_slice(&t_small[j..k]);
+                rem.push(p.v_lanes[k]);
+                let (c_bit, extra_q): (u16, &[u16]) = if lease_r {
+                    rem.push(h[2]);
+                    rem.push(h[3]);
+                    rem.push(h[4]);
+                    e.cx(en_d, t_big[j - 1]);
+                    (t_big[j - 1], &[])
+                } else if lease_t {
+                    rem.push(h[3]);
+                    rem.push(h[4]);
+                    rem.push(extra_v[0]);
+                    e.cx(en_d, t_big[j - 1]);
+                    (t_big[j - 1], &[])
+                } else {
+                    rem.push(h[3]);
+                    rem.push(h[4]);
+                    rem.push(extra_v[0]);
+                    (extra_v[1], &extra_v[2..])
+                };
+
+                compute_q_hat_d_exact(
+                    e, p, k, d, en_d, r_reg, t_big, &t_small, &q_reg, &rem,
+                    c_bit, lease_t, extra_q, &p.p_lanes,
+                );
+
+                if lease_t {
+                    e.cx(en_d, t_big[j - 1]);
+                }
+                let q_final: Vec<u16> = if lease_r {
+                    let dpool_s = make_dirty(&p.p_lanes, &[], &[&[en_d, h[2], r_reg[m - 1]]]);
+                    e.cswap(&[en_d], r_reg[m - 1], h[2], &dpool_s);
+                    e.cx(en_d, r_reg[m - 1]);
+                    let mut qf = Vec::with_capacity(d + 2);
+                    qf.extend_from_slice(&t_big[j..k]);
+                    qf.push(h[1]);
+                    qf.push(h[2]);
+                    qf
+                } else {
+                    q_reg
+                };
+
+                let dpool_dm = make_dirty(&p.p_lanes, extra_v, &[&[en_d, h[4], p.sig_lane], &t_ext_ov, t_big, &q_final]);
+                if j == 1 {
+                    e.mcx_dirty(&[en_d, p.sig_lane], t_ext_ov[0], &dpool_dm);
+                    for i in 0..q_final.len() {
+                        e.cswap(&[en_d], q_final[i], t_ext_ov[i], &dpool_dm);
+                    }
+                    e.cinc_dirty(&[en_d, p.sig_lane], &t_ext_ov, &dpool_dm);
+                } else {
+                    e.reverse(|sub| {
+                        sub.divmod_inplace_norm(&[en_d], &t_ext_ov, &t_big[..j - 1], &q_final, Some(h[4]), &dpool_dm);
+                    });
+                }
+
+                if correct_ov {
+                    let dpool_ov = make_dirty(&p.p_lanes, extra_v, &[&[en_d, ov_q, h[1], h[4]], &t_ext, &t_big[..j]]);
+                    e.ccx(en_d, ov_q, h[1]);
+                    e.csub_asym(&[h[1]], &t_big[..j], &t_ext, h[4], &dpool_ov);
+                    e.ccx(en_d, ov_q, h[1]);
+                }
+
+                toggle_en_d(e);
+            }
+            DBucket::Range { .. } => unreachable!("bucket_plan_band_c never emits Range"),
+        }
+    }
+}
+
+/// Exact `W1` level `k` (`1 <= k < v_lim`, Band C — 100% exact when `ctz_cap = d_cap = usize::MAX`!).
+pub fn emit_w1_level_exact(e: &mut Emit, p: &WalkParams, k: usize, cfg: WalkConfig) {
+    let m = p.n - k;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_small = p.t_reg(k);
+    let mut t_ext = t_small.clone();
+    t_ext.push(p.v_lanes[k]);
+    let extra_v = &p.v_lanes[k + 1..p.v_lim];
+    let h = p.h_lanes;
+    let ctz_k = cfg.ctz_for(p, k);
+
+    // 1. Compute `T_hat` into `t_ext` (`< 2^{k + 1}`, with `ov_t` corrected and left in `h[3]`), then `Hmr(h[3], b_ov)`!
+    let d_cap_k = cfg.d_cap_c_for(p, k);
+    emit_compute_t_hat_exact(e, p, k, d_cap_k, h[3], true, &h);
+    e.hmr(h[3], p.b_ov(k));
+
+    // 2. Copy `fire1 = r[m - 1]` into `h[0]`!
+    let h_f1 = h[0];
+    let h_sb = h[1];
+    e.cx(r_reg[m - 1], h_f1);
+
+    // 3. `case123 #1`: `x = [r_reg, h_sb]` (`m + 1` bits, `sign_cleanup = true`) -> `r_hat`, `h_sb == s_bit`!
+    let mut x_ext = r_reg.to_vec();
+    x_ext.push(h_sb);
+    let mut fc_c1: Vec<u16> = vec![h[2], h[3], h[4]];
+    fc_c1.extend_from_slice(extra_v);
+    let dpool_c1 = make_dirty(&p.p_lanes, &[], &[&[h_f1, p.sig_lane], &x_ext, t_big, &t_ext, &fc_c1]);
+    case123_replace_ex_cap(e, p, &[h_f1], &x_ext, t_big, &t_ext, &fc_c1, &dpool_c1, true, None, ctz_k);
+
+    // 4. `s_bit` correction (controlled on `h_sb`): ALWAYS 1-call fused via `r_new = (P - T_new * r_neg) / T_hat`!
+    //    Since `h_sb == 1 => h_f1 == 1`, lend `!h_f1` as `v_reg[last]` whenever `can_lend_vlast` holds!
+    {
+        let h_tn_msb = h[2];
+        let mut fc_sb: Vec<u16> = fc_c1[1..].to_vec();
+        let eff_ctz = (k + 1).min(ctz_k);
+        let lend_hf1 = can_lend_vlast(fc_sb.len() + 1, eff_ctz);
+        if lend_hf1 {
+            fc_sb.push(h_f1);
+        }
+        let mut t_big_ext = t_big.to_vec();
+        t_big_ext.push(h_tn_msb);
+        let dpool_sb = make_dirty(&p.p_lanes, &[], &[&[h_f1, h_sb, p.sig_lane], r_reg, &t_big_ext, &t_ext, &fc_sb]);
+        e.cneg_mod(&[h_sb], r_reg, &dpool_sb);
+        // `t_big_ext <- T_hat - T_old = T_new` (`k + 1` bits):
+        e.cneg_mod(&[h_sb], &t_big_ext, &dpool_sb);
+        e.cadd_mod(&[h_sb], &t_ext, &t_big_ext, &dpool_sb);
+        if lend_hf1 { e.x(h_f1); }
+        // ONE `case123`: `r_neg -> r_new = (P - T_new * r_neg) / T_hat` (`A = t_ext = T_hat, B = t_big_ext = T_new`):
+        case123_replace_ex_cap(e, p, &[h_sb], r_reg, &t_ext, &t_big_ext, &fc_sb, &dpool_sb, false, None, ctz_k);
+        if lend_hf1 { e.x(h_f1); }
+        // Swap `(t_big_ext, t_ext)` -> `t_ext = T_new`, `t_big_ext = T_hat`, then `t_big_ext -= t_ext = T_old` (`h[2] -> 0`)!
+        for j in 0..k + 1 {
+            e.cswap(&[h_sb], t_big_ext[j], t_ext[j], &dpool_sb);
+        }
+        e.csub_mod(&[h_sb], &t_ext, &t_big_ext, &dpool_sb);
+    }
+    e.hmr(h_sb, p.b_sbit(k));
+
+    // 5. Swap `(T[0..k], t[0..k])` controlled on `h_f1` and flip `sig`:
+    //    Now `v_lanes[0..k + 1] == T_new`, `t_small[0..k] == t_new (= T_old)`!
+    let dpool_sw = make_dirty(&p.p_lanes, extra_v, &[&[h_f1, h[1], h[2], p.sig_lane], t_big, &t_small]);
+    for j in 0..k {
+        e.cswap(&[h_f1], t_big[j], t_small[j], &dpool_sw);
+    }
+    e.cx(h_f1, p.sig_lane);
+
+    // 6. `fire2 = h_f1 & r[m - 1]` -> `Hmr(h_f1, b_fire1[k])` FIRST (frees `h[0]` for `T_2[k]`!!):
+    let h_f2 = h[1];
+    e.ccx(h_f1, r_reg[m - 1], h_f2);
+    e.hmr(h_f1, p.b_fire1(k));
+
+    let h_t2_msb = h[0];
+    let t_new = &p.v_lanes[..k + 1];
+    let mut t2_ext = t_small.clone();
+    t2_ext.push(h_t2_msb);
+    let dpool_f2 = make_dirty(&p.p_lanes, &[], &[&[h_f2, p.sig_lane], r_reg, t_new, &t2_ext, &fc_c1]);
+    // `t2_ext = t_new + T_new` (`k + 1` bits, guaranteed `< 2^{k + 1}`!)
+    e.cadd_mod(&[h_f2], t_new, &t2_ext, &dpool_f2);
+    // `case123 #3`: `r_new -> r_2` (`m` bits; `r_reg[m - 1]` becomes `0`!)
+    case123_replace_ex_cap(e, p, &[h_f2], r_reg, t_new, &t2_ext, &fc_c1, &dpool_f2, false, None, ctz_k);
+    // Swap `(t_new, t2_ext)` -> `v_lanes[0..k+1] = T_2`, `t_small = T_new[0..k]`, `h_t2_msb = T_new[k]`!
+    for j in 0..k + 1 {
+        e.cswap(&[h_f2], t_new[j], t2_ext[j], &dpool_f2);
+    }
+    // Move `T_new[k]` from `h_t2_msb` into `r_reg[m - 1]` (`= t_next[k]`, currently `0`!), clearing `h_t2_msb`!
+    e.cswap(&[h_f2], h_t2_msb, r_reg[m - 1], &dpool_f2);
+    e.cx(h_f2, p.sig_lane);
+    e.hmr(h_f2, p.b_fire2(k));
+}
+
+/// Exact `W2` level `k` (`1 <= k < v_lim`, Step A + Step B + Step C + exact `diff` clearing):
+/// Restores `(r_next, T_next, t_next, sig_next) -> (r_old, T_old, t_old, sig_old)` AND repays + clears
+/// ALL 4 `W1` bits `(b_fire2[k], b_fire1[k], b_ov[k], b_sbit[k])`!
+pub fn emit_w2_level_exact(e: &mut Emit, p: &WalkParams, k: usize, cfg: WalkConfig) {
+    emit_w2_level_exact_marked(e, p, k, cfg, None);
+}
+
+pub fn emit_w2_level_exact_marked(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    cfg: WalkConfig,
+    mut marks: Option<&mut Vec<(&'static str, usize)>>,
+) {
+    macro_rules! mark {
+        ($name:expr) => {
+            if let Some(m) = marks.as_deref_mut() {
+                m.push(($name, e.ops_count()));
+            }
+        };
+    }
+    let m = p.n - k;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_new = &p.v_lanes[..k + 1];
+    let t_small = p.t_reg(k);
+    let extra_v = &p.v_lanes[k + 1..p.v_lim];
+    let h = p.h_lanes;
+    let ctz_k = cfg.ctz_for(p, k);
+
+    // Entry state: `r_reg[0..m-1]` = `rc < 2^{m - 1}`, `r_reg[m - 1]` = `tc[k]`,
+    // `t_new = v_lanes[0..k + 1]` = `Tc`, `t_small = r_lanes[m..n]` (rev) = `tc[0..k]`.
+    // Move `tc[k]` out of `r_reg[m - 1]` into `h_tck = h[0]` so `r_reg[0..m]` holds `rc` (`r_reg[m - 1] == 0`)!
+    let h_tck = h[0];
+    let dpool_top = make_dirty(&p.p_lanes, extra_v, &[&h, r_reg, t_new, &t_small, &[p.sig_lane]]);
+    e.cswap(&[], r_reg[m - 1], h_tck, &dpool_top);
+    let mut tc_full = t_small.clone();
+    tc_full.push(h_tck);
+
+    // ---------------------------------------------------------------------------------------------
+    // STEPS A + B + C:
+    //   - `k = 104..=106` (N=256 fast): `G2 (wb=ex-1)` + `G1 (wb=ex-2)` + 1x `case123(h_f1, Some(h_f2))` + `F_wide (wb=ex)`!
+    //   - `k = 107..=111` (N=256 fast): `G2 (wb=ex-1)` + `Step B (1x case123)` + `G1 (wb=ex)` + `Call 4 (1x case123, 0 Call 5!)`!
+    //   - `k >= 112` or exact: exact `Step A` (w/ `h[1]` free in fwd!) + `Step B` + `Step C` (`Call 4 + Call 5`).
+    // ---------------------------------------------------------------------------------------------
+    let use_w2_abc_1call = false;
+    let use_w2_abc_2call = p.n == 256 && cfg.k_fast_w2 >= 103 && k >= 104 && k <= 105;
+
+    if use_w2_abc_1call {
+        let ex = extra_v.len();
+        let h_f1 = h[1];
+        let h_f2 = h[2];
+        let h_cand = h[3];
+        let tmp_c = h[4];
+
+        // Exact Bezout bypass (credited to a collaborating lab): `tc[k] == 1 => fire2 == 1` unconditionally!
+        // Restricts `h_cand` to `Tc[k] & !tc[k] & [2*tc > Tc]`, skipping `G2` MAC whenever `tc[k] == 1`.
+        e.cx(tc_full[k], h_f2);
+        // G2 (`wb = ex - 1`, `acc = [h[1], extra_v..]`):
+        let toggle_cand_f2 = |e: &mut Emit| {
+            let dpool_cf = make_dirty(&p.p_lanes, extra_v, &[&[h_cand, p.sig_lane], t_new, &tc_full]);
+            e.x(tc_full[k]);
+            e.clt(&[t_new[k], tc_full[k], tc_full[k - 1]], &t_new[1..k], &tc_full[..k - 1], h_cand, &dpool_cf);
+            e.x(tc_full[k]);
+        };
+        toggle_cand_f2(e);
+        {
+            let wb = ex - 1;
+            let mut acc: Vec<u16> = Vec::with_capacity(wb + 2);
+            acc.push(h[1]);
+            acc.extend_from_slice(extra_v);
+            let dpool_all = make_dirty(&p.p_lanes, &[], &[&h, &[p.sig_lane], r_reg, t_new, &tc_full, &acc]);
+            let g_mac = 10usize;
+            let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc.len());
+            acc_full.extend_from_slice(&dpool_all[..g_mac]);
+            acc_full.extend_from_slice(&acc);
+            let dpool_mac = &dpool_all[g_mac..];
+            let sh_bit = p.n - wb - g_mac;
+            let p_hi = p.p_shr_u128(sh_bit) as u64;
+            let tc_net_left = m as isize - sh_bit as isize;
+            let bias_mac = ((wb + g_mac).min(k + 1) / 4) as u64;
+            let g2_fwd = |e: &mut Emit| {
+                e.cneg_mod(&[h_cand], &tc_full, dpool_mac);
+                e.cadd_mod(&[h_cand], t_new, &tc_full, dpool_mac);
+                emit_add_shifted_hi(e, &[h_cand], t_new, &acc_full, tc_net_left, false, tmp_c, dpool_mac);
+                let _ = emit_mac_prod_hi(e, &[h_cand], r_reg, &tc_full, &acc_full, sh_bit, true, tmp_c, dpool_mac);
+                e.csub_const_u64(&[h_cand], &acc_full, p_hi + bias_mac + 512, dpool_mac);
+            };
+            g2_fwd(e);
+            e.x(acc[wb + 1]);
+            e.ccx(h_cand, acc[wb + 1], h_f2);
+            e.x(acc[wb + 1]);
+            e.reverse(g2_fwd);
+        }
+        toggle_cand_f2(e);
+        mark!("StepA");
+
+        // G1 (`wb = ex - 2`, `acc = extra_v`, `en_try1 = h[3] = !h_f2 & (t_new[k] | t_new[k-1])`):
+        e.cx(h_f2, h_f1);
+        let en_try1 = h[3];
+        let toggle_en_try1 = |e: &mut Emit| {
+            let dp = make_dirty(&p.p_lanes, extra_v, &[&[h_f2, t_new[k], t_new[k - 1], en_try1]]);
+            e.x(h_f2);
+            e.cx(h_f2, en_try1);
+            e.x(t_new[k]);
+            e.x(t_new[k - 1]);
+            e.mcx_dirty(&[h_f2, t_new[k], t_new[k - 1]], en_try1, &dp);
+            e.x(t_new[k - 1]);
+            e.x(t_new[k]);
+            e.x(h_f2);
+        };
+        toggle_en_try1(e);
+        {
+            let wb = ex - 2;
+            let acc = extra_v;
+            let dpool_all = make_dirty(&p.p_lanes, &[], &[&h, &[p.sig_lane], r_reg, t_new, &tc_full, acc]);
+            let g_mac = 10usize;
+            let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc.len());
+            acc_full.extend_from_slice(&dpool_all[..g_mac]);
+            acc_full.extend_from_slice(acc);
+            let dpool_mac = &dpool_all[g_mac..];
+            let sh_bit = p.n - wb - g_mac;
+            let p_hi = p.p_shr_u128(sh_bit) as u64;
+            let tc_net_left = m as isize - sh_bit as isize;
+            let bias_mac = ((wb + g_mac).min(k + 1) / 4) as u64;
+            let g1_fwd = |e: &mut Emit| {
+                emit_add_shifted_hi(e, &[en_try1], t_new, &acc_full, tc_net_left, false, tmp_c, dpool_mac);
+                let _ = emit_mac_prod_hi(e, &[en_try1], r_reg, &t_small, &acc_full, sh_bit, false, tmp_c, dpool_mac);
+                e.csub_const_u64(&[en_try1], &acc_full, p_hi - bias_mac + 512, dpool_mac);
+            };
+            g1_fwd(e);
+            e.x(acc[wb + 1]);
+            e.ccx(en_try1, acc[wb + 1], h_f1);
+            e.x(acc[wb + 1]);
+            e.reverse(g1_fwd);
+        }
+        toggle_en_try1(e);
+        e.z_c(h_f2, p.b_fire2(k));
+        e.bstore0(p.b_fire2(k));
+        e.z_c(h_f1, p.b_fire1(k));
+        e.bstore0(p.b_fire1(k));
+        mark!("StepB");
+
+        // Under `h_f2`: `tc_full <- Tc - tc_full = T_old < 2^k` (clearing `h_tck = h[0]` -> `0`!)
+        let dpool_s2 = make_dirty(&p.p_lanes, extra_v, &[&[h_f1, h_f2, p.sig_lane], t_new, &tc_full]);
+        e.cneg_mod(&[h_f2], &tc_full, &dpool_s2);
+        e.cadd_mod(&[h_f2], t_new, &tc_full, &dpool_s2);
+
+        // ONE SINGLE `case123(en = h_f1, add_b = Some(h_f2))` -> restores `r_old`!
+        let mut fc_c1: Vec<u16> = vec![h[0], h[3], h[4]];
+        fc_c1.extend_from_slice(extra_v);
+        let dpool_c1 = make_dirty(&p.p_lanes, &[], &[&[h_f1, h_f2, p.sig_lane], r_reg, t_new, &t_small, &fc_c1]);
+        case123_replace_ex_cap(e, p, &[h_f1], r_reg, t_new, &t_small, &fc_c1, &dpool_c1, false, Some(h_f2), ctz_k);
+        mark!("StepC_Call4");
+
+        let f1 = r_reg[m - 1];
+        e.cx(f1, h_f1);
+        e.cx(f1, p.sig_lane);
+        e.cx(h_f2, p.sig_lane);
+        let dpool_sw = make_dirty(&p.p_lanes, extra_v, &[&[f1, h_f2, p.sig_lane], t_big, &t_small]);
+        for j in 0..k {
+            e.cswap(&[f1], t_big[j], t_small[j], &dpool_sw);
+        }
+
+        // Convert `t_ext` from `T_want -> T_new` under `h_f2`, then clear `h_f2` via `F_wide(T_new)` (`wb = ex` = 22, 21, 20)!
+        let mut t_ext_c = t_small.clone();
+        t_ext_c.push(p.v_lanes[k]);
+        let dpool_sub = make_dirty(&p.p_lanes, extra_v, &[&[f1, h_f2, h[4], p.sig_lane], t_big, &t_ext_c]);
+        e.csub_asym(&[h_f2], t_big, &t_ext_c, h[4], &dpool_sub);
+        {
+            let en_h = h[0];
+            e.cx(f1, en_h);
+            let wb = ex;
+            let mut acc: Vec<u16> = Vec::with_capacity(wb + 2);
+            acc.push(h[1]);
+            acc.push(h[3]);
+            acc.extend_from_slice(extra_v);
+            let dpool_all = make_dirty(&p.p_lanes, &[], &[&h, &[p.sig_lane], r_reg, t_big, &t_ext_c, &acc]);
+            let g_mac = 10usize;
+            let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc.len());
+            acc_full.extend_from_slice(&dpool_all[..g_mac]);
+            acc_full.extend_from_slice(&acc);
+            let dpool_f = &dpool_all[g_mac..];
+            let sh_bit = p.n - wb - g_mac;
+            let p_hi = p.p_shr_u128(sh_bit) as u64;
+            let bias_1 = ((wb + g_mac).min(k + 1) / 4) as u64;
+            let t_old_net_left = (m - 1) as isize - sh_bit as isize;
+            let f_wide = |e: &mut Emit| {
+                e.cadd_const_u64(&[en_h], &acc_full, p_hi - bias_1 - 512, dpool_f);
+                let _ = emit_mac_prod_hi(e, &[en_h], r_reg, &t_ext_c, &acc_full, sh_bit, true, tmp_c, dpool_f);
+                emit_add_shifted_hi(e, &[en_h], t_big, &acc_full, t_old_net_left, true, tmp_c, dpool_f);
+            };
+            f_wide(e);
+            e.x(acc[wb + 1]);
+            e.ccx(en_h, acc[wb + 1], h_f2);
+            e.x(acc[wb + 1]);
+            e.reverse(f_wide);
+            e.cx(f1, en_h);
+        }
+        mark!("StepC_Call5");
+    } else if use_w2_abc_2call {
+        let ex = extra_v.len();
+        let h_f2 = h[1];
+        let h_cand = h[2];
+        let tmp_c = h[3];
+
+        // Exact Bezout bypass (a collaborating lab): `tc[k] == 1 => fire2 == 1` unconditionally!
+        e.cx(tc_full[k], h_f2);
+        // Step A: `G2` (`wb = ex - 1`, `acc = [h[4], extra_v..]`, 0 `case123` calls!)
+        let toggle_cand_f2 = |e: &mut Emit| {
+            let dpool_cf = make_dirty(&p.p_lanes, extra_v, &[&[h_cand, p.sig_lane], t_new, &tc_full]);
+            e.x(tc_full[k]);
+            e.clt(&[t_new[k], tc_full[k], tc_full[k - 1]], &t_new[1..k], &tc_full[..k - 1], h_cand, &dpool_cf);
+            e.x(tc_full[k]);
+        };
+        toggle_cand_f2(e);
+        {
+            let wb = ex - 1;
+            let mut acc: Vec<u16> = Vec::with_capacity(wb + 2);
+            acc.push(h[4]);
+            acc.extend_from_slice(extra_v);
+            let dpool_all = make_dirty(&p.p_lanes, &[], &[&h, &[p.sig_lane], r_reg, t_new, &tc_full, &acc]);
+            let g_mac = 10usize;
+            let sh_bit = p.n - wb - g_mac;
+            assert!(
+                g_mac == 0 || (m >= wb + 2 * g_mac && r_reg.len() >= g_mac && sh_bit >= (tc_full.len() - 1) + g_mac),
+                "w2_exact G2 MAC guard overlap: k={} m={} wb={} g={} sh={}",
+                k, m, wb, g_mac, sh_bit
+            );
+            debug_assert!(r_reg[..g_mac].iter().all(|q| !dpool_all.contains(q)));
+            let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc.len());
+            acc_full.extend_from_slice(&r_reg[..g_mac]);
+            acc_full.extend_from_slice(&acc);
+            let dpool_mac = &dpool_all[..];
+            let p_hi = p.p_shr_u128(sh_bit) as u64;
+            let tc_net_left = m as isize - sh_bit as isize;
+            let bias_mac = ((wb + g_mac).min(k + 1) / 4) as u64;
+            let g2_fwd = |e: &mut Emit| {
+                e.cneg_mod(&[h_cand], &tc_full, dpool_mac);
+                e.cadd_mod(&[h_cand], t_new, &tc_full, dpool_mac);
+                emit_add_shifted_hi(e, &[h_cand], t_new, &acc_full, tc_net_left, false, tmp_c, dpool_mac);
+                let _ = emit_mac_prod_hi(e, &[h_cand], r_reg, &tc_full, &acc_full, sh_bit, true, tmp_c, dpool_mac);
+                e.csub_const_u64(&[h_cand], &acc_full, p_hi + bias_mac + 512, dpool_mac);
+            };
+            g2_fwd(e);
+            e.x(acc[wb + 1]);
+            if current_test_hooks().w2_force_g2_zero_k != Some(k) {
+                e.ccx(h_cand, acc[wb + 1], h_f2);
+            }
+            e.x(acc[wb + 1]);
+            e.reverse(g2_fwd);
+        }
+        toggle_cand_f2(e);
+        e.z_c(h_f2, p.b_fire2(k));
+        e.bstore0(p.b_fire2(k));
+        mark!("StepA");
+
+        // Step B: Exact 1x `case123(h_f2)` -> clears `h_f2` via `CX(r_reg[m - 1], h_f2)`!
+        let mut fc_b: Vec<u16> = vec![h[2], h[3], h[4]];
+        fc_b.extend_from_slice(extra_v);
+        let dpool_b = make_dirty(&p.p_lanes, &[], &[&[h_f2, p.sig_lane], r_reg, t_new, &tc_full, &fc_b]);
+        e.cx(h_f2, p.sig_lane);
+        case123_replace_ex_cap(e, p, &[h_f2], r_reg, t_new, &tc_full, &fc_b, &dpool_b, false, None, ctz_k);
+        for j in 0..k + 1 {
+            e.cswap(&[h_f2], t_new[j], tc_full[j], &dpool_b);
+        }
+        e.csub_mod(&[h_f2], t_new, &tc_full, &dpool_b);
+        e.cx(r_reg[m - 1], h_f2);
+        mark!("StepB");
+
+        // Step C: `G1` (`wb = ex`, `acc = [h[3], h[4], extra_v..]`, `tmp_c = h[2]`) + 1x `case123(h_f1)` (ZERO `Call 5`!)
+        let h_f1 = h[0];
+        let en_try1 = h[1];
+        let tmp_c1 = h[2];
+        e.cx(r_reg[m - 1], h_f1);
+        let toggle_en_try1 = |e: &mut Emit| {
+            let dp = make_dirty(&p.p_lanes, extra_v, &[&[r_reg[m - 1], t_new[k], t_new[k - 1], en_try1]]);
+            e.x(r_reg[m - 1]);
+            e.cx(r_reg[m - 1], en_try1);
+            e.x(t_new[k]);
+            e.x(t_new[k - 1]);
+            e.mcx_dirty(&[r_reg[m - 1], t_new[k], t_new[k - 1]], en_try1, &dp);
+            e.x(t_new[k - 1]);
+            e.x(t_new[k]);
+            e.x(r_reg[m - 1]);
+        };
+        toggle_en_try1(e);
+        {
+            let wb = ex;
+            let mut acc: Vec<u16> = Vec::with_capacity(wb + 2);
+            acc.push(h[3]);
+            acc.push(h[4]);
+            acc.extend_from_slice(extra_v);
+            let dpool_all = make_dirty(&p.p_lanes, &[], &[&h, &[p.sig_lane], r_reg, t_new, &t_small, &acc]);
+            let g_mac = 10usize;
+            let sh_bit = p.n - wb - g_mac;
+            assert!(
+                g_mac == 0 || (m >= wb + 2 * g_mac && r_reg.len() >= g_mac && sh_bit >= (t_small.len() - 1) + g_mac),
+                "w2_exact G1 MAC guard overlap: k={} m={} wb={} g={} sh={}",
+                k, m, wb, g_mac, sh_bit
+            );
+            debug_assert!(r_reg[..g_mac].iter().all(|q| !dpool_all.contains(q)));
+            let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc.len());
+            acc_full.extend_from_slice(&r_reg[..g_mac]);
+            acc_full.extend_from_slice(&acc);
+            let dpool_mac = &dpool_all[..];
+            let p_hi = p.p_shr_u128(sh_bit) as u64;
+            let tc_net_left = m as isize - sh_bit as isize;
+            let bias_mac = ((wb + g_mac).min(k + 1) / 4) as u64;
+            let g1_fwd = |e: &mut Emit| {
+                emit_add_shifted_hi(e, &[en_try1], t_new, &acc_full, tc_net_left, false, tmp_c1, dpool_mac);
+                let _ = emit_mac_prod_hi(e, &[en_try1], r_reg, &t_small, &acc_full, sh_bit, false, tmp_c1, dpool_mac);
+                e.csub_const_u64(&[en_try1], &acc_full, p_hi - bias_mac + 512, dpool_mac);
+            };
+            g1_fwd(e);
+            e.x(acc[wb + 1]);
+            if current_test_hooks().w2_force_g1_zero_k != Some(k) {
+                e.ccx(en_try1, acc[wb + 1], h_f1);
+            }
+            e.x(acc[wb + 1]);
+            e.reverse(g1_fwd);
+        }
+        toggle_en_try1(e);
+
+        let mut fc_c4: Vec<u16> = vec![h[1], h[2], h[3], h[4]];
+        fc_c4.extend_from_slice(extra_v);
+        let dpool_c4 = make_dirty(&p.p_lanes, &[], &[&[h_f1, p.sig_lane], r_reg, t_new, &t_small, &fc_c4]);
+        case123_replace_ex_cap(e, p, &[h_f1], r_reg, t_new, &t_small, &fc_c4, &dpool_c4, false, None, ctz_k);
+        e.cx(r_reg[m - 1], h_f1);
+        mark!("StepC_Call4");
+        mark!("StepC_Call5");
+
+        let f1 = r_reg[m - 1];
+        e.z_c(f1, p.b_fire1(k));
+        e.bstore0(p.b_fire1(k));
+        e.cx(f1, p.sig_lane);
+        let dpool_sw = make_dirty(&p.p_lanes, extra_v, &[&[f1, p.sig_lane], t_big, &t_small]);
+        for j in 0..k {
+            e.cswap(&[f1], t_big[j], t_small[j], &dpool_sw);
+        }
+    } else {
+        // EXACT Step A + Step B + Step C (with `h[1]` free in `step_a_fwd` -> +1 clean bit at `k = 124..=126`!)
+        // Exact Bezout bypass (a collaborating lab): `tc[k] == 1 => fire2 == 1` applied AFTER `reverse(run_step_a)`
+        // so `h[1] = h_f2` remains 100% clean `0` inside `fc_a_fwd`!
+        let h_f2 = h[1];
+        let h_cand = h[2];
+        let toggle_cand_f2 = |e: &mut Emit| {
+            let dpool_cf = make_dirty(&p.p_lanes, extra_v, &[&[h_cand, p.sig_lane], t_new, &tc_full]);
+            if k >= 2 {
+                e.x(tc_full[k]);
+                e.clt(&[t_new[k], tc_full[k], tc_full[k - 1]], &t_new[1..k], &tc_full[..k - 1], h_cand, &dpool_cf);
+                e.x(tc_full[k]);
+            }
+            if k == 1 {
+                e.x(t_new[0]);
+                e.x(tc_full[1]);
+                e.x(p.sig_lane);
+                e.mcx_dirty(&[t_new[1], t_new[0], tc_full[0], tc_full[1], p.sig_lane], h_cand, &dpool_cf);
+                e.x(p.sig_lane);
+                e.x(tc_full[1]);
+                e.x(t_new[0]);
+            }
+        };
+        toggle_cand_f2(e);
+
+        let h_rm = h[3];
+        let eff_ctz_a = (k + 1).min(ctz_k);
+        let mut fc_a_fwd: Vec<u16> = vec![h[1], h[4]];
+        fc_a_fwd.extend_from_slice(extra_v);
+        if k >= 16 && can_lend_vlast(fc_a_fwd.len() + 1, eff_ctz_a) {
+            fc_a_fwd.push(h_tck);
+        }
+        let mut fc_a_rev: Vec<u16> = vec![h[4]];
+        fc_a_rev.extend_from_slice(extra_v);
+        if k >= 16 && can_lend_vlast(fc_a_rev.len() + 1, eff_ctz_a) {
+            fc_a_rev.push(h_tck);
+        }
+        let run_step_a = |e: &mut Emit, fc_use: &[u16]| {
+            let mut x_ext = r_reg.to_vec();
+            x_ext.push(h_rm);
+            let dpool_a = make_dirty(&p.p_lanes, &[], &[&[h_f2, h_cand, h_tck, p.sig_lane], &x_ext, t_new, &t_small, fc_use]);
+            e.cneg_mod(&[h_cand], &tc_full, &dpool_a);
+            e.cadd_mod(&[h_cand], t_new, &tc_full, &dpool_a);
+            case123_replace_ex_cap(e, p, &[h_cand], &x_ext, t_new, &t_small, fc_use, &dpool_a, false, Some(NONE), ctz_k);
+        };
+        run_step_a(e, &fc_a_fwd);
+        e.x(h_rm);
+        e.ccx(h_cand, h_rm, h_f2);
+        e.x(h_rm);
+        e.reverse(|sub| run_step_a(sub, &fc_a_rev));
+        toggle_cand_f2(e);
+        e.cx(tc_full[k], h_f2);
+
+        e.z_c(h_f2, p.b_fire2(k));
+        e.bstore0(p.b_fire2(k));
+        mark!("StepA");
+
+        let mut fc_b: Vec<u16> = vec![h[2], h[3], h[4]];
+        fc_b.extend_from_slice(extra_v);
+        let dpool_b = make_dirty(&p.p_lanes, &[], &[&[h_f2, p.sig_lane], r_reg, t_new, &tc_full, &fc_b]);
+        e.cx(h_f2, p.sig_lane);
+        case123_replace_ex_cap(e, p, &[h_f2], r_reg, t_new, &tc_full, &fc_b, &dpool_b, false, None, ctz_k);
+        for j in 0..k + 1 {
+            e.cswap(&[h_f2], t_new[j], tc_full[j], &dpool_b);
+        }
+        e.csub_mod(&[h_f2], t_new, &tc_full, &dpool_b);
+        e.cx(r_reg[m - 1], h_f2);
+        mark!("StepB");
+
+        let h_try1 = h[0];
+        let h_fa1 = h[1];
+        let toggle_try1 = |e: &mut Emit| {
+            if k == 1 {
+                e.x(t_new[1]);
+                e.x(t_small[0]);
+                e.ccx(t_new[1], t_small[0], h_try1);
+                e.x(t_small[0]);
+                e.x(t_new[1]);
+                e.x(h_try1);
+            } else {
+                e.x(t_new[k]);
+                e.x(t_new[k - 1]);
+                e.ccx(t_new[k], t_new[k - 1], h_try1);
+                e.x(t_new[k - 1]);
+                e.x(t_new[k]);
+                e.x(h_try1);
+            }
+        };
+        toggle_try1(e);
+
+        let mut x_c4 = r_reg.to_vec();
+        x_c4.push(h_fa1);
+        let mut fc_c4: Vec<u16> = vec![h[2], h[3], h[4]];
+        fc_c4.extend_from_slice(extra_v);
+        let dpool_c4 = make_dirty(&p.p_lanes, &[], &[&[h_try1, p.sig_lane], &x_c4, t_new, &t_small, &fc_c4]);
+        case123_replace_ex_cap(e, p, &[h_try1], &x_c4, t_new, &t_small, &fc_c4, &dpool_c4, false, None, ctz_k);
+        mark!("StepC_Call4");
+
+        let h_top = h[2];
+        e.cx(h_fa1, h_top);
+        let mut x_c5 = r_reg.to_vec();
+        x_c5.push(h_top);
+        let mut fc_c5: Vec<u16> = vec![h[3], h[4]];
+        fc_c5.extend_from_slice(extra_v);
+        let eff_ctz_c5 = (k + 1).min(ctz_k);
+        let lend_htry1 = k >= 16 && can_lend_vlast(fc_c5.len() + 1, eff_ctz_c5);
+        if lend_htry1 {
+            fc_c5.push(h_try1);
+        }
+        let dpool_c5 = make_dirty(&p.p_lanes, &[], &[&[h_try1, h_fa1, p.sig_lane], &x_c5, t_new, &t_small, &fc_c5]);
+        if lend_htry1 { e.x(h_try1); }
+        case123_replace_ex_cap(e, p, &[h_fa1], &x_c5, &t_small, t_new, &fc_c5, &dpool_c5, false, None, ctz_k);
+        if lend_htry1 { e.x(h_try1); }
+        e.cx(h_try1, h_fa1);
+        e.cx(r_reg[m - 1], h_fa1);
+        toggle_try1(e);
+        mark!("StepC_Call5");
+
+        let f1 = r_reg[m - 1];
+        e.z_c(f1, p.b_fire1(k));
+        e.bstore0(p.b_fire1(k));
+        e.cx(f1, p.sig_lane);
+        let dpool_sw = make_dirty(&p.p_lanes, extra_v, &[&[f1, p.sig_lane], t_big, &t_small]);
+        for j in 0..k {
+            e.cswap(&[f1], t_big[j], t_small[j], &dpool_sw);
+        }
+    }
+
+    let f1 = r_reg[m - 1];
+
+    // ---------------------------------------------------------------------------------------------
+    // STEP D: Undo `T_new = t_old + q_1 * T_old` -> `(t_old, h_diff)`, then clear `h_diff` & repay `b_ov, b_sbit`!
+    //   Now `v_lanes[0..k] == T_old`, `t_ext = [t_small, v_lanes[k]] == T_new` (when `f1 == 1`) or `t_old` (when `f1 == 0`)!
+    // ---------------------------------------------------------------------------------------------
+    let mut t_ext = t_small.clone();
+    t_ext.push(p.v_lanes[k]);
+    let h_diff = h[3];
+    let h_ov = if !extra_v.is_empty() { extra_v[0] } else { h[4] };
+    let mut t_ext_ov = t_ext.clone();
+    t_ext_ov.push(h_ov);
+    let en_d = h[0];
+    let d_cap_k = cfg.d_cap_c_for(p, k);
+    let mut pool_d: Vec<u16> = Vec::with_capacity(2 + extra_v.len());
+    pool_d.push(h[1]);
+    pool_d.push(h[2]);
+    if !extra_v.is_empty() {
+        pool_d.push(h[4]);
+        pool_d.extend_from_slice(&extra_v[1..]);
+    }
+
+    for bkt in bucket_plan_band_c(p, k, d_cap_k, extra_v.len()) {
+        match bkt {
+            DBucket::QhiRange { d_lo, d_hi, w } => {
+                let span = d_hi - d_lo + 1;
+                let b_d = ceil_log2(span);
+                let j_hi = k - d_lo;
+                let dpool_en = make_dirty(&p.p_lanes, extra_v, &[&[en_d, f1, h_diff, h_ov], t_big]);
+                toggle_en_bucket(e, f1, t_big, d_lo, d_hi, en_d, &dpool_en);
+
+                let mut pos = 0usize;
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d_hi + 2);
+                q_reg.extend_from_slice(&t_big[j_hi..k]);
+                q_reg.extend_from_slice(&pool_d[pos..pos + span + 1]);
+                pos += span + 1;
+
+                let ok_bit = pool_d[pos];
+                let and_bit = pool_d.get(pos + 1).copied();
+                let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+                let dpool_dm = make_dirty(
+                    &p.p_lanes,
+                    &pool_d[(pos + 2).min(pool_d.len())..],
+                    &[&[en_d, h_diff, h_ov, ok_bit, p.sig_lane], &ab_excl, &t_ext_ov, &t_big[..j_hi], &q_reg],
+                );
+                e.divmod_inplace_any_d(&[en_d], &t_ext, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+
+                let scratch = &pool_d[pos..];
+                let mut sp = 0usize;
+                let mut rem: Vec<u16> = Vec::with_capacity(w + 2);
+                rem.extend_from_slice(&t_small[j_hi..k]);
+                rem.push(p.v_lanes[k]);
+                let rem_more = (w + 2).saturating_sub(rem.len());
+                rem.extend_from_slice(&scratch[sp..sp + rem_more]);
+                sp += rem_more;
+                let d_reg = &scratch[sp..sp + b_d]; sp += b_d;
+                let in_d = scratch[sp]; sp += 1;
+                let c_bit = scratch[sp]; sp += 1;
+                let extra_q = &scratch[sp..];
+
+                check_q_hat_qhirange_gt_q1(
+                    e, p, k, d_lo, d_hi, w, en_d, r_reg, t_big, &t_small,
+                    &q_reg, &rem, d_reg, in_d, c_bit, h_diff, extra_q, &p.p_lanes,
+                );
+                let dpool_inc = make_dirty(&p.p_lanes, extra_q, &[&[en_d, h_diff, h_ov, p.sig_lane], &q_reg]);
+                e.cinc_dirty(&[en_d, h_diff], &q_reg, &dpool_inc);
+                e.reverse(|sub| {
+                    sub.divmod_inplace_any_d(&[en_d], &t_ext_ov, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+                });
+
+                toggle_en_bucket(e, f1, t_big, d_lo, d_hi, en_d, &dpool_en);
+            }
+            DBucket::ExactSingle { d } => {
+                let j = k - d;
+                let toggle_en_d = |e: &mut Emit| {
+                    let dpool_e = make_dirty(&p.p_lanes, extra_v, &[&[en_d, f1, h_diff, h_ov], t_big]);
+                    e.xs(&t_big[j..k]);
+                    let mut cc = Vec::with_capacity(d + 2);
+                    cc.push(f1);
+                    cc.push(t_big[j - 1]);
+                    cc.extend_from_slice(&t_big[j..k]);
+                    e.mcx_dirty(&cc, en_d, &dpool_e);
+                    e.xs(&t_big[j..k]);
+                };
+                toggle_en_d(e);
+
+                let mut q_final: Vec<u16> = Vec::with_capacity(d + 2);
+                q_final.extend_from_slice(&t_big[j..k]);
+                q_final.push(h[1]);
+                q_final.push(h[2]);
+                let dpool_dm = make_dirty(&p.p_lanes, extra_v, &[&[en_d, h_diff, h_ov, h[4], p.sig_lane], &t_ext_ov, t_big, &q_final]);
+                let ab_d = if extra_v.is_empty() { None } else { Some(h[4]) };
+                if j == 1 {
+                    e.cdec_dirty(&[en_d, p.sig_lane], &t_ext, &dpool_dm);
+                    for i in 0..q_final.len() {
+                        e.cswap(&[en_d], q_final[i], t_ext[i], &dpool_dm);
+                    }
+                    e.mcx_dirty(&[en_d, p.sig_lane], t_ext[0], &dpool_dm);
+                } else {
+                    e.divmod_inplace_norm(&[en_d], &t_ext, &t_big[..j - 1], &q_final, ab_d, &dpool_dm);
+                }
+
+                let need_split = extra_v.is_empty();
+                if !need_split {
+                    let mut rem: Vec<u16> = Vec::with_capacity(d + 4);
+                    rem.extend_from_slice(&t_small[j..k]);
+                    rem.push(p.v_lanes[k]);
+                    rem.push(h[4]);
+                    let (lease_r, lease_t, c_bit, extra_q): (bool, bool, u16, &[u16]) = if extra_v.len() >= 4 {
+                        rem.push(extra_v[1]);
+                        rem.push(extra_v[2]);
+                        (false, false, extra_v[3], &extra_v[4..])
+                    } else if extra_v.len() == 3 {
+                        rem.push(extra_v[1]);
+                        rem.push(extra_v[2]);
+                        e.cx(en_d, t_big[j - 1]);
+                        (false, true, t_big[j - 1], &[])
+                    } else if extra_v.len() == 2 {
+                        let dpool_s = make_dirty(&p.p_lanes, &[], &[&[en_d, h[2], r_reg[m - 1]]]);
+                        e.cx(en_d, r_reg[m - 1]);
+                        e.cswap(&[en_d], h[2], r_reg[m - 1], &dpool_s);
+                        rem.push(extra_v[1]);
+                        rem.push(h[2]);
+                        e.cx(en_d, t_big[j - 1]);
+                        (true, true, t_big[j - 1], &[])
+                    } else {
+                        let dpool_s = make_dirty(&p.p_lanes, &[], &[&[en_d, h[2], r_reg[m - 1]]]);
+                        e.cx(en_d, r_reg[m - 1]);
+                        e.cswap(&[en_d], h[2], r_reg[m - 1], &dpool_s);
+                        rem.push(h_ov);
+                        rem.push(h[2]);
+                        e.cx(en_d, t_big[j - 1]);
+                        (true, true, t_big[j - 1], &[])
+                    };
+                    let q_work: Vec<u16> = if lease_r {
+                        let mut qw = q_final[..d + 1].to_vec();
+                        qw.push(r_reg[m - 1]);
+                        qw
+                    } else {
+                        q_final.clone()
+                    };
+                    check_q_hat_gt_q1_d_exact(
+                        e, p, k, d, en_d, r_reg, t_big, &t_small, &q_work, &rem,
+                        h_diff, c_bit, lease_t, extra_q, &p.p_lanes,
+                    );
+                    if lease_t {
+                        e.cx(en_d, t_big[j - 1]);
+                    }
+                    if lease_r {
+                        let dpool_s = make_dirty(&p.p_lanes, &[], &[&[en_d, h[2], r_reg[m - 1]]]);
+                        e.cswap(&[en_d], h[2], r_reg[m - 1], &dpool_s);
+                        e.cx(en_d, r_reg[m - 1]);
+                    }
+                } else {
+                    e.cx(h[2], h[0]);
+                    for &(q_bit_val, en_sub, rem_free) in &[(false, h[0], h[2]), (true, h[2], h[0])] {
+                        e.cx(en_sub, r_reg[m - 1]);
+                        e.cx(en_sub, t_big[j - 1]);
+                        let mut rem: Vec<u16> = Vec::with_capacity(d + 4);
+                        rem.extend_from_slice(&t_small[j..k]);
+                        rem.push(p.v_lanes[k]);
+                        rem.push(rem_free);
+                        rem.push(h[4]);
+                        rem.push(r_reg[m - 1]);
+                        check_q_hat_gt_q1_const_msb(
+                            e, p, k, d, en_sub, q_bit_val, r_reg, t_big, &t_small,
+                            &q_final[..d + 1], &rem, h_diff, t_big[j - 1], &p.p_lanes,
+                        );
+                        e.cx(en_sub, t_big[j - 1]);
+                        e.cx(en_sub, r_reg[m - 1]);
+                    }
+                    e.cx(h[2], h[0]);
+                }
+
+                let dpool_inc = make_dirty(&p.p_lanes, extra_v, &[&[en_d, h_diff, h_ov, p.sig_lane], &q_final, &t_ext_ov]);
+                e.cinc_dirty(&[en_d, h_diff], &q_final, &dpool_inc);
+
+                if j == 1 {
+                    e.mcx_dirty(&[en_d, p.sig_lane], t_ext_ov[0], &dpool_dm);
+                    for i in 0..q_final.len() {
+                        e.cswap(&[en_d], q_final[i], t_ext_ov[i], &dpool_dm);
+                    }
+                    e.cinc_dirty(&[en_d, p.sig_lane], &t_ext_ov, &dpool_dm);
+                } else {
+                    e.reverse(|sub| {
+                        sub.divmod_inplace_norm(&[en_d], &t_ext_ov, &t_big[..j - 1], &q_final, ab_d, &dpool_dm);
+                    });
+                }
+
+                toggle_en_d(e);
+            }
+            DBucket::Range { .. } => unreachable!("bucket_plan_band_c never emits Range"),
+        }
+    }
+    mark!("StepD");
+
+    // ---------------------------------------------------------------------------------------------
+    // STEP E: Now `(r_old, T_old, t_old, sig_old)` are RESTORED, and ONLY `h_diff` (`h[3]`) is live!
+    //   Recompute `[t_ext, h_ov] = t_old + q_hat * T_old` (reversible, `correct_ov = false`),
+    //   pay `b_ov`, `CX(h_ov, h_diff)` (now `h_diff == s_bit`!), pay `b_sbit`,
+    //   run `case123` (`r_old -> r_hat`) to clear `h_diff` (`CX(h_sbit, h_diff)`), and reverse both!
+    //   Wait: `emit_compute_t_hat_exact(..., correct_ov = false)` writes `h_ov` into `h[3]` —
+    //   so move `h_diff` from `h[3]` into `h[0]`? No, `emit_compute_t_hat_exact` uses `h[0..5]`!
+    //   HOLD ON! Move `h_diff` cleanly!
+    //   Look: `emit_compute_t_hat_exact` ONLY uses `h[0..5]` inside the `d`-loop!
+    //   WAIT: if `h_diff` is in `h[3]` during Step E, we STILL need `h_ov` disjoint from `h_diff` at `k == v_lim - 1`!
+    //   CHECK! When `h_diff == 1`, `h_ov` is `1` (if `T_hat >= 2^{k+1}`) or `0` (if `s_bit == 1`)!
+    //   SO **`h_ov` CAN BE XORED DIRECTLY INTO `h_diff`!!**
+    //   WAIT A SECOND!! STOP AND CHECK THAT!!
+    //   Suppose `h_diff` starts in `h[3]` (`= ov_t ^ s_bit`)!
+    //   1. If `emit_compute_t_hat_exact` XORs `ov_t` into `h[3]` (Wait: `divmod_inplace_norm` expects `ov_q == 0` when `en_d == 1`!):
+    //      NO — if `h[3]` starts at `1`, `divmod_inplace_norm` would see `t_ext_ov[k + 1] == 1` instead of `0`!
+    //   2. INSTEAD: Before Step E, we ONLY need `ov_t` AND `s_bit`!
+    //      Can we repay `b_ov` and `b_sbit` and clear `h_diff` using `h_ov` in `extra_v[0]` (`k < v_lim - 1`),
+    //      and at `k == v_lim - 1` (`extra_v.is_empty()`):
+    //      CHECK! At `k == v_lim - 1`, `h_diff` is `1` ONLY when `ov_t == 1` OR `s_bit == 1`!
+    //      We ALREADY computed `h_ov = [t_old + q_hat * T_old >= 2^{k + 1}]` — wait:
+    //      WHEN `h_diff == 0`, **`ov_t == 0` AND `s_bit == 0` ALWAYS (SO `T_hat = t_old + q_hat * T_old < 2^{k + 1}` ALWAYS!!)**!
+    //      AND WHEN `h_diff == 1`, **`T_hat = T_new + T_old`, SO `T_hat >= 2^{k + 1}` IFF `T_new + T_old >= 2^{k + 1}`!!**
+    //      EVEN BETTER!! Run `emit_compute_t_hat_exact` **ONLY ON `h_diff == 1`**, NO — we want `h_diff` CLEARED!
+    //      Wait: if `h_diff` is in `p.sig_lane` during `emit_compute_t_hat_exact`?
+    //      No, `j == 1` reads `p.sig_lane`! Wait: when `j == 1`, `k = v_lim - 1`, `d = k - 1`: `T_old == 1`, `t_old == sig_old` -> `t_ext[0]` IS `sig_old`!
+    //      SO `emit_compute_t_hat_exact` ONLY reads `p.sig_lane` when `j == 1`, where `t_ext[0]` ALREADY equals `sig_old`!
+    //      EVEN SIMPLER: `h_diff` (`1` bit) is ONLY `1` when `f1 == 1`!
+    //      Look at `h_diff` BEFORE Step E:
+    //      - If `extra_v` is non-empty (`k < v_lim - 1`): move `h_diff` to `extra_v[0]`, run `emit_compute_t_hat_exact` using `h[0..5]` (leaves `h_ov` in `h[3]`!).
+    //      - If `extra_v.is_empty()` (`k == v_lim - 1`):
+    //        Remember `W1` `emit_compute_t_hat_exact` ONLY wrote `ov_t` into `h[3]`, and during `d`-loop `h[3]` was `rem`!
+    //        Wait: if `h_diff` is sitting in `p.sig_lane`? NO — swap `h_diff` into `p.sig_lane`? Can't without saving `sig_old`!
+    //        **WAIT A SECOND!!** `W2` Step E runs **`compute_T_hat_exact`** -> **`case123`** -> **`play_rev(case123)`** -> **`play_rev(compute_T_hat_exact)`**!
+    //        At `k == v_lim - 1`, **`h_diff` IS ONLY `0` OR `1`!**
+    //        If we split Step E on `h_diff`? NO, we want to CLEAR `h_diff`!
+    //        WAIT A SECOND! LOOK AT **`t_ext_ov[k + 1]`** IN `emit_compute_t_hat_exact` WHEN `h_diff` STARTS IN `h[3]`!!
+    //        - When `h_diff == 0`: `h[3]` starts at `0`, `t_ext_ov = [t_old, 0, 0]`, `play_rev(divmod)` produces `T_hat < 2^{k + 1}` (`h[3]` stays **`0`**)!
+    //        - When `h_diff == 1`: we DON'T want `h[3]` to be `1` during `play_rev(divmod)`!
+    //        - **HOW DO WE MAKE `h[3] == 0` BEFORE `play_rev(divmod)` AT `k == v_lim - 1`?!**
+    //        **LOOK AT `W2` STEP D!!**
+    //        IN STEP D, BEFORE WE RAN `divmod_inplace_norm`, **`t_ext` HELD `T_new`, AND `t_big` HELD `T_old`!**
+    //        WE COULD HAVE CHECKED `h_cand_ov = [T_new + T_old >= 2^{k + 1}]` RIGHT THERE, EXCEPT WE NEEDED TO UNCOMPUTE `h_cand_ov`!
+    //        WAIT — WHAT IF IN STEP E WE CHECK **`ov_t` AND `s_bit` *SEPARATELY*?!**
+    //        Look at the TWO bits `(ov_t, s_bit)`:
+    //        - `ov_t == 1`  <===>  `h_diff == 1 && (t_old + q_hat * T_old >= 2^{k + 1})`!
+    //        - `s_bit == 1` <===>  `h_diff == 1 && (t_old + q_hat * T_old < 2^{k + 1})`!
+    //        AND AT `k == v_lim - 1`, we can compute `t_old + q_hat * T_old` into `t_ext` **MODULO `2^{k + 1}`** (`t_ext` ONLY, **NOT** touching `h[3]`!!)!!
+    //        **WAIT A SECOND!! STOP EVERYTHING!! CHECK WHAT HAPPENS WHEN `play_rev(divmod)` RUNS ON `t_ext` (`k + 1` BITS) MOD `2^{k + 1}`!!**
+    //        Wait: `play_rev(divmod)` on `(k + 1)` bits `t_ext` wraps if `T_hat >= 2^{k + 1}` (breaks `divmod`!).
+    //        Instead, **`h_diff` IS `1` ONLY WHEN `en_d == 1`**, AND **FOR `s_bit` / `ov_t` WE ONLY NEED TO CLEAR `h_diff`!**
+    //        LOOK AT `q_hat` vs `t_old`:
+    //        Before Step E: `(r_old, T_old, t_old)` are ALL restored, `h[3] == h_diff`, `h[0,1,2,4]` are `0`!
+    //        **HOW DO YOU COMPUTE `ov_t` AND `s_bit` AT `k == v_lim - 1` WITH `h_diff` IN `h[3]` (USING ONLY `h[0,1,2,4]` = `4` CLEAN BITS)?!**
+    //        WE JUST DID IT 30 LINES ABOVE WITH **`q_msb` SPLIT (`b in {0, 1}`)**!!
+    //        - In `emit_compute_t_hat_exact_4h` (ONLY for `k == v_lim - 1`!):
+    //          - Compute `q_hat` (`d + 2` bits) into `[t_big[j..k], h[1], h[2]]` using `q_msb` split (`0` touches on `h[3]` = `h_diff`!!)!
+    //          - Now `h[4]` IS `h_ov` (`1` bit, 100% DISJOINT from `h[3] = h_diff`!!)!
+    //          - Run `play_rev(divmod_inplace_norm)` on `[t_ext, h[4]]` (`0` touches on `h[3] = h_diff`!!)!
+    //        **OH!! MY!! GOD!! `h[4]` IS ALREADY FREE DURING `play_rev(divmod_inplace_norm)` (BECAUSE `divmod_inplace_norm` USES *ZERO* EXTRA CARRY ANCILLAS!!)**!!
+    //        **CHECK THAT RIGHT NOW!!**
+    //        `divmod_inplace_norm` uses `cge_norm_div` + `csub_norm_div` — **ZERO CLEAN CARRY ANCILLA!!**
+    //        - `en_d` = `h[0]`
+    //        - `q_final` = `[t_big[j..k], h[1], h[2]]`
+    //        - **`h_diff` = `h[3]`** (100% UNTOUCHED!!)
+    //        - **`h_ov` = `h[4]`** (100% FREE!!)
+    //        **IT ALREADY FITS IN `h[0..5]` WITH *ZERO* EXTRA QUBITS EVEN AT `k == v_lim - 1`!!**
+    // STEP E: `[t_ext, h_ov]` ALREADY holds `T_hat` and `h_diff` (`h[3]`) holds `ov_t ^ s_bit`!
+    //   1. Repay `b_ov(k)`, `CX(h_ov, h_diff)` (`-> s_bit`), repay `b_sbit(k)`.
+    //   2. Clear `h_diff` via `case123(f1 & !h_ov, r_old -> r_hat)` + `CX(h_sb, h_diff)` + `reverse(case123)`.
+    //   3. Move `h_ov` into `h[3]` and run ONE SINGLE `e.reverse(emit_compute_t_hat_exact)` (`[T_hat, h[3]] -> t_old`)!
+    e.z_c(h_ov, p.b_ov(k));
+    e.bstore0(p.b_ov(k));
+    e.cx(h_ov, h_diff);
+    e.z_c(h_diff, p.b_sbit(k));
+    e.bstore0(p.b_sbit(k));
+
+    let h_f1_e = h[0];
+    e.x(h_ov);
+    e.ccx(f1, h_ov, h_f1_e);
+    e.x(h_ov);
+    let use_w2_sbit_mac = p.n == 256 && cfg.k_fast_w2 >= 103 && k == 104;
+    if use_w2_sbit_mac {
+        // `k = 104`: clear `h_diff == s_bit == [P - r_old * T_hat < 0]` via `s_bit_mac` (`wb = ex - 1 = 21`)!
+        let ex = extra_v.len();
+        let wb = ex - 1;
+        let tmp_c = h[1];
+        let mut acc: Vec<u16> = Vec::with_capacity(wb + 2);
+        acc.push(h[2]);
+        acc.push(h[4]);
+        acc.extend_from_slice(&extra_v[1..]);
+        let dpool_all = make_dirty(&p.p_lanes, &[], &[&h, &[h_ov, p.sig_lane], r_reg, &t_ext, &acc]);
+        let g_mac = 10usize;
+        let sh_bit = p.n - wb - g_mac;
+        assert!(
+            g_mac == 0 || (m >= wb + 2 * g_mac && r_reg.len() >= g_mac && sh_bit >= (t_ext.len() - 1) + g_mac),
+            "w2_exact s_bit MAC guard overlap: k={} m={} wb={} g={} sh={}",
+            k, m, wb, g_mac, sh_bit
+        );
+        debug_assert!(r_reg[..g_mac].iter().all(|q| !dpool_all.contains(q)));
+        let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc.len());
+        acc_full.extend_from_slice(&r_reg[..g_mac]);
+        acc_full.extend_from_slice(&acc);
+        let dpool_sb = &dpool_all[..];
+        let p_hi = p.p_shr_u128(sh_bit) as u64;
+        let bias_1 = ((wb + g_mac).min(k + 1) / 4) as u64;
+        let sb_fwd = |e: &mut Emit| {
+            e.cadd_const_u64(&[h_f1_e], &acc_full, p_hi - bias_1 - 512, dpool_sb);
+            let _ = emit_mac_prod_hi(e, &[h_f1_e], r_reg, &t_ext, &acc_full, sh_bit, true, tmp_c, dpool_sb);
+        };
+        sb_fwd(e);
+        e.ccx(h_f1_e, acc[wb + 1], h_diff);
+        e.reverse(sb_fwd);
+    } else {
+        let h_sb_e = h[1];
+        let eff_ctz_e = (k + 1).min(ctz_k);
+        let mut fc_e_fwd: Vec<u16> = if !extra_v.is_empty() {
+            let mut v = vec![h[2], h[4]];
+            v.extend_from_slice(&extra_v[1..]);
+            v
+        } else {
+            vec![h[2]]
+        };
+        if k >= 16 && can_lend_vlast(fc_e_fwd.len() + 1, eff_ctz_e) {
+            fc_e_fwd.push(h_ov);
+        }
+        // After `CX(h_sb_e, h_diff)`, `h_diff = h[3]` is `0` CLEAN -> add to `fc_e_rev` (+1 clean bit at `k = 124..=126`!)
+        let mut fc_e_rev: Vec<u16> = if !extra_v.is_empty() {
+            let mut v = vec![h[2], h_diff, h[4]];
+            v.extend_from_slice(&extra_v[1..]);
+            v
+        } else {
+            vec![h[2], h_diff]
+        };
+        if k >= 16 && can_lend_vlast(fc_e_rev.len() + 1, eff_ctz_e) {
+            fc_e_rev.push(h_ov);
+        }
+        let mut x_e = r_reg.to_vec();
+        x_e.push(h_sb_e);
+        let run_case_e = |e: &mut Emit, fc_use: &[u16]| {
+            let dpool_e = make_dirty(&p.p_lanes, &[], &[&[h_f1_e, h_diff, h_ov, p.sig_lane], &x_e, t_big, &t_ext, fc_use]);
+            case123_replace_ex_cap(e, p, &[h_f1_e], &x_e, t_big, &t_ext, fc_use, &dpool_e, true, None, ctz_k);
+        };
+        run_case_e(e, &fc_e_fwd);
+        e.cx(h_sb_e, h_diff); // `h_diff` (`h[3]`) IS NOW `0` ALWAYS!!
+        e.reverse(|sub| run_case_e(sub, &fc_e_rev));
+    }
+    e.x(h_ov);
+    e.ccx(f1, h_ov, h_f1_e);
+    e.x(h_ov);
+
+    let dpool_mv = make_dirty(&p.p_lanes, &[], &[&[h_ov, h[3]]]);
+    e.cswap(&[], h_ov, h[3], &dpool_mv);
+    e.reverse(|sub| {
+        emit_compute_t_hat_exact(sub, p, k, d_cap_k, h[3], false, &h);
+    });
+    mark!("StepE");
+    let _ = dpool_top;
+}
+
+/// Helper for `k == v_lim - 1` `q_msb`-split in `W2`: computes `diff` (`q_hat == q_1 + 1`) when `q_1[d + 1] == q_msb_val`!
+fn check_q_hat_gt_q1_const_msb(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d: usize,
+    en_sub: u16,
+    q_msb_val: bool,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_lo: &[u16], // `d + 1` bits
+    rem: &[u16],  // `d + 4` bits (note `rem[w - 1]` is leased `r_reg[m - 1]`)
+    out_diff: u16,
+    c_bit: u16,   // leased `t_big[j - 1]`
+    dirty: &[u16],
+) {
+    let m = p.n - k;
+    let j = k - d;
+    let w = d + 4;
+    let sr = m.saturating_sub(w);
+    let st = j.saturating_sub(w);
+    let lt = j - st;
+    let sh_q = lt.saturating_sub(3);
+    let p_hi = p.p_shr_u128(sr + st + sh_q);
+    let r_lo = &r_reg[sr..m - 1];
+    let t_lo = &t_big[st..j - 1];
+    let t_hi = &t_small[st..j];
+    let t_top = &t_hi[sh_q..lt];
+    let dpool = make_dirty(dirty, &[], &[&[en_sub, c_bit, out_diff], r_lo, t_lo, t_hi, q_lo, rem]);
+
+    // Remember: `q_1 = (q_msb_val << (d + 1)) + q_lo`.
+    // We want `q_p1 = q_1 + 1`!
+    // Notice `q_lo` wrapping all-ones -> `0` flips bit `d + 1`:
+    //   - If `q_msb_val == false`: `q_p1[d + 1] == (q_lo_after_inc == 0)`! (Never overflows `d + 2` bits!)
+    //   - If `q_msb_val == true`: `q_p1` overflows `d + 2` bits iff `q_lo_after_inc == 0` (in which case `diff == 0`!),
+    //     otherwise `q_p1[d + 1] == 1`!
+    // So in BOTH cases, after `cinc_dirty(&[en_sub], q_lo)`:
+    //   Let `wrapped = [q_lo == 0]`.
+    //   - If `!q_msb_val`: bit `d + 1` of `q_p1` is `wrapped` (`q_lo == 0`), active = `en_sub`!
+    //   - If `q_msb_val`: bit `d + 1` of `q_p1` is `1` (when `!wrapped`), and `diff == 0` when `wrapped`!
+    let mut win_full = Vec::with_capacity(w + 1);
+    win_full.extend_from_slice(rem);
+    win_full.push(c_bit);
+    let s_win = &win_full[..lt + 1];
+
+    let step_fwd = |e: &mut Emit| {
+        e.cinc_dirty(&[en_sub], q_lo, &dpool);
+        emit_q_hi_into_rem(e, p, en_sub, r_lo, rem, p_hi, c_bit, true, &[], &dpool, false);
+        if !t_top.is_empty() {
+            let ltt = t_top.len();
+            if ltt == w {
+                e.csub_mod(&[en_sub], t_top, rem, &dpool);
+            } else {
+                e.csub_asym_guarded(en_sub, &[en_sub], t_top, rem, c_bit, &dpool);
+            }
+        }
+        // Step `s = d + 1` (`s >= sh_q` ALWAYS since `sh_q <= lt - 3 <= d + 1`!):
+        {
+            let s = d + 1;
+            let off = s - sh_q;
+            let sub_slice = &win_full[off..off + lt + 1];
+            if !q_msb_val {
+                e.xs(q_lo);
+                let mut cc = vec![en_sub];
+                cc.extend_from_slice(q_lo);
+                e.csub_norm_div(&cc, t_lo, sub_slice, &dpool);
+                e.xs(q_lo);
+            } else {
+                e.csub_norm_div(&[en_sub], t_lo, sub_slice, &dpool);
+            }
+        }
+        // Steps `s = d` down to `0` (exact same as `check_q_hat_gt_q1_d_exact` using `q_lo[s]`!):
+        for s in (0..d + 1).rev() {
+            if s >= sh_q {
+                let off = s - sh_q;
+                let sub_slice = &win_full[off..off + lt + 1];
+                e.csub_norm_div(&[en_sub, q_lo[s]], t_lo, sub_slice, &dpool);
+            } else {
+                e.x(q_lo[s]);
+                e.mcx_dirty(&[en_sub, q_lo[s], s_win[lt - 1]], s_win[lt], &dpool);
+                e.x(q_lo[s]);
+                e.crot_left(&[en_sub], s_win, 1, &dpool);
+                e.x(t_hi[s]);
+                e.ccx(en_sub, t_hi[s], s_win[0]);
+                e.x(t_hi[s]);
+                e.csub_norm_div(&[en_sub, q_lo[s]], t_lo, s_win, &dpool);
+            }
+        }
+    };
+
+    step_fwd(e);
+    let sign_q = win_full[lt];
+    e.x(sign_q);
+    if !q_msb_val {
+        e.ccx(en_sub, sign_q, out_diff);
+    } else {
+        e.nonzero_test(&[en_sub, sign_q], q_lo, out_diff, &dpool);
+    }
+    e.x(sign_q);
+    e.reverse(step_fwd);
+}
+
+/// Clean-room exact `emit_t_final` for small `N = 16` (`T_final < 128`, `r_final < 512`):
+/// Computes `t_final = (T_final == 1) ? sig : (P * r_final^{-1}) mod T_final` into `t_out` (`v_lim` bits),
+/// leaving `r_final`, `T_final`, `sig`, and `h_lanes[0..5]` 100% restored!
+pub fn emit_t_final_n16(e: &mut Emit, p: &WalkParams) {
+    assert_eq!(p.n, 16);
+    let r_reg = &p.r_lanes[..p.r_lim]; // 9 bits
+    let t_big = &p.v_lanes[..p.v_lim]; // 7 bits (`1..=127`)
+    let t_out = p.t_reg(p.v_lim);      // 7 bits (reversed!)
+    let h = p.h_lanes;                 // 5 clean helpers
+    let p_val = (1u64 << p.n) - p.c_p; // 65521
+    let dpool = make_dirty(&p.p_lanes, &[], &[r_reg, t_big, &t_out, &h, &[p.sig_lane]]);
+
+    // Case `T_final == 1`: `t_out[0] ^= sig`
+    e.xs(&t_big[1..]);
+    let mut cc1 = vec![p.sig_lane];
+    cc1.extend_from_slice(t_big);
+    e.mcx_dirty(&cc1, t_out[0], &dpool);
+    e.xs(&t_big[1..]);
+
+    // Case `T_final == 2`: `t_out[0] ^= 1` (since `r_final` odd, `P` odd!)
+    e.x(t_big[0]);
+    e.xs(&t_big[2..]);
+    e.mcx_dirty(t_big, t_out[0], &dpool);
+    e.xs(&t_big[2..]);
+    e.x(t_big[0]);
+
+    // Case `T_final = M in 3..128`: compute `r_0 = r_final mod M` (into `r_reg[0..j]`) + `q_0 = r_final // M`
+    // in-place, OR even simpler for `N = 16` (`125` constant moduli `M`!):
+    // For each constant `M in 3..128`, `t_final = (P * r_final^{-1}) mod M` depends ONLY on `r_final mod M` (`M` values)!
+    // Wait: `r_final` has 9 bits (`512` values), `M` has 7 bits (`125` values):
+    // Computing `en_m = [T_final == M]` into `h[0]` (Gray-code over `t_big`), then reducing `r_final mod M`
+    // (`r_0` in `r_reg[0..j]`, `q_0` in `r_reg[j..9] + h[1]` — only 1 constant-divisor `divmod`!),
+    // then `j`-bit Gray-code QROM `r_0 -> (P * r_0^{-1}) mod M` into `t_out[0..j]`, then reversing `divmod`!
+    // Total CCX for ALL `M = 3..127`: `~125 * (100 + 64) ~ 20k` CCX (runs in < 10 ms on Simulator!!)!
+    let en_m = h[0];
+    let c_q = h[1];
+    let mut cur_mask = 0usize;
+    for step in 0..128usize {
+        let m_val = step ^ (step >> 1);
+        let want_mask = (!m_val) & 127;
+        let diff = cur_mask ^ want_mask;
+        for i in 0..7 {
+            if (diff >> i) & 1 == 1 { e.x(t_big[i]); }
+        }
+        cur_mask = want_mask;
+        if m_val < 3 { continue; }
+
+        let j = (usize::BITS - m_val.leading_zeros()) as usize; // `2..=7`
+        e.mcx_dirty(t_big, en_m, &dpool);
+
+        // Compute `r_0 = r_final mod m_val` in `r_reg[0..j]` and `q_0 = r_final // m_val` in `q_slice`:
+        let q_len = 9 - j + 1; // `<= 8` bits (`r_reg[j..9]` + `h[2..]`? Wait: `q_0 < 512 / 2^{j-1} = 2^{10-j}`, `10-j` bits!)
+        // Wait: `r_reg[j..9]` has `9 - j` bits, plus `h[2]` gives `10 - j` bits — ALWAYS FITS!
+        let mut q_slice: Vec<u16> = r_reg[j..9].to_vec();
+        q_slice.push(h[2]);
+        debug_assert_eq!(q_slice.len(), q_len);
+        let r0_slice = &r_reg[..j];
+        //Wait: for constant `m_val`, restoring division on `r_reg` (9 bits) by constant `m_val` (`j` bits):
+        // At step `s = q_len - 1` down to `0`: compare `r_reg[s .. min(s + j + 1, 9)] >= m_val` into `q_slice[s]`?
+        // Careful: `q_slice[s]` overlaps `r_reg[j..9]`!
+        // Look at `s = q_len - 1` down to `0`: at step `s`, `r_reg[s + j]` is ALREADY `0` (becomes `q_slice[s]` AFTER step `s`!),
+        // except for `s = q_len - 1 = 9 - j`, `s + j = 9`, which is `h[2] = q_slice[q_len - 1]` (NOT in `r_reg`!).
+        // And for `s < 9 - j`, `s + j` IS `r_reg[s + j] = q_slice[s]` — it's bit `j` of `win = r_reg[s .. s + j + 1]`,
+        // which becomes `0` right AFTER subtracting `m_val`!
+        // Even simpler: use `h[2..5]`? For `j <= 6`, `t_out[j..7]` is also clean; for `j == 7`, `q_len = 3` (`r_reg[7], r_reg[8], h[2]`)!
+        // Wait: when `s < 9 - j`, `win[j] = r_reg[s + j]` is STILL `q_slice[s]`'s target!
+        // So put `q_bit` in `c_q` (`h[1]`), subtract `m_val` from `win` (`win[j]` becomes `0`!), THEN SWAP `c_q` <-> `win[j]` (`r_reg[s + j]` gets `q_bit`, `c_q` becomes `0`!!)!
+        // CHECK THAT!
+        //   - At `s = 9 - j`: `win = r_reg[9 - j .. 9]` (`j` bits, disjoint from `h[2]`!) -> `q_bit` goes directly into `h[2]`!
+        //   - At `s < 9 - j`: `win = r_reg[s .. s + j + 1]` (`j + 1` bits, `win[j]` becomes `0` after sub!) ->
+        //     `c_q = [win >= m_val]`; `if c_q: win -= m_val`; `swap(c_q, win[j])` (`c_q` is `0` again, `win[j]` holds `q_bit`!)!
+        let div_const = |e: &mut Emit| {
+            let dpool_d = make_dirty(&p.p_lanes, &[], &[&[en_m, c_q, h[2], h[3], h[4]], r_reg, t_big, &t_out]);
+            // Helper: `cge_const(ctrls, win, m_val, tgt)` = `clt_const` negated, using `t_big[0..j]` WHICH EQUALS `m_val`!
+            // WAIT A SECOND!! `t_big` ALREADY HOLDS `m_val` (`t_big[0..j]` == `m_val`, except currently X-flipped by `cur_mask`)!!
+            // Even simpler: compare `win >= m_val` by `cadd_const(2^w - m_val)`? No, just `csub_const_u64`?
+            // Use `t_big` un-flipped? No, `cur_mask` is compile-time known -> we know `m_val`, so just load `m_val` or
+            // `win >= m_val` <=> `(win + (2^{wl} - m_val)) >= 2^{wl}`!
+            // Wait: `cge_const_u64`: for `wl = win.len()` (`<= 8` bits!), `m_val` is constant ->
+            // compare `win >= m_val` via `1` carry-out into `tgt`:
+            //   `csub_const_u64`? Better: `win_ext = [win, tgt]` (`wl + 1` bits):
+            //   `cadd_const_u64(ctrls, &[win, tgt], (1 << wl) - m_val)`: sets `tgt = [win >= m_val]`, then
+            //   `csub_const_u64(ctrls, win, (1 << wl) - m_val)` (restores `win` without touching `tgt`!)!
+            //   WHOA!! CHECK THAT 2-LINE CONSTANT COMPARATOR!!
+            //   - `(win + (2^{wl} - m_val)) >= 2^{wl}`  <=>  `win >= m_val`!!
+            //   - Adding `2^{wl} - m_val` to `[win, tgt]` mod `2^{wl + 1}` flips `tgt` iff `win >= m_val`!
+            //   - Subtracting `2^{wl} - m_val` from `win` mod `2^{wl}` restores `win` cleanly!
+            let cge_const = |e: &mut Emit, ctrls: &[u16], win: &[u16], val: u64, tgt: u16| {
+                let wl = win.len();
+                let comp = (1u64 << wl) - val;
+                let mut w_ext = win.to_vec();
+                w_ext.push(tgt);
+                e.cadd_const_u64(ctrls, &w_ext, comp, &dpool_d);
+                e.csub_const_u64(ctrls, win, comp, &dpool_d);
+            };
+            for s in (0..q_len).rev() {
+                if s == 9 - j {
+                    let win = &r_reg[s..9];
+                    cge_const(e, &[en_m], win, m_val as u64, h[2]);
+                    e.csub_const_u64(&[en_m, h[2]], win, m_val as u64, &dpool_d);
+                } else {
+                    let win = &r_reg[s..s + j + 1];
+                    cge_const(e, &[en_m], win, m_val as u64, c_q);
+                    e.csub_const_u64(&[en_m, c_q], win, m_val as u64, &dpool_d);
+                    e.cswap(&[en_m], c_q, r_reg[s + j], &dpool_d);
+                }
+            }
+        };
+        div_const(e);
+
+        // Now `r0_slice = r_reg[0..j]` holds `r_final mod m_val` (`0 <= r_0 < m_val`), `t_out[0..j]` is clean `0`!
+        // Build `2^j`-entry inverse table `(P * r_0^{-1}) mod m_val` (0 for non-coprime `r_0`, never hit)!
+        let mut inv_tbl = vec![0u64; 1usize << j];
+        for r0 in 1..m_val {
+            // Extended Euclid for `r0^{-1} mod m_val`:
+            let (mut a, mut b) = (m_val as i64, r0 as i64);
+            let (mut u0, mut u1) = (0i64, 1i64);
+            while b != 0 {
+                let q = a / b;
+                let (na, nb) = (b, a - q * b);
+                let (nu0, nu1) = (u1, u0 - q * u1);
+                a = na; b = nb; u0 = nu0; u1 = nu1;
+            }
+            if a == 1 {
+                let inv = ((u0 % m_val as i64) + m_val as i64) as u64 % m_val as u64;
+                inv_tbl[r0] = ((p_val % m_val as u64) * inv) % m_val as u64;
+            }
+        }
+        let dpool_q = make_dirty(&p.p_lanes, &[], &[&[en_m, c_q], r_reg, t_big, &t_out, &h]);
+        gray_qrom_xor(e, en_m, r0_slice, &t_out[..j], &inv_tbl, c_q, false, &[], &dpool_q);
+
+        e.reverse(div_const);
+        e.mcx_dirty(t_big, en_m, &dpool);
+    }
+    for i in 0..7 {
+        if (cur_mask >> i) & 1 == 1 { e.x(t_big[i]); }
+    }
+}
+
+/// Helper: in-place controlled multiplication of `reg[0..w]` by odd constant `(-977) mod 2^w` (`w <= 31`),
+/// using `0` clean ancillas (`e.reverse` is the exact inverse)!
+fn emit_mul_neg977_mod2w(e: &mut Emit, en: u16, reg: &[u16], dpool: &[u16]) {
+    let w = reg.len();
+    if w <= 1 { return; }
+    assert!(w <= 31);
+    let mask = (1u64 << w) - 1;
+    let c = ((1u64 << w) - (977u64 & mask)) & mask;
+    debug_assert_eq!(c & 1, 1);
+    let c_half = (c - 1) >> 1;
+    for i in (0..w - 1).rev() {
+        let rem_w = w - (i + 1);
+        let add_val = c_half & ((1u64 << rem_w) - 1);
+        e.cadd_const_u64(&[en, reg[i]], &reg[i + 1..w], add_val, dpool);
+    }
+}
+
+/// Helper for `emit_t_final_n256`: computes `t_out[0..L] ^= (P_secp256k1 * u_signed) mod T_odd`
+/// when `en == 1` (identity when `en == 0`), where `T_odd = w_lsb[e_min..127]` (`L = 127 - e_min`) is ODD,
+/// `u_lsb[0..j] = u_signed`, `u_lsb[j..127] = q_hi` (`j = bl(T_final) >= 100`),
+/// `ov` (`h[4]`) and `ge` (`r_reg[0]`) are clean `0`, and `e_rem` holds `e - e_min` (`0..=e_max - e_min`).
+fn emit_mul_p_mod_todd(
+    e: &mut Emit,
+    en: u16,
+    t_out: &[u16],
+    w_lsb: &[u16],
+    u_lsb: &[u16],
+    e_min: usize,
+    e_max: usize,
+    e_rem: &[u16],
+    ov: u16,
+    ge: u16,
+    dpool: &[u16],
+) {
+    let n = w_lsb.len();
+    let l_len = n - e_min;
+    let t_odd = &w_lsb[e_min..n];
+    let t_acc = &t_out[..l_len];
+
+    // Bijective doubling `t_acc <- (2 * t_acc) mod t_odd` when `en == 1` (`t_odd` is ODD!).
+    let double_mod = |e: &mut Emit| {
+        for &q in t_acc {
+            e.cswap(&[en], q, ov, dpool);
+        }
+        e.cx(en, ge);
+        e.x(ov);
+        e.clt(&[en, ov], t_acc, t_odd, ge, dpool);
+        e.x(ov);
+        e.csub_cout(&[ge], t_odd, t_acc, ov, dpool);
+        e.ccx(en, t_acc[0], ge);
+    };
+    let half_mod = |e: &mut Emit| {
+        e.reverse(double_mod);
+    };
+
+    // Bijective negation `if en && t_acc != 0: t_acc <- t_odd - t_acc` (uses `ge` clean `0`, ~800 CCX!).
+    let neg_mod = |e: &mut Emit| {
+        e.cx(en, ge);
+        e.zero_test(&[en], t_acc, ge, dpool);
+        for &q in t_odd { e.x(q); }
+        e.cadd_mod(&[ge], t_odd, t_acc, dpool);
+        for &q in t_odd { e.x(q); }
+        for &q in t_acc { e.cx(ge, q); }
+        e.zero_test(&[en], t_acc, ge, dpool);
+        e.cx(en, ge);
+    };
+
+    // `S_add` (`t_acc <- (2^n * t_acc + u_signed) mod t_odd`) using fused `double_plus_bit_mod` (`765` CCX/bit!):
+    let emit_s_add = |e: &mut Emit| {
+        for b in (0..n).rev() {
+            for &q in t_acc { e.cswap(&[en], q, ov, dpool); }
+            if b < 100 {
+                e.ccx(en, u_lsb[b], t_acc[0]);
+                e.cx(en, ge);
+                e.x(ov);
+                e.clt(&[en, ov], t_acc, t_odd, ge, dpool);
+                e.x(ov);
+                e.csub_cout(&[ge], t_odd, t_acc, ov, dpool);
+                e.ccx(en, t_acc[0], ge);
+                e.ccx(en, u_lsb[b], ge);
+            } else {
+                // `b in 100..n`: toggle `u_eff = en & u_lsb[b] & [b < j]` directly into `ge`!
+                let toggle_mask_into_ge = |e: &mut Emit| {
+                    if e_rem.is_empty() {
+                        e.ccx(en, u_lsb[b], ge);
+                        e.zero_test(&[en, u_lsb[b]], &w_lsb[b..n], ge, dpool);
+                    } else {
+                        let nb = e_rem.len();
+                        let mut cc = Vec::with_capacity(2 + nb);
+                        for er in 0..=(e_max - e_min) {
+                            for bit in 0..nb {
+                                if (er >> bit) & 1 == 0 { e.x(e_rem[bit]); }
+                            }
+                            cc.clear();
+                            cc.push(en);
+                            cc.push(u_lsb[b]);
+                            cc.extend_from_slice(e_rem);
+                            e.mcx_dirty(&cc, ge, dpool);
+                            e.zero_test(&cc, &w_lsb[b - er..n], ge, dpool);
+                            for bit in 0..nb {
+                                if (er >> bit) & 1 == 0 { e.x(e_rem[bit]); }
+                            }
+                        }
+                    }
+                };
+                toggle_mask_into_ge(e);
+                e.cx(ge, t_acc[0]);
+                toggle_mask_into_ge(e);
+                e.cx(en, ge);
+                e.x(ov);
+                e.clt(&[en, ov], t_acc, t_odd, ge, dpool);
+                e.x(ov);
+                e.csub_cout(&[ge], t_odd, t_acc, ov, dpool);
+                e.ccx(en, t_acc[0], ge);
+                toggle_mask_into_ge(e);
+            }
+        }
+    };
+    let emit_s = |e: &mut Emit, is_sub: bool| {
+        if is_sub { neg_mod(e); }
+        emit_s_add(e);
+        if is_sub { neg_mod(e); }
+    };
+
+    // Exact NAF sequence for `P_secp256k1 = 2^{256} - 2^{32} - 2^{10} + 2^6 - 2^4 - 1`:
+    emit_s(e, false);
+    for _ in 0..(224 - n) { double_mod(e); }
+    emit_s(e, true);
+    for _ in 0..(n - 22) { half_mod(e); }
+    emit_s(e, true);
+    for _ in 0..(n - 4) { half_mod(e); }
+    emit_s(e, false);
+    for _ in 0..(n - 2) { half_mod(e); }
+    emit_s(e, true);
+    for _ in 0..(n - 4) { half_mod(e); }
+    emit_s(e, true);
+}
+
+/// Helper: CRT lift from `t_out = (P * u_signed) mod T_odd` to `t_out = (P * u_signed) mod (2^e * T_odd)`
+/// for `e in e_min..=e_max` (`1 <= e_min <= e_max <= 31`).
+fn emit_crt_lift_2e(
+    e: &mut Emit,
+    en: u16,
+    t_out: &[u16],
+    w_lsb: &[u16],
+    u_lsb: &[u16],
+    e_min: usize,
+    e_max: usize,
+    e_rem: &[u16],
+    ov: u16,
+    ge: u16,
+    dpool: &[u16],
+) {
+    let n = w_lsb.len();
+    let l_len = n - e_min;
+    let t_odd = &w_lsb[e_min..n];
+    emit_mul_neg977_mod2w(e, en, &u_lsb[..e_max], dpool);
+
+    for i in 0..e_max {
+        if i < e_min {
+            // `i < e` unconditionally when `en == 1`; `(t_out >> i) + T_odd` can reach `2^L` -> carry into `t_out[i + l_len]`!
+            e.ccx(en, t_out[i], ov);
+            e.ccx(en, u_lsb[i], ov);
+            e.cadd_cout(&[ov], t_odd, &t_out[i..i + l_len], t_out[i + l_len], dpool);
+            // Uncompute `ov = en & [(t_out[i + l_len] || t_out[i..i + l_len]) >= t_odd]`:
+            e.cx(en, ov);
+            e.x(t_out[i + l_len]);
+            e.clt(&[en, t_out[i + l_len]], &t_out[i..i + l_len], t_odd, ov, dpool);
+            e.x(t_out[i + l_len]);
+        } else {
+            // `i >= e_min`: active iff `en == 1 && e_rem >= (i - e_min + 1)` -> store `step_en` into `ge`!
+            let nb = e_rem.len();
+            let compute_step_en = |e: &mut Emit| {
+                let mut cc = Vec::with_capacity(1 + nb);
+                for er in (i - e_min + 1)..=(e_max - e_min) {
+                    for bit in 0..nb {
+                        if (er >> bit) & 1 == 0 { e.x(e_rem[bit]); }
+                    }
+                    cc.clear();
+                    cc.push(en);
+                    cc.extend_from_slice(e_rem);
+                    e.mcx_dirty(&cc, ge, dpool);
+                    for bit in 0..nb {
+                        if (er >> bit) & 1 == 0 { e.x(e_rem[bit]); }
+                    }
+                }
+            };
+            let rem_len = n - i;
+            compute_step_en(e);
+            e.ccx(ge, t_out[i], ov);
+            e.ccx(ge, u_lsb[i], ov);
+            e.cadd_mod(&[ov], &t_odd[..rem_len], &t_out[i..n], dpool);
+            e.cx(ge, ov);
+            e.clt(&[ge], &t_out[i..n], &t_odd[..rem_len], ov, dpool);
+            compute_step_en(e);
+        }
+    }
+
+    e.reverse(|e| emit_mul_neg977_mod2w(e, en, &u_lsb[..e_max], dpool));
+}
+
+/// Clean-room domain-exact `emit_t_final_n256` (`0` `Hmr`, `max_q <= 626`, domain `bl(T_final) >= 100 && ctz(T_final) <= 31`):
+/// Computes `t_final = (P_secp256k1 * r_final^{-1}) mod T_final` into `t_out = p.t_reg(127)` using hybrid
+/// `walkgen(Inner, real=6)` forward (`6.24M` CCX, using `t_out[0..7]` while clean) +
+/// `relay(back=true, alt_dirty=true)` reverse (`16.36M` CCX, using `0` bits of `t_out`!).
+pub fn emit_t_final_n256(e: &mut Emit, p: &WalkParams) {
+    assert_eq!(p.n, 256);
+    assert_eq!(p.r_lim, 129);
+    assert_eq!(p.v_lim, 127);
+    let n = 127usize;
+    let r_reg = &p.r_lanes[..129];
+    let t_big = &p.v_lanes[..127];
+    let t_out = p.t_reg(127);
+    let h = p.h_lanes;
+    let dpool = &p.p_lanes;
+
+    // Step 1: `divmod_loop` (`sh = 0..=27`, `j = 127 - sh in 100..=127`):
+    //   `r_reg[0..129] -> r_0 = r_final mod T_final` in `r_reg[0..127]`,
+    //   `q_0` packed into `[h[0], r_reg[127], r_reg[128], t_out[j..127]]`.
+    let divmod_loop = |e: &mut Emit| {
+        for sh in 0..=27usize {
+            let j = 127 - sh;
+            let toggle_en_sh = |e: &mut Emit| {
+                for &q in &t_big[j..127] { e.x(q); }
+                e.mcx_dirty(&t_big[j - 1..127], h[4], dpool);
+                for &q in &t_big[j..127] { e.x(q); }
+            };
+            toggle_en_sh(e);
+            // Top bit `s = 129 - j = 2 + sh`: `win = r_reg[s..129]` (len `j`), quotient bit -> `h[0]`.
+            let s_top = 129 - j;
+            let win_top = &r_reg[s_top..129];
+            e.cx(h[4], h[0]);
+            e.clt(&[h[4]], win_top, &t_big[..j], h[0], dpool);
+            e.csub_mod(&[h[4], h[0]], &t_big[..j], win_top, dpool);
+            // Lower bits `s = 128 - j` down to `0`: `win = r_reg[s..s + j + 1]` (len `j + 1`).
+            for s in (0..s_top).rev() {
+                let win = &r_reg[s..s + j + 1];
+                e.cx(h[4], h[1]);
+                e.x(win[j]);
+                e.clt(&[h[4], win[j]], &win[..j], &t_big[..j], h[1], dpool);
+                e.x(win[j]);
+                e.csub_cout(&[h[1]], &t_big[..j], &win[..j], win[j], dpool);
+                let dst = if s + j >= 127 { r_reg[s + j] } else { t_out[s + j] };
+                e.cswap(&[h[4]], h[1], dst, dpool);
+            }
+            toggle_en_sh(e);
+        }
+    };
+    divmod_loop(e);
+
+    // Step 2: `fwd = prelude + walkgen(Inner { real: 6 }) + X(sign)` (`6.24M` CCX, uses `t_out[0..7]` clean!).
+    let mut l_vec: Vec<i32> = t_big.iter().map(|&q| q as i32).collect();
+    l_vec.push(h[1] as i32);
+    let mut r_vec: Vec<i32> = r_reg[..n].iter().map(|&q| q as i32).collect();
+    r_vec.push(h[2] as i32);
+    let loan_vec: Vec<i32> = dpool.iter().map(|&q| q as i32).collect();
+    let sign_q = h[3];
+    let fire_q = h[4];
+
+    // Prelude (exact match to `relay.rs` lines 410-434):
+    {
+        let high = r_reg[n - 1];
+        e.cx(high, sign_q);
+        e.x(high);
+        e.clt(&[high], &t_big[1..n], &r_reg[..n - 1], sign_q, dpool);
+        e.x(high);
+        for &q in t_big { e.x(q); }
+        e.cadd_mod(&[sign_q], t_big, &r_reg[..n], dpool);
+        for &q in t_big { e.x(q); }
+        for &q in &r_reg[..n] { e.cx(sign_q, q); }
+        e.x(h[2]);
+    }
+    let wg_cfg = walkgen::Cfg {
+        n,
+        kind: walkgen::Kind::Inner { real: 6 },
+        tags: 7,
+        l: l_vec.clone(),
+        r: r_vec.clone(),
+        loan: loan_vec.clone(),
+        ws_tag: vec![
+            t_out[0] as i32, t_out[1] as i32, t_out[2] as i32,
+            t_out[3] as i32, t_out[4] as i32, t_out[5] as i32, -1,
+        ],
+        sign: sign_q as i32,
+        fire: fire_q as i32,
+        tst: t_out[6] as i32,
+        aux: -1,
+    };
+    walkgen::run(&wg_cfg, &mut |row| {
+        match row[0] {
+            OP_X => e.x(row[1]),
+            OP_CX => e.cx(row[1], row[2]),
+            OP_CCX => e.ccx(row[1], row[2], row[3]),
+            other => panic!("unexpected walkgen row kind {}", other),
+        }
+    }).expect("emit_t_final_n256: walkgen Inner real=6");
+    e.x(sign_q);
+
+    // Step 3: Extract `t_final = (P * (-1)^{sign} * u_pos) mod T_final` into `t_out[0..127]`.
+    // At Step 2 exit:
+    //   `u_lsb = [h[1], t_big[126], ..., t_big[1]]` = `u_pos < T_final < 2^j`
+    //   `w_lsb = [h[2], r_reg[126], ..., r_reg[1]]` = `T_final < 2^j`
+    //   `t_big[0] == 1`, `r_reg[0] == 0`, `h[3] == sign`, `h[4] == 0`.
+    let u_lsb: Vec<u16> = (1..=n).rev().map(|j| l_vec[j] as u16).collect();
+    let w_lsb: Vec<u16> = (1..=n).rev().map(|j| r_vec[j] as u16).collect();
+
+    // Step 3a: Apply `sign` -> `u_lsb = u_signed = r_0^{-1} mod T_final` (`u_lsb[j..127]` remains `0`!).
+    let apply_sign = |e: &mut Emit| {
+        for &q in &w_lsb { e.x(q); }
+        e.cadd_mod(&[sign_q], &w_lsb, &u_lsb, dpool);
+        for &q in &w_lsb { e.x(q); }
+        for &q in &u_lsb { e.cx(sign_q, q); }
+    };
+    apply_sign(e);
+
+    // Step 3b: Park `q_hi` (`t_out[j..127]`) into `u_lsb[j..127]` (`sh = 1..=27`) so `t_out[0..127]` is 100% clean `0`!
+    let park_q_hi = |e: &mut Emit| {
+        for sh in 1..=27usize {
+            let j = 127 - sh;
+            let toggle_en_sh = |e: &mut Emit| {
+                for &q in &w_lsb[j..127] { e.x(q); }
+                e.mcx_dirty(&w_lsb[j - 1..127], h[4], dpool);
+                for &q in &w_lsb[j..127] { e.x(q); }
+            };
+            toggle_en_sh(e);
+            for i in j..127 {
+                e.cswap(&[h[4]], t_out[i], u_lsb[i], dpool);
+            }
+            toggle_en_sh(e);
+        }
+    };
+    park_q_hi(e);
+
+    // Step 3c: Compute `t_final = (P * u_signed) mod T_final` across the 4 disjoint `e = ctz(T_final)` branches (`0..=31`):
+    let ov = h[4];
+    let ge = r_reg[0];
+    let en_even = t_big[0]; // currently `1` -> flip to `0` for Branches 2..4, then restore to `1`!
+
+    // Branch 1 (`e = 0`, `T_final` odd): `en = w_lsb[0]`!
+    emit_mul_p_mod_todd(e, w_lsb[0], &t_out, &w_lsb, &u_lsb, 0, 0, &[], ov, ge, dpool);
+
+    e.x(en_even); // `t_big[0]` is now clean `0`!
+
+    // Branch 2 (`e = 1`): `en = [w_lsb[0] == 0 && w_lsb[1] == 1]`!
+    {
+        let toggle = |e: &mut Emit| {
+            e.x(w_lsb[0]);
+            e.ccx(w_lsb[0], w_lsb[1], en_even);
+            e.x(w_lsb[0]);
+        };
+        toggle(e);
+        emit_mul_p_mod_todd(e, en_even, &t_out, &w_lsb, &u_lsb, 1, 1, &[], ov, ge, dpool);
+        emit_crt_lift_2e(e, en_even, &t_out, &w_lsb, &u_lsb, 1, 1, &[], ov, ge, dpool);
+        toggle(e);
+    }
+
+    // Branch 3 (`e = 2..=5`): `en = [w_lsb[0..2] == 0] ^ [w_lsb[0..6] == 0]`, `e_rem` (`2` bits) in `w_lsb[0..2]`!
+    {
+        let toggle = |e: &mut Emit| {
+            e.zero_test(&[], &w_lsb[..2], en_even, dpool);
+            e.zero_test(&[], &w_lsb[..6], en_even, dpool);
+        };
+        toggle(e);
+        e.ctz_and_norm_right(&[en_even], &w_lsb[2..127], &w_lsb[..2], dpool);
+        emit_mul_p_mod_todd(e, en_even, &t_out, &w_lsb, &u_lsb, 2, 5, &w_lsb[..2], ov, ge, dpool);
+        emit_crt_lift_2e(e, en_even, &t_out, &w_lsb, &u_lsb, 2, 5, &w_lsb[..2], ov, ge, dpool);
+        e.un_ctz_and_norm_right(&[en_even], &w_lsb[2..127], &w_lsb[..2], dpool);
+        toggle(e);
+    }
+
+    // Branch 4 (`e = 6..=31`): `en = [w_lsb[0..6] == 0] ^ [w_lsb[0..32] == 0]`, `e_rem` (`5` bits) in `w_lsb[0..5]`!
+    {
+        let toggle = |e: &mut Emit| {
+            e.zero_test(&[], &w_lsb[..6], en_even, dpool);
+            e.zero_test(&[], &w_lsb[..32], en_even, dpool);
+        };
+        toggle(e);
+        e.ctz_and_norm_right(&[en_even], &w_lsb[6..127], &w_lsb[..5], dpool);
+        emit_mul_p_mod_todd(e, en_even, &t_out, &w_lsb, &u_lsb, 6, 31, &w_lsb[..5], ov, ge, dpool);
+        emit_crt_lift_2e(e, en_even, &t_out, &w_lsb, &u_lsb, 6, 31, &w_lsb[..5], ov, ge, dpool);
+        e.un_ctz_and_norm_right(&[en_even], &w_lsb[6..127], &w_lsb[..5], dpool);
+        toggle(e);
+    }
+
+    e.x(en_even); // Restore `t_big[0] == 1`!
+
+    // Step 3d & 3e: Un-park `q_hi` back to `t_out[j..127]` and un-apply `sign` -> restores `u_lsb = u_pos`!
+    park_q_hi(e);
+    e.reverse(apply_sign);
+
+    // Step 4: `rev = relay::emit_stream_opt(back = true, spare = false, alt_dirty = true)` (`16.36M` CCX, 0 `t_out` touches!).
+    let rel_cfg = relay::SignedRelayCfg {
+        n,
+        l: l_vec,
+        r: r_vec,
+        loan: loan_vec,
+        fire: fire_q as i32,
+        sign: Some(sign_q as i32),
+        back: true,
+        all_gcd: false,
+        normalize_pos: false,
+    };
+    relay::emit_stream_opt(&rel_cfg, false, true, |kind, a, b, t| {
+        match kind {
+            0 => e.x(t),
+            1 => e.cx(b, t),
+            _ => e.ccx(a, b, t),
+        }
+    }).expect("emit_t_final_n256: relay rev");
+
+    // Step 5: Exact reverse of `divmod_loop` -> restores `r_reg[0..129] = r_final`, clears `h[0]` and `t_out[j..127]`!
+    e.reverse(divmod_loop);
+}
+
+/// Complete coupled `W1` core (`k = 0 .. v_lim`, followed by `Hmr` erasure of `t_final` into `b_t_final`)!
+/// Entry: `r_lanes[0..n] = u`, `v_lanes[0] = 1`, `v_lanes[1..v_lim] = 0`, `sig_lane = 0`, `h_lanes = 0`.
+/// Exit:  `r_lanes[0..r_lim] = r_final`, `r_lanes[r_lim..n] = 0`, `v_lanes[0..v_lim] = T_final`,
+///        `sig_lane = sig_final`, `h_lanes = 0`.
+pub fn emit_w1_core(e: &mut Emit, p: &WalkParams, cfg: WalkConfig) {
+    emit_w1_level_0(e, p);
+    for k in 1..p.v_lim {
+        if k >= 2 && k <= cfg.k_fast_w1 {
+            emit_w1_level_fast(e, p, k, cfg);
+        } else {
+            emit_w1_level_exact(e, p, k, cfg);
+        }
+    }
+    // Erase `t_final` (`r_lanes[r_lim..n]` reversed) into `b_t_final[0..v_lim]`!
+    let t_fin = p.t_reg(p.v_lim);
+    for (j, &q) in t_fin.iter().enumerate() {
+        e.hmr(q, p.b_t_final(j));
+    }
+}
+
+/// Complete coupled `W2` core (`emit_t_final` + repay `b_t_final`, then `k = v_lim - 1` down to `0`)!
+/// Entry: `r_lanes[0..r_lim] = r_final`, `r_lanes[r_lim..n] = 0`, `v_lanes[0..v_lim] = T_final`,
+///        `sig_lane = sig_final`, `h_lanes = 0`.
+/// Exit:  `r_lanes[0..n] = u`, `v_lanes[0] = 1`, `v_lanes[1..v_lim] = 0`, `sig_lane = 0`, `h_lanes = 0`,
+///        ALL private classical bits cleared via `BitStore0`!
+pub fn emit_w2_core(e: &mut Emit, p: &WalkParams, cfg: WalkConfig) {
+    if p.n == 16 {
+        emit_t_final_n16(e, p);
+    } else {
+        emit_t_final_n256(e, p);
+    }
+    // Repay & clear all `v_lim` `b_t_final` bits!
+    let t_fin = p.t_reg(p.v_lim);
+    for (j, &q) in t_fin.iter().enumerate() {
+        e.z_c(q, p.b_t_final(j));
+        e.bstore0(p.b_t_final(j));
+    }
+    for k in (1..p.v_lim).rev() {
+        if k >= 2 && k <= cfg.k_fast_w2 {
+            emit_w2_level_fast(e, p, k, cfg);
+        } else {
+            emit_w2_level_exact(e, p, k, cfg);
+        }
+    }
+    emit_w2_level_0(e, p);
+}
+
+/// Exact 16-bit `+977` carry toggle: `dst ^= [reg16 + 977 >= 2^16] == [reg16 >= 64559]` (~32 CCX, 0 Hmr).
+fn toggle_carry16_977(e: &mut Emit, reg16: &[u16], dst: u16, anc16: &[u16], dpool: &[u16]) {
+    const THRESH: u16 = 64559; // 65536 - 977 = 0xFC2F
+    assert_eq!(reg16.len(), 16);
+    assert_eq!(anc16.len(), 16);
+    for i in 0..16 {
+        if (THRESH >> i) & 1 == 1 {
+            e.x(anc16[i]);
+        }
+    }
+    e.cge(&[], reg16, anc16, dst, dpool);
+    for i in 0..16 {
+        if (THRESH >> i) & 1 == 1 {
+            e.x(anc16[i]);
+        }
+    }
+}
+
+/// Complete standalone Layer-3 `Q = 627, e = 18` `W1` (`max_q <= 626`, runs inside `Patch(0)`'s open `PushCondition(768)` scope).
+/// Entry (`1-in`): `q0..256 = u`, `q256..512 = w`, `q532 = carry16(w[0..16] + 977)`, `(512..627)\{532} = 0`.
+/// Exit (`1-cut`): `q0..129 = r_final`, `B_V_LANES_E18_627 = |v_final|`, `q503 = sig_v`, `q256..494 = w_0`,
+/// `132` clean `|0>` (`q129..256` + `H_LANES_627`), `18` `W1_ENTRY_HMR_E18` + private bits in `62552..=63999`.
+pub fn emit_w1_e18_627(e: &mut Emit, cfg: WalkConfig) {
+    let p = WalkParams::n256_e18_627();
+    let w16: Vec<u16> = (256..272).collect();
+    let anc16: Vec<u16> = (512..528).collect();
+    let dp16: Vec<u16> = (533..565).collect();
+    toggle_carry16_977(e, &w16, 532, &anc16, &dp16);
+    for &(q, b) in &W1_ENTRY_HMR_E18 {
+        e.hmr(q, b);
+    }
+    e.x(p.v_lanes[0]);
+    emit_w1_core(e, &p, cfg);
+}
+
+/// Complete standalone Layer-3 `Q = 627, e = 18` `W2` (`max_q <= 626`, runs inside `Patch(0)`'s open `PushCondition(768)` scope).
+/// Entry (`W2` pre-Hmr): `q0..129 = r_final`, `B_V_LANES_E18_627 = |v_final|`, `q503 = sig_v`, `q256..494 = λ_0`,
+/// `q494..512 = λ[238..256]` (erased by `W2_ENTRY_HMR_E18`), `q129..256 + H_LANES_627 = 0`.
+/// Exit (`7-cut`): `q0..256 = u`, `q256..494 = λ_0`, `q532 = carry16(u[0..16] + 977)`, `132` clean `|0>`,
+/// ALL private bits in `62552..=63999` `BitStore0`-cleared!
+pub fn emit_w2_e18_627(e: &mut Emit, cfg: WalkConfig) {
+    let p = WalkParams::n256_e18_627();
+    let u16_lo: Vec<u16> = (0..16).collect();
+    let anc16: Vec<u16> = (512..528).collect();
+    let dp16: Vec<u16> = (533..565).collect();
+    for &(q, b) in &W2_ENTRY_HMR_E18 {
+        e.hmr(q, b);
+    }
+    emit_w2_core(e, &p, cfg);
+    e.x(p.v_lanes[0]);
+    toggle_carry16_977(e, &u16_lo, 532, &anc16, &dp16);
+}
+
+/// Standalone `Q = 626, e = 19, Sym-(128, 128)` `t_final` Case B (`T_final[127] == 1, r_final < T_final`)
+/// using STRICTLY 4 clean helpers `h[0..4]` (`max_q <= 625`, `0` Hmr, handles all `bl(t_final) == 128`!).
+pub fn emit_t_final_sym128_lt(
+    e: &mut Emit,
+    r_reg: &[u16],   // 128 bits (`r_final < T_final < 2^128`)
+    t_big: &[u16],   // 128 bits (`T_final`, `2^127 <= T_final < 2^128`)
+    t_out: &[u16],   // 128 clean bits -> `t_final` (incl. `bl(t_final) == 128`!)
+    h4: [u16; 4],    // EXACTLY 4 clean helpers!
+    dpool: &[u16],   // 237 dirty passenger bits (`256..493`)
+) {
+    let n = 128usize;
+    assert_eq!(r_reg.len(), n);
+    assert_eq!(t_big.len(), n);
+    assert_eq!(t_out.len(), n);
+    let mut l_vec: Vec<i32> = t_big.iter().map(|&q| q as i32).collect();
+    l_vec.push(h4[0] as i32);
+    let mut r_vec: Vec<i32> = r_reg.iter().map(|&q| q as i32).collect();
+    r_vec.push(h4[1] as i32);
+    let loan_vec: Vec<i32> = dpool.iter().map(|&q| q as i32).collect();
+    let sign_q = h4[2];
+    let fire_q = h4[3];
+
+    // Prelude (exact `relay.rs` prelude on `n = 128`):
+    {
+        let high = r_reg[n - 1];
+        e.cx(high, sign_q);
+        e.x(high);
+        e.clt(&[high], &t_big[1..n], &r_reg[..n - 1], sign_q, dpool);
+        e.x(high);
+        for &q in t_big { e.x(q); }
+        e.cadd_mod(&[sign_q], t_big, r_reg, dpool);
+        for &q in t_big { e.x(q); }
+        for &q in r_reg { e.cx(sign_q, q); }
+        e.x(h4[1]);
+    }
+    let wg_cfg = walkgen::Cfg {
+        n,
+        kind: walkgen::Kind::Inner { real: 6 },
+        tags: 7,
+        l: l_vec.clone(),
+        r: r_vec.clone(),
+        loan: loan_vec.clone(),
+        ws_tag: vec![
+            t_out[0] as i32, t_out[1] as i32, t_out[2] as i32,
+            t_out[3] as i32, t_out[4] as i32, t_out[5] as i32, -1,
+        ],
+        sign: sign_q as i32,
+        fire: fire_q as i32,
+        tst: t_out[6] as i32,
+        aux: -1,
+    };
+    walkgen::run(&wg_cfg, &mut |row| match row[0] {
+        OP_X => e.x(row[1]),
+        OP_CX => e.cx(row[1], row[2]),
+        OP_CCX => e.ccx(row[1], row[2], row[3]),
+        other => panic!("unexpected walkgen row {}", other),
+    }).expect("emit_t_final_sym128_lt: walkgen 128");
+    e.x(sign_q);
+
+    let u_lsb: Vec<u16> = (1..=n).rev().map(|j| l_vec[j] as u16).collect();
+    let w_lsb: Vec<u16> = (1..=n).rev().map(|j| r_vec[j] as u16).collect();
+    let apply_sign = |e: &mut Emit| {
+        for &q in &w_lsb { e.x(q); }
+        e.cadd_mod(&[sign_q], &w_lsb, &u_lsb, dpool);
+        for &q in &w_lsb { e.x(q); }
+        for &q in &u_lsb { e.cx(sign_q, q); }
+    };
+    apply_sign(e);
+
+    let ov = h4[3];
+    let ge = r_reg[0];
+    let en_even = t_big[0];
+    emit_mul_p_mod_todd(e, w_lsb[0], t_out, &w_lsb, &u_lsb, 0, 0, &[], ov, ge, dpool);
+    e.x(en_even);
+    {
+        let toggle = |e: &mut Emit| {
+            e.x(w_lsb[0]);
+            e.ccx(w_lsb[0], w_lsb[1], en_even);
+            e.x(w_lsb[0]);
+        };
+        toggle(e);
+        emit_mul_p_mod_todd(e, en_even, t_out, &w_lsb, &u_lsb, 1, 1, &[], ov, ge, dpool);
+        emit_crt_lift_2e(e, en_even, t_out, &w_lsb, &u_lsb, 1, 1, &[], ov, ge, dpool);
+        toggle(e);
+    }
+    {
+        let toggle = |e: &mut Emit| {
+            e.zero_test(&[], &w_lsb[..2], en_even, dpool);
+            e.zero_test(&[], &w_lsb[..6], en_even, dpool);
+        };
+        toggle(e);
+        e.ctz_and_norm_right(&[en_even], &w_lsb[2..n], &w_lsb[..2], dpool);
+        emit_mul_p_mod_todd(e, en_even, t_out, &w_lsb, &u_lsb, 2, 5, &w_lsb[..2], ov, ge, dpool);
+        emit_crt_lift_2e(e, en_even, t_out, &w_lsb, &u_lsb, 2, 5, &w_lsb[..2], ov, ge, dpool);
+        e.un_ctz_and_norm_right(&[en_even], &w_lsb[2..n], &w_lsb[..2], dpool);
+        toggle(e);
+    }
+    {
+        let toggle = |e: &mut Emit| {
+            e.zero_test(&[], &w_lsb[..6], en_even, dpool);
+            e.zero_test(&[], &w_lsb[..32], en_even, dpool);
+        };
+        toggle(e);
+        e.ctz_and_norm_right(&[en_even], &w_lsb[6..n], &w_lsb[..5], dpool);
+        emit_mul_p_mod_todd(e, en_even, t_out, &w_lsb, &u_lsb, 6, 31, &w_lsb[..5], ov, ge, dpool);
+        emit_crt_lift_2e(e, en_even, t_out, &w_lsb, &u_lsb, 6, 31, &w_lsb[..5], ov, ge, dpool);
+        e.un_ctz_and_norm_right(&[en_even], &w_lsb[6..n], &w_lsb[..5], dpool);
+        toggle(e);
+    }
+    e.x(en_even);
+    e.reverse(apply_sign);
+
+    let rel_cfg = relay::SignedRelayCfg {
+        n,
+        l: l_vec,
+        r: r_vec,
+        loan: loan_vec,
+        fire: fire_q as i32,
+        sign: Some(sign_q as i32),
+        back: true,
+        all_gcd: false,
+        normalize_pos: false,
+    };
+    relay::emit_stream_opt(&rel_cfg, false, true, |kind, a, b, t| match kind {
+        0 => e.x(t),
+        1 => e.cx(b, t),
+        _ => e.ccx(a, b, t),
+    }).expect("emit_t_final_sym128_lt: relay rev 128");
+}
+
+// =================================================================================================
+// BAND A FAST LEVELS (`2 <= k <= k_fast`, 1 SINGLE `case123` CALL PER LEVEL IN BOTH `W1` AND `W2`!)
+// =================================================================================================
+
+#[inline]
+pub fn band_a_wb(p: &WalkParams, k: usize) -> usize {
+    let extra_len = p.v_lim - 1 - k;
+    assert!(extra_len >= 8, "band_a_wb requires extra_v.len() >= 8 (k={}, extra={})", k, extra_len);
+    38.min(extra_len - 3)
+}
+
+/// Add (`!is_sub`) or subtract (`is_sub`) `(src << shift_left) >> shift_right` into `acc` (`mod 2^{acc.len()}`).
+fn emit_add_shifted_hi(
+    e: &mut Emit,
+    ctrls: &[u16],
+    src: &[u16],
+    acc: &[u16],
+    net_left_shift: isize,
+    is_sub: bool,
+    tmp_c: u16,
+    dpool: &[u16],
+) {
+    if net_left_shift >= 0 {
+        let sl = net_left_shift as usize;
+        if sl >= acc.len() { return; }
+        let acc_hi = &acc[sl..];
+        let s = &src[..src.len().min(acc_hi.len())];
+        if s.is_empty() { return; }
+        if is_sub {
+            e.csub_asym(ctrls, s, acc_hi, tmp_c, dpool);
+        } else {
+            e.cadd_asym(ctrls, s, acc_hi, tmp_c, dpool);
+        }
+    } else {
+        let sr = (-net_left_shift) as usize;
+        if sr >= src.len() { return; }
+        let s = &src[sr..];
+        let s = &s[..s.len().min(acc.len())];
+        if s.is_empty() { return; }
+        if is_sub {
+            e.csub_asym(ctrls, s, acc, tmp_c, dpool);
+        } else {
+            e.cadd_asym(ctrls, s, acc, tmp_c, dpool);
+        }
+    }
+}
+
+/// Exact compile-time count of active terms emitted by `emit_mac_prod_hi`.
+#[inline]
+pub fn count_mac_active(a_len: usize, b_len: usize, acc_len: usize, sh_bit: usize) -> usize {
+    let mut active = 0usize;
+    for i in 0..b_len {
+        let net_left = i as isize - sh_bit as isize;
+        let has_bits = if net_left >= 0 {
+            (net_left as usize) < acc_len && a_len > 0
+        } else {
+            ((-net_left) as usize) < a_len
+        };
+        if has_bits { active += 1; }
+    }
+    active
+}
+
+/// Optional emission-time test/certification hooks (all `None`/`false` by default -> zero effect on production circuits).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WalkTestHooks {
+    pub f_one_sided_override: Option<bool>,
+    pub f_guard_override: Option<usize>,
+    pub f_wb_cap: Option<usize>,
+    pub f_passenger_guard_neg_ctrl: bool,
+    pub w1_flip_ehi_k: Option<usize>,
+    pub shared_flip_ehi_k: Option<usize>,
+    pub qrom_plus_delta: Option<(usize, u64)>,
+    pub qwant_plus1_k: Option<usize>,
+    pub w2_force_g1_zero_k: Option<usize>,
+    pub w2_force_g2_zero_k: Option<usize>,
+}
+
+thread_local! {
+    static WALK_TEST_HOOKS: std::cell::Cell<WalkTestHooks> = std::cell::Cell::new(WalkTestHooks::default());
+}
+
+#[doc(hidden)]
+pub fn with_test_hooks<R>(hooks: WalkTestHooks, f: impl FnOnce() -> R) -> R {
+    let prev = WALK_TEST_HOOKS.with(|c| c.replace(hooks));
+    struct Reset(WalkTestHooks);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WALK_TEST_HOOKS.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Reset(prev);
+    f()
+}
+
+#[inline]
+fn current_test_hooks() -> WalkTestHooks {
+    WALK_TEST_HOOKS.with(|c| c.get())
+}
+
+/// Top-word truncated MAC: `acc ±= sum_{i=0}^{b_reg.len()-1} b_reg[i] * floor((a_reg << i) / 2^{sh_bit}) (mod 2^{acc.len()})`.
+/// Returns the number of active terms (`a_reg.len() + i > sh_bit` and `i < sh_bit + acc.len()`).
+fn emit_mac_prod_hi(
+    e: &mut Emit,
+    ctrls: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    acc: &[u16],
+    sh_bit: usize,
+    is_sub: bool,
+    tmp_c: u16,
+    dpool: &[u16],
+) -> usize {
+    let mut active = 0usize;
+    let mut cc = Vec::with_capacity(ctrls.len() + 1);
+    for i in 0..b_reg.len() {
+        let net_left = i as isize - sh_bit as isize;
+        let has_bits = if net_left >= 0 {
+            (net_left as usize) < acc.len() && !a_reg.is_empty()
+        } else {
+            ((-net_left) as usize) < a_reg.len()
+        };
+        if !has_bits { continue; }
+        active += 1;
+        cc.clear();
+        cc.extend_from_slice(ctrls);
+        cc.push(b_reg[i]);
+        emit_add_shifted_hi(e, &cc, a_reg, acc, net_left, is_sub, tmp_c, dpool);
+    }
+    active
+}
+
+/// Exact shared `W1` Step 2 / `W2` Step 6 signed top-word MAC computing `(out_ehi, out_elo)`!
+/// Uses low walk-state lanes `r_reg[..g]` (never read by this MAC) as guard bits so `W1` and `W2`
+/// evaluate the exact same rounding function independent of passenger-lane values.
+/// Preconditions:
+/// - `t_ext` (`k + 1` bits) + `h_ov` (`1` bit) hold `T_hat = t_old + q_hat * T_old` (when `fire1 == 1`).
+/// - `en_mac == fire1 & (!h_ov)` (`h_ov == 1` => `e_hi = 0, e_lo = 1`, handled by `CX(h_ov, out_elo)`!).
+/// - `acc` (`wb + 2` bits) and `tmp_c` (`1` bit) are clean `0`, disjoint from `r_reg, t_big, t_ext, en_mac, h_ov, out_ehi, out_elo`.
+#[allow(clippy::too_many_arguments)]
+fn emit_w1_mac_ehi_elo(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    wb: usize,
+    en_mac: u16,
+    h_ov: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_ext: &[u16],
+    acc: &[u16],
+    tmp_c: u16,
+    out_ehi: u16,
+    out_elo: u16,
+    dpool: &[u16],
+    is_w1: bool,
+) {
+    let m = p.n - k;
+    let hooks = current_test_hooks();
+    let g = hooks.f_guard_override.unwrap_or_else(|| {
+        if p.n >= 64 && r_reg.len() >= 14 { 10usize } else { 0usize }
+    });
+    let sh_bit = p.n - wb - g;
+    let (acc_full, dpool_r): (Vec<u16>, &[u16]) = if hooks.f_passenger_guard_neg_ctrl {
+        let mut v = Vec::with_capacity(g + acc.len());
+        v.extend_from_slice(&dpool[..g]);
+        v.extend_from_slice(acc);
+        (v, &dpool[g..])
+    } else {
+        if g > 0 {
+            assert!(
+                m >= wb + 2 * g && r_reg.len() >= g && sh_bit >= (t_ext.len() - 1) + g,
+                "emit_w1_mac_ehi_elo: guard bits r_reg[..{}] overlap MAC read (k={}, m={}, wb={}, sh_bit={}, t_ext={})",
+                g, k, m, wb, sh_bit, t_ext.len()
+            );
+            debug_assert!(r_reg[..g].iter().all(|q| !dpool.contains(q)));
+        }
+        let mut v = Vec::with_capacity(g + acc.len());
+        v.extend_from_slice(&r_reg[..g]);
+        v.extend_from_slice(acc);
+        (v, dpool)
+    };
+    let p_hi = p.p_shr_u128(sh_bit) as u64;
+    let t_old_net_left = (m - 1) as isize - sh_bit as isize;
+    let use_one_sided = hooks.f_one_sided_override.unwrap_or(true);
+    let (c_part1, c_part2) = if use_one_sided {
+        // Strict one-sided downward margin:
+        //   `d_guard <= 2^g - 1`, `floor(P/2^sh) <= P/2^sh`,
+        //   `(r*T_hat)/2^sh - mac_hi(r, T_hat) < a1_exact + 2`,
+        //   `(T_old << (m-1))/2^sh - floor(...) < 1`.
+        // Subtracting `margin_1 = (2^g - 1) + a1_exact + 3` (`(1 << g) + a1_exact + 2` for `g > 0`,
+        // `a1_exact + 3` for `g == 0`, with `0` added in `f_part2`) proves
+        // `acc_1 < F_exact(T_hat)/2^sh` and `acc_2 < F_exact(T_hat - T_old)/2^sh` strictly.
+        let a1_exact = count_mac_active(r_reg.len(), t_ext.len(), acc_full.len(), sh_bit) as u64;
+        let guard_max = if g > 0 { (1u64 << g) - 1 } else { 0 };
+        let margin_1 = guard_max + a1_exact + 3;
+        (p_hi - margin_1, 0u64)
+    } else {
+        let d_center = if g > 0 { 1u64 << (g - 1) } else { 0 };
+        let active_1 = (wb + g).min(k + 1);
+        let bias_1 = (active_1 / 4) as u64;
+        (p_hi - bias_1 - d_center, bias_1)
+    };
+
+    // Overflow `h_ov == 1` => `T_hat >= 2^{k + 1} > T_want` => `e_hi = 0, e_lo = 1` unconditionally!
+    e.cx(h_ov, out_elo);
+
+    let f_part1 = |e: &mut Emit| {
+        e.cadd_const_u64(&[en_mac], &acc_full, c_part1, dpool_r);
+        let _a1 = emit_mac_prod_hi(e, &[en_mac], r_reg, t_ext, &acc_full, sh_bit, true, tmp_c, dpool_r);
+        emit_add_shifted_hi(e, &[en_mac], t_big, &acc_full, t_old_net_left, true, tmp_c, dpool_r);
+    };
+    let f_part2 = |e: &mut Emit| {
+        if c_part2 > 0 {
+            e.cadd_const_u64(&[en_mac], &acc_full, c_part2, dpool_r);
+        }
+        let _a2 = emit_mac_prod_hi(e, &[en_mac], r_reg, t_big, &acc_full, sh_bit, false, tmp_c, dpool_r);
+    };
+
+    f_part1(e);
+    // `e_hi = en_mac & [F(T_hat) >= 0] = en_mac & (!acc[wb + 1])`
+    e.x(acc[wb + 1]);
+    e.ccx(en_mac, acc[wb + 1], out_ehi);
+    e.x(acc[wb + 1]);
+    if (is_w1 && hooks.w1_flip_ehi_k == Some(k)) || hooks.shared_flip_ehi_k == Some(k) {
+        e.cx(en_mac, out_ehi);
+    }
+
+    f_part2(e);
+    // `e_lo = en_mac & [F(T_hat - T_old) < 0] = en_mac & acc[wb + 1]`
+    e.ccx(en_mac, acc[wb + 1], out_elo);
+
+    e.reverse(f_part2);
+    e.reverse(f_part1);
+}
+
+// =================================================================================================
+// BUCKETED SINGLE-PASS `q_hat` / `T_hat` ENGINE FOR BAND A (`3..7` BUCKETS INSTEAD OF `28` `d`-BRANCHES!)
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum DBucket {
+    Range { d_lo: usize, d_hi: usize, w: usize },
+    QhiRange { d_lo: usize, d_hi: usize, w: usize },
+    ExactSingle { d: usize },
+}
+
+/// True iff level `k` uses direct `q_want = floor((P + r_lo*T - r*t) / (r*T))` (zero `h_ov`, zero `MAC`,
+/// zero `b_ov`/`b_sbit` Hmr, and `W2` Step 5+6 = 1x `e.reverse(emit_compute_t_want_bucketed)`!).
+#[inline]
+pub fn is_direct_qwant(p: &WalkParams, k: usize, cfg: WalkConfig) -> bool {
+    p.n == 256 && cfg.k_fast_w1 >= 70 && cfg.k_fast_w2 >= 70 && k >= 25 && k <= 58
+}
+
+/// Band C `QhiRange` bucket schedule (`p.n >= 64`, `extra_len >= 11` => `k <= 115`, ZERO extra `λ`!).
+/// Sized to `W2 Step D` clean pool `avail_pool = 2 + extra_len` (`rem.len() = w + 2` unsigned!).
+fn bucket_plan_band_c(p: &WalkParams, k: usize, d_cap: usize, extra_len: usize) -> Vec<DBucket> {
+    let d_lim = k.min(d_cap);
+    if p.n < 64 || extra_len < 11 {
+        return (0..d_lim).map(|d| DBucket::ExactSingle { d }).collect();
+    }
+    let d_bucket_lim = d_lim.min(k.saturating_sub(1));
+    let avail_pool = 2 + extra_len;
+    let m = p.n - k;
+    let mut out = Vec::new();
+    let mut d_lo = 0usize;
+    while d_lo < d_bucket_lim {
+        let mut chosen: Option<DBucket> = None;
+        for &span_try in &[4usize, 2] {
+            let s_eff = span_try.min(d_bucket_lim - d_lo);
+            if s_eff < 2 { continue; }
+            let d_hi = d_lo + s_eff - 1;
+            let w = d_hi + 5;
+            if k - d_lo <= w + 4 || m <= w { continue; }
+            let b_d = ceil_log2(s_eff);
+            let q_extra = s_eff + 1;
+            let rem_extra = (w + 2).saturating_sub(d_lo + 1);
+            let need = q_extra + rem_extra + b_d + 2;
+            if need <= avail_pool {
+                chosen = Some(DBucket::QhiRange { d_lo, d_hi, w });
+                break;
+            }
+        }
+        if let Some(bkt) = chosen {
+            let d_hi = match bkt {
+                DBucket::QhiRange { d_hi, .. } => d_hi,
+                _ => unreachable!(),
+            };
+            out.push(bkt);
+            d_lo = d_hi + 1;
+        } else {
+            out.push(DBucket::ExactSingle { d: d_lo });
+            d_lo += 1;
+        }
+    }
+    if d_lim == k {
+        out.push(DBucket::ExactSingle { d: k - 1 });
+    }
+    out
+}
+
+/// Deterministic bucket schedule for Direct `q_want` (`k = 25..=70`, frequency-weighted `w_pad = max(26 - d_lo, 10)`).
+/// `pool_all = [h[1..=4], extra_v...]` (`avail_pool = 4 + extra_len >= 60`); `d_lim = d_cap < k` (`0` `ExactSingle`!).
+fn bucket_plan_qwant(p: &WalkParams, k: usize, d_cap: usize) -> Vec<DBucket> {
+    let d_lim = k.saturating_sub(1).min(d_cap);
+    let extra_len = p.v_lim - 1 - k;
+    let avail_pool = 4 + extra_len;
+    let mut out = Vec::new();
+    let mut d_lo = 0usize;
+    while d_lo < d_lim {
+        let mut chosen = None;
+        for &span_try in &[8usize, 4, 2, 1] {
+            let s_eff = span_try.min(d_lim - d_lo);
+            if s_eff == 0 { continue; }
+            let d_hi = d_lo + s_eff - 1;
+            let b_d = ceil_log2(s_eff);
+            let w_pad = 28usize.saturating_sub(d_lo).max(10);
+            let w = (d_hi + w_pad).min(p.n - d_lo);
+            let q_extra = s_eff + 1;
+            let rem_extra = (w + 1).saturating_sub(d_lo + 1);
+            let need = q_extra + rem_extra + w + b_d + 2;
+            if need <= avail_pool {
+                chosen = Some((d_hi, w));
+                break;
+            }
+        }
+        let (d_hi, w) = chosen.expect("bucket_plan_qwant: avail_pool too small");
+        out.push(DBucket::Range { d_lo, d_hi, w });
+        d_lo = d_hi + 1;
+    }
+    out
+}
+
+/// Deterministic bucket schedule identical across `W1 Step 1`, `W2 Step 5`, and `W2 Step 6` at level `k`.
+/// Sized to the tightest clean pool `avail_pool = 1 + extra_v.len()` (`W2 Step 5` with `h_ehi, h_elo, h_ov` live).
+/// Uses `Range` (`top_mac`) when `span >= 4` fits, then `QhiRange` (`emit_q_hi_into_rem`, ZERO `d_prod`!) for `k = 71..103`!
+fn bucket_plan(p: &WalkParams, k: usize, d_cap: usize) -> Vec<DBucket> {
+    let eff_d_cap = if d_cap < usize::MAX && k >= 97 {
+        d_cap.min(20)
+    } else if d_cap < usize::MAX && k > 70 {
+        d_cap.min(22)
+    } else {
+        d_cap
+    };
+    let d_lim = k.min(eff_d_cap);
+    let d_bucket_lim = d_lim.min(k.saturating_sub(1)); // exclude `d == k - 1` (`T_old == 1`, handled as ExactSingle)
+    let extra_len = p.v_lanes.len() - 1 - k;
+    let avail_pool = 1 + extra_len;
+    let m = p.n - k;
+    let mut out = Vec::new();
+    let mut d_lo = 0usize;
+    while d_lo < d_bucket_lim {
+        let mut chosen: Option<DBucket> = None;
+        for &span_try in &[8usize, 4] {
+            let s_eff = span_try.min(d_bucket_lim - d_lo);
+            if s_eff < 2 { continue; }
+            let d_hi = d_lo + s_eff - 1;
+            let b_d = ceil_log2(s_eff);
+            let w_pad = if d_hi <= 3 { 7 } else if d_hi <= 11 { 8 } else { 9 };
+            let w = (d_hi + w_pad).min(p.n - d_lo);
+            let q_extra = s_eff + 1;
+            let rem_extra = (w + 3).saturating_sub(d_lo + 1);
+            let need = q_extra + rem_extra + w + b_d + 2;
+            if need <= avail_pool {
+                chosen = Some(DBucket::Range { d_lo, d_hi, w });
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for &span_try in &[8usize, 4, 2] {
+                let s_eff = span_try.min(d_bucket_lim - d_lo);
+                if s_eff < 2 { continue; }
+                let d_hi = d_lo + s_eff - 1;
+                let w = d_hi + 5;
+                if k - d_lo <= w + 4 || m <= w { continue; }
+                let b_d = ceil_log2(s_eff);
+                let q_extra = s_eff + 1;
+                let rem_extra = (w + 3).saturating_sub(d_lo + 1);
+                let need = q_extra + rem_extra + b_d + 2;
+                if need <= avail_pool {
+                    chosen = Some(DBucket::QhiRange { d_lo, d_hi, w });
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() {
+            let s_eff = 2usize.min(d_bucket_lim - d_lo);
+            if s_eff >= 2 {
+                let d_hi = d_lo + s_eff - 1;
+                let b_d = ceil_log2(s_eff);
+                let w_pad = if d_hi <= 3 { 7 } else if d_hi <= 11 { 8 } else { 9 };
+                let w = (d_hi + w_pad).min(p.n - d_lo);
+                let q_extra = s_eff + 1;
+                let rem_extra = (w + 3).saturating_sub(d_lo + 1);
+                let need = q_extra + rem_extra + w + b_d + 2;
+                if need <= avail_pool {
+                    chosen = Some(DBucket::Range { d_lo, d_hi, w });
+                }
+            }
+        }
+        if let Some(bkt) = chosen {
+            let d_hi = match bkt {
+                DBucket::Range { d_hi, .. } | DBucket::QhiRange { d_hi, .. } => d_hi,
+                DBucket::ExactSingle { d } => d,
+            };
+            out.push(bkt);
+            d_lo = d_hi + 1;
+        } else {
+            out.push(DBucket::ExactSingle { d: d_lo });
+            d_lo += 1;
+        }
+    }
+    if d_lim == k {
+        out.push(DBucket::ExactSingle { d: k - 1 });
+    }
+    out
+}
+
+/// Toggle `en_b ^= f1 & [d = clz_k(T_old) in d_lo..=d_hi]`.
+fn toggle_en_bucket(
+    e: &mut Emit,
+    f1: u16,
+    t_big: &[u16],
+    d_lo: usize,
+    d_hi: usize,
+    en_b: u16,
+    dpool: &[u16],
+) {
+    let k = t_big.len();
+    // `d >= d_lo` <=> `t_big[k - d_lo .. k] == 0`
+    if d_lo == 0 {
+        e.cx(f1, en_b);
+    } else {
+        e.zero_test(&[f1], &t_big[k - d_lo..k], en_b, dpool);
+    }
+    // XOR off `d > d_hi` <=> `t_big[k - 1 - d_hi .. k] == 0`
+    if d_hi + 1 < k {
+        e.zero_test(&[f1], &t_big[k - 1 - d_hi..k], en_b, dpool);
+    }
+}
+
+/// Bucketed single-pass `q_hat` (`q_want_mode = false`) or direct `q_want` (`q_want_mode = true`) calculator!
+/// Computes exact unshifted quotient (`d_hi + 2` bits) into `q_reg`, leaving `rem, d_prod, d_reg, in_d, tmp_c == 0`.
+#[allow(clippy::too_many_arguments)]
+fn compute_q_hat_bucket_ex(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_lo: usize,
+    d_hi: usize,
+    w: usize,
+    q_want_mode: bool,
+    en_b: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],
+    d_prod: &[u16],
+    d_reg: &[u16],
+    in_d: u16,
+    tmp_c: u16,
+    and_bit: Option<u16>,
+    dirty: &[u16],
+) {
+    let span = d_hi - d_lo + 1;
+    let b_d = d_reg.len();
+    let j_hi = k - d_lo;
+    let m = r_reg.len();
+    assert_eq!(q_reg.len(), d_hi + 2);
+    assert_eq!(rem.len(), w + 1);
+    assert_eq!(d_prod.len(), w);
+    let t_active = &t_big[..j_hi];
+    let t_sm_active = &t_small[..j_hi];
+    let sh_n = p.n - w;
+    let sh_d = p.n - d_lo - w;
+    let p_hi = p.p_shr_u128(sh_n) as u64;
+    let bias_d = (w.min(j_hi) / 4) as u64;
+    let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+    let dpool = make_dirty(
+        dirty,
+        &[],
+        &[&[en_b, in_d, tmp_c], &ab_excl, r_reg, t_active, t_sm_active, q_reg, rem, d_prod, d_reg],
+    );
+
+    // 1. Load `N_hi` (or `N_want_hi = P_hi + top_mac(r_lo, T) - top_mac(r, t)`) into `rem[0..w+1]`:
+    let n_init = |e: &mut Emit| {
+        if q_want_mode {
+            e.cadd_const_u64(&[en_b], rem, p_hi, &dpool);
+            let _ = emit_mac_prod_hi(e, &[en_b], &r_reg[..m - 1], t_active, rem, sh_n, false, tmp_c, &dpool);
+            let _ = emit_mac_prod_hi(e, &[en_b], r_reg, t_sm_active, rem, sh_n, true, tmp_c, &dpool);
+        } else {
+            e.cadd_const_u64(&[en_b], rem, p_hi + 1, &dpool);
+            let _ = emit_mac_prod_hi(e, &[en_b], r_reg, t_sm_active, rem, sh_n, true, tmp_c, &dpool);
+        }
+    };
+    n_init(e);
+
+    // 2. Normalize `t_active` left by `delta = clz(t_active) in 0..span` into `d_reg[0..b_d]`:
+    let norm_t = |e: &mut Emit| {
+        for b in (0..b_d).rev() {
+            let s = 1usize << b;
+            if s < span && s < j_hi {
+                e.zero_test(&[en_b], &t_active[j_hi - s..j_hi], d_reg[b], &dpool);
+                e.crot_left(&[en_b, d_reg[b]], t_active, s, &dpool);
+            }
+        }
+    };
+    norm_t(e);
+
+    // 3. Compute `D_hi = top_mac(r_old, T_norm, n - d_lo - w)` (+ `bias_d` in `q_want` mode) into `d_prod[0..w]`:
+    let d_init = |e: &mut Emit| {
+        let _ = emit_mac_prod_hi(e, &[en_b], r_reg, t_active, d_prod, sh_d, false, tmp_c, &dpool);
+        if q_want_mode && bias_d > 0 {
+            e.cadd_const_u64(&[en_b], d_prod, bias_d, &dpool);
+        }
+    };
+    d_init(e);
+
+    // Helper: `out ^= en & [rem[0..w+1] >= d_prod[0..w]]`
+    let cge_w1 = |e: &mut Emit, en: u16, out: u16| {
+        e.mcx_dirty(&[en, rem[w]], out, &dpool);
+        e.x(rem[w]);
+        e.cge(&[en, rem[w]], &rem[..w], d_prod, out, &dpool);
+        e.x(rem[w]);
+    };
+
+    let sub_d = |e: &mut Emit, c: u16, qb: u16| {
+        if let Some(ab) = and_bit {
+            e.ccx(c, qb, ab);
+            e.csub_asym(&[ab], d_prod, rem, tmp_c, &dpool);
+            e.ccx(c, qb, ab);
+        } else {
+            e.csub_asym(&[c, qb], d_prod, rem, tmp_c, &dpool);
+        }
+    };
+    let add_d = |e: &mut Emit, c: u16, qb: u16| {
+        if let Some(ab) = and_bit {
+            e.ccx(c, qb, ab);
+            e.cadd_asym(&[ab], d_prod, rem, tmp_c, &dpool);
+            e.ccx(c, qb, ab);
+        } else {
+            e.cadd_asym(&[c, qb], d_prod, rem, tmp_c, &dpool);
+        }
+    };
+
+    // 4. Restoring division of `N_hi * 2^{d_lo + delta}` by `D_hi` -> `q_reg = q_hat << (span - 1 - delta)`:
+    // 4a. `s = d + 1`: `rem >= 2 * D_hi` <=> `rem[1..w+1] >= D_hi`
+    e.cge(&[en_b], &rem[1..w + 1], d_prod, q_reg[d_hi + 1], &dpool);
+    if let Some(ab) = and_bit {
+        e.ccx(en_b, q_reg[d_hi + 1], ab);
+        e.csub_mod(&[ab], d_prod, &rem[1..w + 1], &dpool);
+        e.ccx(en_b, q_reg[d_hi + 1], ab);
+    } else {
+        e.csub_mod(&[en_b, q_reg[d_hi + 1]], d_prod, &rem[1..w + 1], &dpool);
+    }
+    // 4b. `s = d`: `rem >= D_hi`
+    cge_w1(e, en_b, q_reg[d_hi]);
+    sub_d(e, en_b, q_reg[d_hi]);
+    // 4c. Fixed `u = 1..=d_lo` shifts:
+    for u in 1..=d_lo {
+        e.crot_left(&[en_b], rem, 1, &dpool);
+        cge_w1(e, en_b, q_reg[d_hi - u]);
+        sub_d(e, en_b, q_reg[d_hi - u]);
+    }
+    // 4d. Dynamic `v = 1..span` shifts guarded by `in_d = en_b & [delta >= v]`:
+    if span > 1 {
+        e.cx(en_b, in_d);
+        let mut eq = EqPrefix::new(en_b, d_reg, &[], &dpool);
+        for v in 1..span {
+            eq.emit_eq(e, v - 1, in_d);
+            e.crot_left(&[in_d], rem, 1, &dpool);
+            cge_w1(e, in_d, q_reg[d_hi - d_lo - v]);
+            sub_d(e, in_d, q_reg[d_hi - d_lo - v]);
+        }
+        eq.emit_eq(e, span - 1, in_d);
+        eq.finish(e);
+    }
+
+    // 5. Reverse Step 4 WITHOUT touching `q_reg` (`rem_final -> N_hi`):
+    if span > 1 {
+        let mut eq = EqPrefix::new(en_b, d_reg, &[], &dpool);
+        eq.emit_eq(e, span - 1, in_d);
+        for v in (1..span).rev() {
+            add_d(e, in_d, q_reg[d_hi - d_lo - v]);
+            e.crot_right(&[in_d], rem, 1, &dpool);
+            eq.emit_eq(e, v - 1, in_d);
+        }
+        eq.finish(e);
+        e.cx(en_b, in_d);
+    }
+    for u in (1..=d_lo).rev() {
+        add_d(e, en_b, q_reg[d_hi - u]);
+        e.crot_right(&[en_b], rem, 1, &dpool);
+    }
+    add_d(e, en_b, q_reg[d_hi]);
+    if let Some(ab) = and_bit {
+        e.ccx(en_b, q_reg[d_hi + 1], ab);
+        e.cadd_mod(&[ab], d_prod, &rem[1..w + 1], &dpool);
+        e.ccx(en_b, q_reg[d_hi + 1], ab);
+    } else {
+        e.cadd_mod(&[en_b, q_reg[d_hi + 1]], d_prod, &rem[1..w + 1], &dpool);
+    }
+
+    // 6. Unshift `q_reg` right by `(span - 1 - delta)` (`rot_right(span - 1)` then `rot_left(delta)`):
+    if span > 1 {
+        e.crot_right(&[en_b], q_reg, span - 1, &dpool);
+        for b in 0..b_d {
+            let s = 1usize << b;
+            if s < span {
+                e.crot_left(&[en_b, d_reg[b]], q_reg, s, &dpool);
+            }
+        }
+    }
+    if q_want_mode && current_test_hooks().qwant_plus1_k == Some(k) {
+        e.cinc_dirty(&[en_b], q_reg, &dpool);
+    }
+
+    // 7. Uncompute `d_prod`, un-normalize `t_active` + `d_reg`, uncompute `rem`:
+    e.reverse(d_init);
+    e.reverse(norm_t);
+    e.reverse(n_init);
+}
+
+/// Zero-`d_prod` `QhiRange` bucketed `q_hat` calculator (`w = d_hi + 5`, `j_hi > w + 4`, `m > w`):
+/// Loads `Q_hi(r_hi) - t_top` into `rem[0..w]` and divides by in-place normalized `T_norm_hi = t_active[j_hi-w..j_hi]`!
+#[allow(clippy::too_many_arguments)]
+fn compute_q_hat_qhirange(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_lo: usize,
+    d_hi: usize,
+    w: usize,
+    en_b: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],
+    d_reg: &[u16],
+    in_d: u16,
+    c_bit: u16,
+    extra_q: &[u16],
+    dirty: &[u16],
+) {
+    let span = d_hi - d_lo + 1;
+    let b_d = d_reg.len();
+    let j_hi = k - d_lo;
+    let m = r_reg.len();
+    assert!(j_hi > w + 4 && m > w && span >= 2);
+    assert_eq!(q_reg.len(), d_hi + 2);
+    assert_eq!(rem.len(), w + 1);
+    let r_lo = &r_reg[m - w..m - 1];
+    let p_hi = p.p_shr_u128(p.n - (2 * w - 1));
+    let t_active = &t_big[..j_hi];
+    let t_top = &t_small[k - w + 1..j_hi]; // `w - 1 - d_lo = span + 3` bits, disjoint from `t_small[j_hi..k]` in `rem`!
+    let t_norm_lo = &t_active[j_hi - w..j_hi - 1];
+    let dpool = make_dirty(
+        dirty,
+        &[],
+        &[&[en_b, in_d, c_bit], r_reg, t_active, t_top, q_reg, rem, d_reg, extra_q],
+    );
+
+    // 1. Load `Q_hi - t_top` into `rem[0..w]` (`rem[w] == 0`!):
+    let n_init = |e: &mut Emit| {
+        emit_q_hi_into_rem(e, p, en_b, r_lo, &rem[..w], p_hi, c_bit, false, extra_q, &dpool, false);
+        if let Some((tk, delta)) = current_test_hooks().qrom_plus_delta {
+            if tk == k { e.cadd_const_u64(&[en_b], &rem[..w], delta, &dpool); }
+        }
+        e.csub_asym(&[en_b], t_top, &rem[..w], c_bit, &dpool);
+    };
+    n_init(e);
+
+    // 2. Normalize `t_active` left by `delta = clz(t_active) in 0..span` into `d_reg[0..b_d]`:
+    let norm_t = |e: &mut Emit| {
+        for b in (0..b_d).rev() {
+            let s = 1usize << b;
+            if s < span && s < j_hi {
+                e.zero_test(&[en_b], &t_active[j_hi - s..j_hi], d_reg[b], &dpool);
+                e.crot_left(&[en_b, d_reg[b]], t_active, s, &dpool);
+            }
+        }
+    };
+    norm_t(e);
+
+    // 3. Forward restoring division of `((Q_hi - t_top) * 2^{d + 1} + (2^{d + 1} - 1)) / T_norm_hi`:
+    //    `c_bit` is 100% clean `0` and idle during Steps 3 & 4 -> 1-ctrl `csub_norm_div` / `cadd_norm_div`!
+    let sub_nd = |e: &mut Emit, c: u16, qb: u16, win: &[u16]| {
+        e.ccx(c, qb, c_bit);
+        e.csub_norm_div(&[c_bit], t_norm_lo, win, &dpool);
+        e.ccx(c, qb, c_bit);
+    };
+    let add_nd = |e: &mut Emit, c: u16, qb: u16, win: &[u16]| {
+        e.ccx(c, qb, c_bit);
+        e.cadd_norm_div(&[c_bit], t_norm_lo, win, &dpool);
+        e.ccx(c, qb, c_bit);
+    };
+    // 3a. `s = d + 1` (weight `2^{d + 1}`, `rem[0..w] < 2 * T_norm_hi`, `rem[w] == 0`):
+    e.cge_norm_div(&[en_b], &rem[..w], t_norm_lo, q_reg[d_hi + 1], &dpool);
+    sub_nd(e, en_b, q_reg[d_hi + 1], &rem[..w]);
+    // 3b. Fixed `u = 0..=d_lo` (`d_lo + 1` shifts, feeding `1` into `rem[0]`!):
+    for u in 0..=d_lo {
+        e.crot_left(&[en_b], rem, 1, &dpool);
+        e.cx(en_b, rem[0]);
+        e.cge_norm_div(&[en_b], rem, t_norm_lo, q_reg[d_hi - u], &dpool);
+        sub_nd(e, en_b, q_reg[d_hi - u], rem);
+    }
+    // 3c. Dynamic `v = 1..span` (`delta` shifts):
+    e.cx(en_b, in_d);
+    {
+        let mut eq = EqPrefix::new(en_b, d_reg, &[], &dpool);
+        for v in 1..span {
+            eq.emit_eq(e, v - 1, in_d);
+            e.crot_left(&[in_d], rem, 1, &dpool);
+            e.cx(in_d, rem[0]);
+            e.cge_norm_div(&[in_d], rem, t_norm_lo, q_reg[d_hi - d_lo - v], &dpool);
+            sub_nd(e, in_d, q_reg[d_hi - d_lo - v], rem);
+        }
+        eq.emit_eq(e, span - 1, in_d);
+        eq.finish(e);
+    }
+
+    // 4. Reverse Step 3 WITHOUT touching `q_reg` (`rem_final -> Q_hi - t_top`):
+    {
+        let mut eq = EqPrefix::new(en_b, d_reg, &[], &dpool);
+        eq.emit_eq(e, span - 1, in_d);
+        for v in (1..span).rev() {
+            add_nd(e, in_d, q_reg[d_hi - d_lo - v], rem);
+            e.cx(in_d, rem[0]);
+            e.crot_right(&[in_d], rem, 1, &dpool);
+            eq.emit_eq(e, v - 1, in_d);
+        }
+        eq.finish(e);
+    }
+    e.cx(en_b, in_d);
+    for u in (0..=d_lo).rev() {
+        add_nd(e, en_b, q_reg[d_hi - u], rem);
+        e.cx(en_b, rem[0]);
+        e.crot_right(&[en_b], rem, 1, &dpool);
+    }
+    add_nd(e, en_b, q_reg[d_hi + 1], &rem[..w]);
+
+    // 5. Unshift `q_reg` right by `(span - 1 - delta)`:
+    e.crot_right(&[en_b], q_reg, span - 1, &dpool);
+    for b in 0..b_d {
+        let s = 1usize << b;
+        if s < span {
+            e.crot_left(&[en_b, d_reg[b]], q_reg, s, &dpool);
+        }
+    }
+
+    // 6. Un-normalize `t_active` + `d_reg`, uncompute `rem`:
+    e.reverse(norm_t);
+    e.reverse(n_init);
+}
+
+/// Zero-`d_prod` `QhiRange` `W2 Step 5` check: computes `(out_ehi, out_elo)` in ONE pass (`rem.len() == w + 3`)!
+/// Uses the EXACT same `extra_q.len()` as `compute_q_hat_qhirange` so `Q_hi` is bit-for-bit identical in `W1` & `W2`!
+#[allow(clippy::too_many_arguments)]
+fn check_q_hat_qhirange(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_lo: usize,
+    d_hi: usize,
+    w: usize,
+    en_b: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],
+    d_reg: &[u16],
+    in_d: u16,
+    c_bit: u16,
+    out_ehi: u16,
+    out_elo: u16,
+    extra_q: &[u16],
+    dirty: &[u16],
+) {
+    let span = d_hi - d_lo + 1;
+    let b_d = d_reg.len();
+    let j_hi = k - d_lo;
+    let m = r_reg.len();
+    assert!(j_hi > w + 4 && m > w && span >= 2);
+    assert_eq!(q_reg.len(), d_hi + 2);
+    assert_eq!(rem.len(), w + 3);
+    let r_lo = &r_reg[m - w..m - 1];
+    let p_hi = p.p_shr_u128(p.n - (2 * w - 1));
+    let t_active = &t_big[..j_hi];
+    let t_top = &t_small[k - w + 1..j_hi];
+    let t_norm_hi = &t_active[j_hi - w..j_hi];
+    let dpool = make_dirty(
+        dirty,
+        &[],
+        &[&[en_b, in_d, c_bit, out_ehi, out_elo], r_reg, t_active, t_top, q_reg, rem, d_reg, extra_q],
+    );
+
+    let step_fwd = |e: &mut Emit| {
+        emit_q_hi_into_rem(e, p, en_b, r_lo, &rem[..w], p_hi, c_bit, false, extra_q, &dpool, false);
+        if let Some((tk, delta)) = current_test_hooks().qrom_plus_delta {
+            if tk == k { e.cadd_const_u64(&[en_b], &rem[..w], delta, &dpool); }
+        }
+        e.csub_asym(&[en_b], t_top, &rem[..w], c_bit, &dpool);
+        for b in (0..b_d).rev() {
+            let s = 1usize << b;
+            if s < span && s < j_hi {
+                e.zero_test(&[en_b], &t_active[j_hi - s..j_hi], d_reg[b], &dpool);
+                e.crot_left(&[en_b, d_reg[b]], t_active, s, &dpool);
+            }
+        }
+        // Align `q_reg` left by `(span - 1 - delta)`:
+        for b in (0..b_d).rev() {
+            let s = 1usize << b;
+            if s < span {
+                e.crot_right(&[en_b, d_reg[b]], q_reg, s, &dpool);
+            }
+        }
+        e.crot_left(&[en_b], q_reg, span - 1, &dpool);
+
+        // Signed `(w + 3)`-bit shift-and-subtract (`extra_q[0]` clean -> 1-ctrl `csub_asym`!):
+        let ab_opt = extra_q.first().copied();
+        let sub_t = |e: &mut Emit, c: u16, qb: u16| {
+            if let Some(ab) = ab_opt {
+                e.ccx(c, qb, ab);
+                e.csub_asym(&[ab], t_norm_hi, rem, c_bit, &dpool);
+                e.ccx(c, qb, ab);
+            } else {
+                e.csub_asym(&[c, qb], t_norm_hi, rem, c_bit, &dpool);
+            }
+        };
+        sub_t(e, en_b, q_reg[d_hi + 1]);
+        for u in 0..=d_lo {
+            e.ccx(en_b, rem[w + 1], rem[w + 2]);
+            e.crot_left(&[en_b], rem, 1, &dpool);
+            e.cx(en_b, rem[0]);
+            sub_t(e, en_b, q_reg[d_hi - u]);
+        }
+        e.cx(en_b, in_d);
+        let mut eq = EqPrefix::new(en_b, d_reg, &[], &dpool);
+        for v in 1..span {
+            eq.emit_eq(e, v - 1, in_d);
+            e.ccx(in_d, rem[w + 1], rem[w + 2]);
+            e.crot_left(&[in_d], rem, 1, &dpool);
+            e.cx(in_d, rem[0]);
+            sub_t(e, in_d, q_reg[d_hi - d_lo - v]);
+        }
+        eq.emit_eq(e, span - 1, in_d);
+        eq.finish(e);
+    };
+
+    step_fwd(e);
+
+    // Read `(out_ehi, out_elo)` from signed `rem in [-T_norm_hi, 2 * T_norm_hi)`:
+    e.ccx(en_b, rem[w + 2], out_ehi);
+    e.x(rem[w + 2]);
+    e.mcx_dirty(&[en_b, rem[w + 2], rem[w]], out_elo, &dpool);
+    e.x(rem[w]);
+    e.cge(&[en_b, rem[w + 2], rem[w]], &rem[..w], t_norm_hi, out_elo, &dpool);
+    e.x(rem[w]);
+    e.x(rem[w + 2]);
+
+    e.reverse(step_fwd);
+}
+
+/// Unsigned Band C `QhiRange` `W2 Step D` check (`q_1 <= q_hat <= q_1 + 1`, `rem.len() == w + 2`):
+/// Computes `out_diff ^= [q_hat == q_1 + 1]` in ONE pass using the exact same `extra_q` as `W1`!
+#[allow(clippy::too_many_arguments)]
+fn check_q_hat_qhirange_gt_q1(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_lo: usize,
+    d_hi: usize,
+    w: usize,
+    en_b: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],
+    d_reg: &[u16],
+    in_d: u16,
+    c_bit: u16,
+    out_diff: u16,
+    extra_q: &[u16],
+    dirty: &[u16],
+) {
+    let span = d_hi - d_lo + 1;
+    let b_d = d_reg.len();
+    let j_hi = k - d_lo;
+    let m = r_reg.len();
+    assert!(j_hi > w + 4 && m > w && span >= 2);
+    assert_eq!(q_reg.len(), d_hi + 2);
+    assert_eq!(rem.len(), w + 2);
+    let r_lo = &r_reg[m - w..m - 1];
+    let p_hi = p.p_shr_u128(p.n - (2 * w - 1));
+    let t_active = &t_big[..j_hi];
+    let t_top = &t_small[k - w + 1..j_hi];
+    let t_norm_hi = &t_active[j_hi - w..j_hi];
+    let dpool = make_dirty(
+        dirty,
+        &[],
+        &[&[en_b, in_d, c_bit, out_diff], r_reg, t_active, t_top, q_reg, rem, d_reg, extra_q],
+    );
+
+    let step_fwd = |e: &mut Emit| {
+        emit_q_hi_into_rem(e, p, en_b, r_lo, &rem[..w], p_hi, c_bit, false, extra_q, &dpool, false);
+        if let Some((tk, delta)) = current_test_hooks().qrom_plus_delta {
+            if tk == k { e.cadd_const_u64(&[en_b], &rem[..w], delta, &dpool); }
+        }
+        e.csub_asym(&[en_b], t_top, &rem[..w], c_bit, &dpool);
+        for b in (0..b_d).rev() {
+            let s = 1usize << b;
+            if s < span && s < j_hi {
+                e.zero_test(&[en_b], &t_active[j_hi - s..j_hi], d_reg[b], &dpool);
+                e.crot_left(&[en_b, d_reg[b]], t_active, s, &dpool);
+            }
+        }
+        for b in (0..b_d).rev() {
+            let s = 1usize << b;
+            if s < span {
+                e.crot_right(&[en_b, d_reg[b]], q_reg, s, &dpool);
+            }
+        }
+        e.crot_left(&[en_b], q_reg, span - 1, &dpool);
+
+        // Unsigned `(w + 2)`-bit shift-and-subtract (`extra_q[0]` clean -> 1-ctrl `csub_asym`!):
+        let ab_opt = extra_q.first().copied();
+        let sub_t = |e: &mut Emit, c: u16, qb: u16| {
+            if let Some(ab) = ab_opt {
+                e.ccx(c, qb, ab);
+                e.csub_asym(&[ab], t_norm_hi, rem, c_bit, &dpool);
+                e.ccx(c, qb, ab);
+            } else {
+                e.csub_asym(&[c, qb], t_norm_hi, rem, c_bit, &dpool);
+            }
+        };
+        sub_t(e, en_b, q_reg[d_hi + 1]);
+        for u in 0..=d_lo {
+            e.crot_left(&[en_b], rem, 1, &dpool);
+            e.cx(en_b, rem[0]);
+            sub_t(e, en_b, q_reg[d_hi - u]);
+        }
+        e.cx(en_b, in_d);
+        let mut eq = EqPrefix::new(en_b, d_reg, &[], &dpool);
+        for v in 1..span {
+            eq.emit_eq(e, v - 1, in_d);
+            e.crot_left(&[in_d], rem, 1, &dpool);
+            e.cx(in_d, rem[0]);
+            sub_t(e, in_d, q_reg[d_hi - d_lo - v]);
+        }
+        eq.emit_eq(e, span - 1, in_d);
+        eq.finish(e);
+    };
+
+    step_fwd(e);
+
+    // `rem in [0, 2 * T_norm_hi)` (`rem[w + 1] == 0`): `q_hat == q_1 + 1` <=> `rem >= T_norm_hi`!
+    e.ccx(en_b, rem[w], out_diff);
+    e.x(rem[w]);
+    e.cge(&[en_b, rem[w]], &rem[..w], t_norm_hi, out_diff, &dpool);
+    e.x(rem[w]);
+
+    e.reverse(step_fwd);
+}
+
+/// Direct `T_want = t_old + q_want * T_old` into `t_ext` (`k + 1` bits, ZERO `h_ov`!) for `k = 25..=70`!
+fn emit_compute_t_want_bucketed(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_cap: usize,
+    extra_v: &[u16],
+) {
+    let m = p.n - k;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_small = p.t_reg(k);
+    let mut t_ext = t_small.clone();
+    t_ext.push(p.v_lanes[k]);
+    let h = p.h_lanes;
+    let en_b = h[0];
+
+    let mut pool_all: Vec<u16> = Vec::with_capacity(4 + extra_v.len());
+    pool_all.push(h[1]);
+    pool_all.push(h[2]);
+    pool_all.push(h[3]);
+    pool_all.push(h[4]);
+    pool_all.extend_from_slice(extra_v);
+
+    for bkt in bucket_plan_qwant(p, k, d_cap) {
+        let DBucket::Range { d_lo, d_hi, w } = bkt else { unreachable!() };
+        let span = d_hi - d_lo + 1;
+        let b_d = ceil_log2(span);
+        let j_hi = k - d_lo;
+        let dpool_en = make_dirty(&p.p_lanes, extra_v, &[&[en_b, r_reg[m - 1]], t_big]);
+        toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_b, &dpool_en);
+
+        let mut pos = 0usize;
+        let mut q_reg: Vec<u16> = Vec::with_capacity(d_hi + 2);
+        q_reg.extend_from_slice(&t_big[j_hi..k]);
+        q_reg.extend_from_slice(&pool_all[pos..pos + span + 1]);
+        pos += span + 1;
+
+        let scratch = &pool_all[pos..];
+        let mut sp = 0usize;
+        let mut rem: Vec<u16> = Vec::with_capacity(w + 1);
+        rem.extend_from_slice(&t_small[j_hi..k]);
+        rem.push(p.v_lanes[k]);
+        let rem_more = (w + 1).saturating_sub(rem.len());
+        rem.extend_from_slice(&scratch[sp..sp + rem_more]);
+        sp += rem_more;
+        let d_prod = &scratch[sp..sp + w]; sp += w;
+        let d_reg = &scratch[sp..sp + b_d]; sp += b_d;
+        let in_d = scratch[sp]; sp += 1;
+        let tmp_c = scratch[sp]; sp += 1;
+        let ab_q = scratch.get(sp).copied();
+        let dpool_q = make_dirty(&p.p_lanes, &scratch[(sp + 1).min(scratch.len())..], &[&[en_b, p.sig_lane]]);
+
+        compute_q_hat_bucket_ex(
+            e, p, k, d_lo, d_hi, w, true, en_b, r_reg, t_big, &t_small,
+            &q_reg, &rem, d_prod, d_reg, in_d, tmp_c, ab_q, &dpool_q,
+        );
+
+        let ok_bit = pool_all[pos];
+        let and_bit = pool_all.get(pos + 1).copied();
+        let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+        let dpool_dm = make_dirty(
+            &p.p_lanes,
+            &pool_all[(pos + 2).min(pool_all.len())..],
+            &[&[en_b, ok_bit, p.sig_lane], &ab_excl, &t_ext, &t_big[..j_hi], &q_reg],
+        );
+        e.reverse(|sub| {
+            sub.divmod_inplace_any_d(&[en_b], &t_ext, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+        });
+
+        toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_b, &dpool_en);
+    }
+}
+
+/// Single-pass `W2` bucket check: given `q_reg` ALREADY holding `q_want in {q_hat - 1, q_hat, q_hat + 1}`,
+/// computes BOTH `out_ehi ^= en_b & [q_want == q_hat + 1]` AND `out_elo ^= en_b & [q_want == q_hat - 1]`
+/// in ONE pass with ZERO `q_hat_tmp` register! Requires `rem.len() == w + 3` (signed 2's complement).
+#[allow(clippy::too_many_arguments)]
+fn check_q_hat_bucket(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_lo: usize,
+    d_hi: usize,
+    w: usize,
+    en_b: u16,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_reg: &[u16],
+    rem: &[u16],
+    d_prod: &[u16],
+    d_reg: &[u16],
+    in_d: u16,
+    tmp_c: u16,
+    out_ehi: u16,
+    out_elo: u16,
+    and_bit: Option<u16>,
+    dirty: &[u16],
+) {
+    let span = d_hi - d_lo + 1;
+    let b_d = d_reg.len();
+    let j_hi = k - d_lo;
+    assert_eq!(q_reg.len(), d_hi + 2);
+    assert_eq!(rem.len(), w + 3);
+    assert_eq!(d_prod.len(), w);
+    let t_active = &t_big[..j_hi];
+    let t_sm_active = &t_small[..j_hi];
+    let sh_n = p.n - w;
+    let sh_d = p.n - d_lo - w;
+    let p_hi = p.p_shr_u128(sh_n) as u64;
+    let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+    let dpool = make_dirty(
+        dirty,
+        &[],
+        &[&[en_b, in_d, tmp_c, out_ehi, out_elo], &ab_excl, r_reg, t_active, t_sm_active, q_reg, rem, d_prod, d_reg],
+    );
+
+    let step_fwd = |e: &mut Emit| {
+        // 1. Load `N_hi` into `rem[0..w+3]`:
+        e.cadd_const_u64(&[en_b], rem, p_hi + 1, &dpool);
+        let _ = emit_mac_prod_hi(e, &[en_b], r_reg, t_sm_active, rem, sh_n, true, tmp_c, &dpool);
+
+        // 2. Normalize `t_active` -> `d_reg`, compute `D_hi` into `d_prod`:
+        for b in (0..b_d).rev() {
+            let s = 1usize << b;
+            if s < span && s < j_hi {
+                e.zero_test(&[en_b], &t_active[j_hi - s..j_hi], d_reg[b], &dpool);
+                e.crot_left(&[en_b, d_reg[b]], t_active, s, &dpool);
+            }
+        }
+        let _ = emit_mac_prod_hi(e, &[en_b], r_reg, t_active, d_prod, sh_d, false, tmp_c, &dpool);
+
+        // 3. Align `q_reg` left by `(span - 1 - delta)` (`rot_right(delta)` then `rot_left(span - 1)`):
+        if span > 1 {
+            for b in (0..b_d).rev() {
+                let s = 1usize << b;
+                if s < span {
+                    e.crot_right(&[en_b, d_reg[b]], q_reg, s, &dpool);
+                }
+            }
+            e.crot_left(&[en_b], q_reg, span - 1, &dpool);
+        }
+
+        // 4. Signed `(w + 3)`-bit shift-and-subtract `N_hi * 2^{d_lo + delta} - q_want * D_hi`:
+        let sub_d = |e: &mut Emit, c: u16, qb: u16, dst: &[u16]| {
+            if let Some(ab) = and_bit {
+                e.ccx(c, qb, ab);
+                e.csub_asym(&[ab], d_prod, dst, tmp_c, &dpool);
+                e.ccx(c, qb, ab);
+            } else {
+                e.csub_asym(&[c, qb], d_prod, dst, tmp_c, &dpool);
+            }
+        };
+        // 4a. `s = d + 1`:
+        sub_d(e, en_b, q_reg[d_hi + 1], &rem[1..w + 3]);
+        // 4b. `s = d`:
+        sub_d(e, en_b, q_reg[d_hi], rem);
+        // 4c. Fixed `u = 1..=d_lo`: reversible arithmetic left shift (`rem[w+2] == rem[w+1]` before every shift!)
+        for u in 1..=d_lo {
+            e.ccx(en_b, rem[w + 1], rem[w + 2]);
+            e.crot_left(&[en_b], rem, 1, &dpool);
+            sub_d(e, en_b, q_reg[d_hi - u], rem);
+        }
+        // 4d. Dynamic `v = 1..span`:
+        e.cx(en_b, in_d);
+        let mut eq = EqPrefix::new(en_b, d_reg, &[], &dpool);
+        for v in 1..span {
+            eq.emit_eq(e, v - 1, in_d);
+            e.ccx(in_d, rem[w + 1], rem[w + 2]);
+            e.crot_left(&[in_d], rem, 1, &dpool);
+            sub_d(e, in_d, q_reg[d_hi - d_lo - v], rem);
+        }
+        eq.emit_eq(e, span - 1, in_d);
+        eq.finish(e);
+    };
+
+    step_fwd(e);
+
+    // Read `(out_ehi, out_elo)` from final signed `rem in [-D_hi, 2 * D_hi)`:
+    // - `rem < 0` <=> `rem[w + 2] == 1` <=> `q_want == q_hat + 1` (`out_ehi`)
+    // - `rem >= D_hi` <=> `rem[w + 2] == 0 && (rem[w] == 1 || rem[0..w] >= d_prod)` <=> `q_want == q_hat - 1` (`out_elo`)
+    e.ccx(en_b, rem[w + 2], out_ehi);
+    e.x(rem[w + 2]);
+    e.mcx_dirty(&[en_b, rem[w + 2], rem[w]], out_elo, &dpool);
+    e.x(rem[w]);
+    e.cge(&[en_b, rem[w + 2], rem[w]], &rem[..w], d_prod, out_elo, &dpool);
+    e.x(rem[w]);
+    e.x(rem[w + 2]);
+
+    e.reverse(step_fwd);
+}
+
+/// Bucketed `T_hat = t_old + q_hat * T_old` into `[t_ext, h_ov]` (`h_ov = h[3]`) for Band A `W1 Step 1` & `W2 Step 6`!
+/// Uses the exact same `bucket_plan(p, k, d_cap)` as `emit_w2_step5_bucketed`!
+fn emit_compute_t_hat_bucketed(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_cap: usize,
+    extra_v: &[u16],
+) {
+    let m = p.n - k;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_small = p.t_reg(k);
+    let mut t_ext = t_small.clone();
+    t_ext.push(p.v_lanes[k]);
+    let h = p.h_lanes;
+    let en_b = h[0];
+    let ov_q = h[3];
+    let mut t_ext_ov = t_ext.clone();
+    t_ext_ov.push(ov_q);
+
+    // Pool of clean bits available when `en_b == 1` (`h[1], h[2], h[4]` + `extra_v`; plus `ov_q = h[3]` during `compute_q_hat`!):
+    let mut pool_all: Vec<u16> = Vec::with_capacity(3 + extra_v.len());
+    pool_all.push(h[1]);
+    pool_all.push(h[2]);
+    pool_all.push(h[4]);
+    pool_all.extend_from_slice(extra_v);
+
+    for bkt in bucket_plan(p, k, d_cap) {
+        match bkt {
+            DBucket::Range { d_lo, d_hi, w } => {
+                let span = d_hi - d_lo + 1;
+                let b_d = ceil_log2(span);
+                let j_hi = k - d_lo;
+                let dpool_en = make_dirty(&p.p_lanes, extra_v, &[&[en_b, r_reg[m - 1]], t_big]);
+                toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_b, &dpool_en);
+
+                // Allocate `q_reg` (`d_hi + 2`: `t_big[j_hi..k]` + `span + 1` from `pool_all`),
+                // then during `compute_q_hat_bucket` we ALSO have `ov_q = h[3]` clean!
+                let mut pos = 0usize;
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d_hi + 2);
+                q_reg.extend_from_slice(&t_big[j_hi..k]);
+                q_reg.extend_from_slice(&pool_all[pos..pos + span + 1]);
+                pos += span + 1;
+
+                // Clean scratch pool for `rem, d_prod, d_reg, in_d, tmp_c`: `&pool_all[pos..]` + `[ov_q]`
+                let scratch = &pool_all[pos..];
+                let mut sp = 0usize;
+                let mut rem: Vec<u16> = Vec::with_capacity(w + 1);
+                rem.extend_from_slice(&t_small[j_hi..k]);
+                rem.push(p.v_lanes[k]);
+                let rem_more = (w + 1).saturating_sub(rem.len());
+                rem.extend_from_slice(&scratch[sp..sp + rem_more]);
+                sp += rem_more;
+                let d_prod = &scratch[sp..sp + w]; sp += w;
+                let d_reg = &scratch[sp..sp + b_d]; sp += b_d;
+                let in_d = scratch[sp]; sp += 1;
+                let tmp_c = scratch[sp]; sp += 1;
+                let ab_q = scratch.get(sp).copied();
+                let dpool_q = make_dirty(&p.p_lanes, &scratch[(sp + 1).min(scratch.len())..], &[&[en_b, p.sig_lane]]);
+
+                compute_q_hat_bucket_ex(
+                    e, p, k, d_lo, d_hi, w, false, en_b, r_reg, t_big, &t_small,
+                    &q_reg, &rem, d_prod, d_reg, in_d, tmp_c, ab_q, &dpool_q,
+                );
+
+                // Consume `q_reg` into `t_ext_ov` (`T_hat = t_old + q_hat * T_old`) via `play_rev(divmod_inplace_any_d)`!
+                let ok_bit = pool_all[pos];
+                let and_bit = pool_all.get(pos + 1).copied();
+                let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+                let dpool_dm = make_dirty(
+                    &p.p_lanes,
+                    &pool_all[(pos + 2).min(pool_all.len())..],
+                    &[&[en_b, ok_bit, p.sig_lane], &ab_excl, &t_ext_ov, &t_big[..j_hi], &q_reg],
+                );
+                e.reverse(|sub| {
+                    sub.divmod_inplace_any_d(&[en_b], &t_ext_ov, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+                });
+
+                toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_b, &dpool_en);
+            }
+            DBucket::QhiRange { d_lo, d_hi, w } => {
+                let span = d_hi - d_lo + 1;
+                let b_d = ceil_log2(span);
+                let j_hi = k - d_lo;
+                let dpool_en = make_dirty(&p.p_lanes, extra_v, &[&[en_b, r_reg[m - 1]], t_big]);
+                toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_b, &dpool_en);
+
+                let mut pos = 0usize;
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d_hi + 2);
+                q_reg.extend_from_slice(&t_big[j_hi..k]);
+                q_reg.extend_from_slice(&pool_all[pos..pos + span + 1]);
+                pos += span + 1;
+
+                let scratch = &pool_all[pos..];
+                let mut sp = 0usize;
+                let mut rem: Vec<u16> = Vec::with_capacity(w + 1);
+                rem.extend_from_slice(&t_small[j_hi..k]);
+                rem.push(p.v_lanes[k]);
+                let rem_more = (w + 1).saturating_sub(rem.len());
+                rem.extend_from_slice(&scratch[sp..sp + rem_more]);
+                sp += rem_more;
+                let d_reg = &scratch[sp..sp + b_d]; sp += b_d;
+                let in_d = scratch[sp]; sp += 1;
+                let c_bit = scratch[sp]; sp += 1;
+                // Cap `extra_q` to EXACT `W2 Step 5` slack so `Q_hi` Path 2/3 choice is bit-for-bit identical in W1 & W2!
+                let rem_w2_more = (w + 3).saturating_sub(d_lo + 1);
+                let w2_slack = (1 + extra_v.len()).saturating_sub((span + 1) + rem_w2_more + b_d + 2);
+                let extra_q = &scratch[sp..sp + w2_slack.min(scratch.len() - sp)];
+
+                compute_q_hat_qhirange(
+                    e, p, k, d_lo, d_hi, w, en_b, r_reg, t_big, &t_small,
+                    &q_reg, &rem, d_reg, in_d, c_bit, extra_q, &p.p_lanes,
+                );
+
+                let ok_bit = pool_all[pos];
+                let and_bit = pool_all.get(pos + 1).copied();
+                let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+                let dpool_dm = make_dirty(
+                    &p.p_lanes,
+                    &pool_all[(pos + 2).min(pool_all.len())..],
+                    &[&[en_b, ok_bit, p.sig_lane], &ab_excl, &t_ext_ov, &t_big[..j_hi], &q_reg],
+                );
+                e.reverse(|sub| {
+                    sub.divmod_inplace_any_d(&[en_b], &t_ext_ov, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+                });
+
+                toggle_en_bucket(e, r_reg[m - 1], t_big, d_lo, d_hi, en_b, &dpool_en);
+            }
+            DBucket::ExactSingle { d } => {
+                let j = k - d;
+                let toggle_en_d = |e: &mut Emit| {
+                    let dpool_e = make_dirty(&p.p_lanes, extra_v, &[&[en_b, r_reg[m - 1]], t_big]);
+                    e.xs(&t_big[j..k]);
+                    let mut cc = Vec::with_capacity(d + 2);
+                    cc.push(r_reg[m - 1]);
+                    cc.push(t_big[j - 1]);
+                    cc.extend_from_slice(&t_big[j..k]);
+                    e.mcx_dirty(&cc, en_b, &dpool_e);
+                    e.xs(&t_big[j..k]);
+                };
+                toggle_en_d(e);
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d + 2);
+                q_reg.extend_from_slice(&t_big[j..k]);
+                q_reg.push(h[1]);
+                q_reg.push(h[2]);
+                let mut rem: Vec<u16> = Vec::with_capacity(d + 4);
+                rem.extend_from_slice(&t_small[j..k]);
+                rem.push(p.v_lanes[k]);
+                rem.push(h[4]);
+                rem.push(extra_v[0]);
+                rem.push(extra_v[1]);
+                let c_bit = extra_v[2];
+                let extra_q = &extra_v[3..];
+                compute_q_hat_d_exact(
+                    e, p, k, d, en_b, r_reg, t_big, &t_small, &q_reg, &rem,
+                    c_bit, false, extra_q, &p.p_lanes,
+                );
+                let dpool_dm = make_dirty(&p.p_lanes, extra_v, &[&[en_b, h[4], p.sig_lane], &t_ext_ov, t_big, &q_reg]);
+                if j == 1 {
+                    e.mcx_dirty(&[en_b, p.sig_lane], t_ext_ov[0], &dpool_dm);
+                    for i in 0..q_reg.len() {
+                        e.cswap(&[en_b], q_reg[i], t_ext_ov[i], &dpool_dm);
+                    }
+                    e.cinc_dirty(&[en_b, p.sig_lane], &t_ext_ov, &dpool_dm);
+                } else {
+                    e.reverse(|sub| {
+                        sub.divmod_inplace_norm(&[en_b], &t_ext_ov, &t_big[..j - 1], &q_reg, Some(h[4]), &dpool_dm);
+                    });
+                }
+                toggle_en_d(e);
+            }
+        }
+    }
+}
+
+/// Fused `W2 Band A` Step 5: directly converts `T_want -> ([T_hat, h_ov = h[3]], h_ehi = h[1], h_elo = h[2])`
+/// (ZERO `play_rev(compute_q_hat)` inside Step 5, ZERO Step 6 forward rebuild!)
+fn emit_w2_step5_bucketed(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d_cap: usize,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    t_ext: &[u16],
+    extra_v: &[u16],
+) {
+    let h = p.h_lanes;
+    let en_b = h[0];
+    let h_ehi = h[1];
+    let h_elo = h[2];
+    let h_ov = h[3];
+    let f1 = r_reg[r_reg.len() - 1];
+    let mut t_ext_ov = t_ext.to_vec();
+    t_ext_ov.push(h_ov);
+
+    let mut pool_all: Vec<u16> = Vec::with_capacity(1 + extra_v.len());
+    pool_all.push(h[4]);
+    pool_all.extend_from_slice(extra_v);
+
+    for bkt in bucket_plan(p, k, d_cap) {
+        match bkt {
+            DBucket::Range { d_lo, d_hi, w } => {
+                let span = d_hi - d_lo + 1;
+                let b_d = ceil_log2(span);
+                let j_hi = k - d_lo;
+                let dpool_en = make_dirty(&p.p_lanes, extra_v, &[&[en_b, f1, h_ehi, h_elo, h_ov], t_big]);
+                toggle_en_bucket(e, f1, t_big, d_lo, d_hi, en_b, &dpool_en);
+
+                let mut pos = 0usize;
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d_hi + 2);
+                q_reg.extend_from_slice(&t_big[j_hi..k]);
+                q_reg.extend_from_slice(&pool_all[pos..pos + span + 1]);
+                pos += span + 1;
+
+                // 1. `divmod_inplace_any_d`: `(T_want, 0) -> (t_old, q_want)`!
+                let ok_bit = pool_all[pos];
+                let and_bit = pool_all.get(pos + 1).copied();
+                let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+                let dpool_dm = make_dirty(
+                    &p.p_lanes,
+                    &pool_all[(pos + 2).min(pool_all.len())..],
+                    &[&[en_b, h_ehi, h_elo, h_ov, ok_bit, p.sig_lane], &ab_excl, &t_ext_ov, &t_big[..j_hi], &q_reg],
+                );
+                e.divmod_inplace_any_d(&[en_b], t_ext, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+
+                let scratch = &pool_all[pos..];
+                let mut sp = 0usize;
+                let mut rem: Vec<u16> = Vec::with_capacity(w + 3);
+                rem.extend_from_slice(&t_small[j_hi..k]);
+                rem.push(p.v_lanes[k]);
+                let rem_more = (w + 3).saturating_sub(rem.len());
+                rem.extend_from_slice(&scratch[sp..sp + rem_more]);
+                sp += rem_more;
+                let d_prod = &scratch[sp..sp + w]; sp += w;
+                let d_reg = &scratch[sp..sp + b_d]; sp += b_d;
+                let in_d = scratch[sp]; sp += 1;
+                let tmp_c = scratch[sp]; sp += 1;
+                let ab_q = scratch.get(sp).copied();
+                let dpool_q = make_dirty(&p.p_lanes, &scratch[(sp + 1).min(scratch.len())..], &[&[en_b, h_ehi, h_elo, h_ov, p.sig_lane]]);
+
+                // 2. Compute `(h_ehi, h_elo)` in ONE pass, adjust `q_want -> q_hat`, consume directly into `[t_ext, h_ov] = T_hat`!
+                check_q_hat_bucket(
+                    e, p, k, d_lo, d_hi, w, en_b, r_reg, t_big, t_small,
+                    &q_reg, &rem, d_prod, d_reg, in_d, tmp_c, h_ehi, h_elo, ab_q, &dpool_q,
+                );
+                let dpool_adj = make_dirty(&p.p_lanes, &scratch[sp..], &[&[en_b, h_ehi, h_elo, h_ov], &q_reg]);
+                e.cinc_dirty(&[en_b, h_elo], &q_reg, &dpool_adj);
+                e.cdec_dirty(&[en_b, h_ehi], &q_reg, &dpool_adj);
+                e.reverse(|sub| {
+                    sub.divmod_inplace_any_d(&[en_b], &t_ext_ov, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+                });
+
+                toggle_en_bucket(e, f1, t_big, d_lo, d_hi, en_b, &dpool_en);
+            }
+            DBucket::QhiRange { d_lo, d_hi, w } => {
+                let span = d_hi - d_lo + 1;
+                let b_d = ceil_log2(span);
+                let j_hi = k - d_lo;
+                let dpool_en = make_dirty(&p.p_lanes, extra_v, &[&[en_b, f1, h_ehi, h_elo, h_ov], t_big]);
+                toggle_en_bucket(e, f1, t_big, d_lo, d_hi, en_b, &dpool_en);
+
+                let mut pos = 0usize;
+                let mut q_reg: Vec<u16> = Vec::with_capacity(d_hi + 2);
+                q_reg.extend_from_slice(&t_big[j_hi..k]);
+                q_reg.extend_from_slice(&pool_all[pos..pos + span + 1]);
+                pos += span + 1;
+
+                let ok_bit = pool_all[pos];
+                let and_bit = pool_all.get(pos + 1).copied();
+                let ab_excl: Vec<u16> = and_bit.into_iter().collect();
+                let dpool_dm = make_dirty(
+                    &p.p_lanes,
+                    &pool_all[(pos + 2).min(pool_all.len())..],
+                    &[&[en_b, h_ehi, h_elo, h_ov, ok_bit, p.sig_lane], &ab_excl, &t_ext_ov, &t_big[..j_hi], &q_reg],
+                );
+                e.divmod_inplace_any_d(&[en_b], t_ext, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+
+                let scratch = &pool_all[pos..];
+                let mut sp = 0usize;
+                let mut rem: Vec<u16> = Vec::with_capacity(w + 3);
+                rem.extend_from_slice(&t_small[j_hi..k]);
+                rem.push(p.v_lanes[k]);
+                let rem_more = (w + 3).saturating_sub(rem.len());
+                rem.extend_from_slice(&scratch[sp..sp + rem_more]);
+                sp += rem_more;
+                let d_reg = &scratch[sp..sp + b_d]; sp += b_d;
+                let in_d = scratch[sp]; sp += 1;
+                let c_bit = scratch[sp]; sp += 1;
+                let extra_q = &scratch[sp..];
+
+                check_q_hat_qhirange(
+                    e, p, k, d_lo, d_hi, w, en_b, r_reg, t_big, t_small,
+                    &q_reg, &rem, d_reg, in_d, c_bit, h_ehi, h_elo, extra_q, &p.p_lanes,
+                );
+                let dpool_adj = make_dirty(&p.p_lanes, extra_q, &[&[en_b, h_ehi, h_elo, h_ov], &q_reg]);
+                e.cinc_dirty(&[en_b, h_elo], &q_reg, &dpool_adj);
+                e.cdec_dirty(&[en_b, h_ehi], &q_reg, &dpool_adj);
+                e.reverse(|sub| {
+                    sub.divmod_inplace_any_d(&[en_b], &t_ext_ov, &t_big[..j_hi], &q_reg, ok_bit, and_bit, &dpool_dm);
+                });
+
+                toggle_en_bucket(e, f1, t_big, d_lo, d_hi, en_b, &dpool_en);
+            }
+            DBucket::ExactSingle { d } => {
+                let j = k - d;
+                let toggle_en_d = |e: &mut Emit| {
+                    let dpool_e = make_dirty(&p.p_lanes, extra_v, &[&[en_b, f1, h_ehi, h_elo, h_ov], t_big]);
+                    e.xs(&t_big[j..k]);
+                    let mut cc = Vec::with_capacity(d + 2);
+                    cc.push(f1);
+                    cc.push(t_big[j - 1]);
+                    cc.extend_from_slice(&t_big[j..k]);
+                    e.mcx_dirty(&cc, en_b, &dpool_e);
+                    e.xs(&t_big[j..k]);
+                };
+                toggle_en_d(e);
+                let mut q_final: Vec<u16> = Vec::with_capacity(d + 2);
+                q_final.extend_from_slice(&t_big[j..k]);
+                q_final.push(h[4]);
+                q_final.push(extra_v[0]);
+                let dpool_dm = make_dirty(&p.p_lanes, &extra_v[2..], &[&[en_b, h_ehi, h_elo, h_ov, extra_v[1], p.sig_lane], &t_ext_ov, t_big, &q_final]);
+                if j == 1 {
+                    e.cdec_dirty(&[en_b, p.sig_lane], t_ext, &dpool_dm);
+                    for i in 0..q_final.len() {
+                        e.cswap(&[en_b], q_final[i], t_ext[i], &dpool_dm);
+                    }
+                    e.mcx_dirty(&[en_b, p.sig_lane], t_ext[0], &dpool_dm);
+                } else {
+                    e.divmod_inplace_norm(&[en_b], t_ext, &t_big[..j - 1], &q_final, Some(extra_v[1]), &dpool_dm);
+                }
+                let mut rem: Vec<u16> = Vec::with_capacity(d + 4);
+                rem.extend_from_slice(&t_small[j..k]);
+                rem.push(p.v_lanes[k]);
+                rem.push(extra_v[1]);
+                rem.push(extra_v[2]);
+                rem.push(extra_v[3]);
+                let top3 = [extra_v[4], extra_v[5], extra_v[6]];
+                let tmp_c = extra_v[7];
+                let extra_q = &extra_v[8..];
+                let dpool_q = make_dirty(&p.p_lanes, extra_q, &[&[en_b, h_ehi, h_elo, h_ov, tmp_c], &q_final, &rem, &top3]);
+                check_q_hat_vs_qwant_d_exact(
+                    e, p, k, d, en_b, r_reg, t_big, t_small, &q_final, &rem,
+                    top3, tmp_c, h_ehi, h_elo, extra_q, &p.p_lanes,
+                );
+                e.cinc_dirty(&[en_b, h_elo], &q_final, &dpool_q);
+                e.cdec_dirty(&[en_b, h_ehi], &q_final, &dpool_q);
+                if j == 1 {
+                    e.mcx_dirty(&[en_b, p.sig_lane], t_ext_ov[0], &dpool_dm);
+                    for i in 0..q_final.len() {
+                        e.cswap(&[en_b], q_final[i], t_ext_ov[i], &dpool_dm);
+                    }
+                    e.cinc_dirty(&[en_b, p.sig_lane], &t_ext_ov, &dpool_dm);
+                } else {
+                    e.reverse(|sub| {
+                        sub.divmod_inplace_norm(&[en_b], &t_ext_ov, &t_big[..j - 1], &q_final, Some(extra_v[1]), &dpool_dm);
+                    });
+                }
+                toggle_en_d(e);
+            }
+        }
+    }
+}
+
+/// Fast Band A `W1` level (`2 <= k <= k_fast_w1`): **1 SINGLE `case123` call per level!**
+pub fn emit_w1_level_fast(e: &mut Emit, p: &WalkParams, k: usize, cfg: WalkConfig) {
+    emit_w1_level_fast_marked(e, p, k, cfg, None);
+}
+
+pub fn emit_w1_level_fast_marked(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    cfg: WalkConfig,
+    mut marks: Option<&mut Vec<(&'static str, usize)>>,
+) {
+    macro_rules! mark {
+        ($name:expr) => {
+            if let Some(m) = marks.as_deref_mut() {
+                m.push(($name, e.ops_count()));
+            }
+        };
+    }
+    assert!(k >= 2 && k < p.v_lim);
+    let m = p.n - k;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_small = p.t_reg(k);
+    let mut t_ext = t_small.clone();
+    t_ext.push(p.v_lanes[k]);
+    let extra_v = &p.v_lanes[k + 1..];
+    let h = p.h_lanes;
+
+    let h_f1 = h[0];
+    if is_direct_qwant(p, k, cfg) {
+        // Direct `q_want` (`k = 25..=58`): computes `T_want < 2^{k+1}` directly into `t_ext`!
+        // ZERO `h_ov`, ZERO `emit_w1_mac_ehi_elo`, ZERO `cadd/csub` adj, ZERO `b_ov`/`b_sbit` Hmr!
+        emit_compute_t_want_bucketed(e, p, k, cfg.d_cap, extra_v);
+        mark!("S1_That");
+        e.cx(r_reg[m - 1], h_f1);
+        mark!("S23_MacAdj");
+    } else {
+        // 1. Compute unadjusted `T_hat` into `[t_ext, h_ov]` (`h_ov = h[3]`) via bucketed engine!
+        let h_ov = h[3];
+        emit_compute_t_hat_bucketed(e, p, k, cfg.d_cap, extra_v);
+        mark!("S1_That");
+
+        // 2. Defer `h_f1 = h[0]` copy until AFTER `emit_w1_mac_ehi_elo` so `h[0]` is free as `tmp_c`,
+        //    widening `F` to `wb_f = 38.min(extra_v.len() - 2)` (+1 bit -> 2x fewer misses, 0 extra ops!).
+        let h_ehi = h[1];
+        let h_elo = h[2];
+        let en_mac = h[4];
+        e.x(h_ov);
+        e.ccx(r_reg[m - 1], h_ov, en_mac);
+        e.x(h_ov);
+
+        let wb_f_base = 38usize.min(extra_v.len() - 2).min(p.n);
+        let wb_f = current_test_hooks().f_wb_cap.map_or(wb_f_base, |cap| wb_f_base.min(cap));
+        let acc = &extra_v[..wb_f + 2];
+        let tmp_c = h[0];
+        let dpool_mac = make_dirty(&p.p_lanes, &extra_v[wb_f + 2..], &[&h, &[p.sig_lane], r_reg, t_big, &t_ext, acc]);
+        emit_w1_mac_ehi_elo(e, p, k, wb_f, en_mac, h_ov, r_reg, t_big, &t_ext, acc, tmp_c, h_ehi, h_elo, &dpool_mac, true);
+
+        e.x(h_ov);
+        e.ccx(r_reg[m - 1], h_ov, en_mac);
+        e.x(h_ov);
+        // Copy `fire1 = r_reg[m - 1]` -> `h_f1 = h[0]` now that `h[0]` is clean `0` again!
+        e.cx(r_reg[m - 1], h_f1);
+        // `h[4]` is now `0` CLEAN!
+
+        // 3. Adjust `[t_ext, h_ov]` from `T_hat` -> `T_want` (`< 2^{k + 1}`), automatically clearing `h_ov -> 0`!
+        let mut t_ext_ov = t_ext.clone();
+        t_ext_ov.push(h_ov);
+        let dpool_adj = make_dirty(&p.p_lanes, extra_v, &[&h, &[p.sig_lane], t_big, &t_ext_ov]);
+        e.cadd_asym(&[h_ehi], t_big, &t_ext, h[4], &dpool_adj);
+        e.csub_asym(&[h_elo], t_big, &t_ext_ov, h[4], &dpool_adj);
+        // `h_ov = h[3]` is now `0` CLEAN! Emit `b_ov` (= `e_hi`) & `b_sbit` (= `e_lo`)!
+        e.hmr(h_ehi, p.b_ov(k));
+        e.hmr(h_elo, p.b_sbit(k));
+        mark!("S23_MacAdj");
+    }
+
+    // 4. ONE SINGLE `case123` CALL (`x = [r_reg, h_f2]`, `A = T_old`, `B = T_want`, `sign_cleanup = true`)!
+    let h_f2 = h[1];
+    let mut x_ext = r_reg.to_vec();
+    x_ext.push(h_f2);
+    let mut fc_c1: Vec<u16> = vec![h[2], h[3], h[4]];
+    fc_c1.extend_from_slice(extra_v);
+    let dpool_c1 = make_dirty(&p.p_lanes, &[], &[&[h_f1, p.sig_lane], &x_ext, t_big, &t_ext, &fc_c1]);
+    let ctz_k = cfg.ctz_for(p, k);
+    case123_replace_ex_cap(e, p, &[h_f1], &x_ext, t_big, &t_ext, &fc_c1, &dpool_c1, true, None, ctz_k);
+    mark!("S4_C123");
+
+    // 5. If `h_f2 == 1`: negate `r_reg` (`2^m - r_2 -> +r_2`, automatically clearing `r_reg[m - 1] -> 0`!),
+    //    swap `(T_old, t_small)` under `h_f1`, compute `t_next = T_2 - T_old` into `[t_small, r_reg[m - 1]]` under `h_f2`,
+    //    update `sig`, and emit `Hmr(h_f1 -> b_fire1)`, `Hmr(h_f2 -> b_fire2)`!
+    let t_new = &p.v_lanes[..k + 1];
+    let mut t_next_full = t_small.clone();
+    t_next_full.push(r_reg[m - 1]);
+    let dpool_fin = make_dirty(&p.p_lanes, extra_v, &[&[h_f1, h_f2, p.sig_lane], r_reg, t_new, &t_small]);
+    e.cneg_mod(&[h_f2], r_reg, &dpool_fin);
+    for j in 0..k {
+        e.cswap(&[h_f1], t_big[j], t_small[j], &dpool_fin);
+    }
+    e.cneg_mod(&[h_f2], &t_next_full, &dpool_fin);
+    e.cadd_mod(&[h_f2], t_new, &t_next_full, &dpool_fin);
+    e.cx(h_f1, p.sig_lane);
+    e.cx(h_f2, p.sig_lane);
+    e.hmr(h_f1, p.b_fire1(k));
+    e.hmr(h_f2, p.b_fire2(k));
+    mark!("S5_Fin");
+}
+
+/// Fast Band A `W2` level (`2 <= k <= k_fast_w2`): **1 SINGLE `case123` call per level!**
+pub fn emit_w2_level_fast(e: &mut Emit, p: &WalkParams, k: usize, cfg: WalkConfig) {
+    emit_w2_level_fast_marked(e, p, k, cfg, None);
+}
+
+pub fn emit_w2_level_fast_marked(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    cfg: WalkConfig,
+    mut marks: Option<&mut Vec<(&'static str, usize)>>,
+) {
+    macro_rules! mark {
+        ($name:expr) => {
+            if let Some(m) = marks.as_deref_mut() {
+                m.push(($name, e.ops_count()));
+            }
+        };
+    }
+    assert!(k >= 2 && k < p.v_lim);
+    let m = p.n - k;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_new = &p.v_lanes[..k + 1];
+    let t_small = p.t_reg(k);
+    let extra_v = &p.v_lanes[k + 1..];
+    let h = p.h_lanes;
+    let ex = extra_v.len();
+    let ctz_k = cfg.ctz_for(p, k);
+
+    // Move `tc[k]` out of `r_reg[m - 1]` into `h_tck = h[0]`.
+    let h_tck = h[0];
+    let dpool_top = make_dirty(&p.p_lanes, extra_v, &[&h, r_reg, t_new, &t_small, &[p.sig_lane]]);
+    e.cswap(&[], r_reg[m - 1], h_tck, &dpool_top);
+    let mut tc_full = t_small.clone();
+    tc_full.push(h_tck);
+
+    let h_f1 = h[1];
+    let h_f2 = h[2];
+
+    // ---------------------------------------------------------------------------------------------
+    // STEP 1a: Detect `fire2` into `h_f2 = h[2]` (`0` `case123` calls!):
+    //   - Exact Bezout bypass (a collaborating lab): `tc[k] == 1 => fire2 == 1` unconditionally (`1` CX)!
+    //   - For `Tc[k] & !tc[k] & [2*tc > Tc]`, widen `G_2` to `wb_g2 = 38.min(ex - 1)` (+2 bits -> 4x fewer misses!)
+    //     using free `h[1]` (prepended to `acc_g2`) and `h[4]` (`tmp_c`)!
+    // ---------------------------------------------------------------------------------------------
+    e.cx(tc_full[k], h_f2);
+    let h_cand = h[3];
+    let toggle_cand_f2 = |e: &mut Emit| {
+        let dpool_cf = make_dirty(&p.p_lanes, extra_v, &[&[h_cand, p.sig_lane], t_new, &tc_full]);
+        e.x(tc_full[k]);
+        e.clt(&[t_new[k], tc_full[k], tc_full[k - 1]], &t_new[1..k], &tc_full[..k - 1], h_cand, &dpool_cf);
+        e.x(tc_full[k]);
+    };
+    toggle_cand_f2(e);
+    {
+        let g_mac = if p.n >= 64 && r_reg.len() >= 14 { 10usize } else { 0usize };
+        let wb_g2 = 38usize.min(ex - 1).min(p.n - g_mac);
+        let tmp_c = h[4];
+        let mut acc_g2: Vec<u16> = Vec::with_capacity(wb_g2 + 2);
+        acc_g2.push(h[1]);
+        acc_g2.extend_from_slice(&extra_v[..wb_g2 + 1]);
+        let dpool_g2_all = make_dirty(&p.p_lanes, &extra_v[wb_g2 + 1..], &[&h, &[p.sig_lane], r_reg, t_new, &tc_full, &acc_g2]);
+        let sh_bit = p.n - wb_g2 - g_mac;
+        if g_mac > 0 {
+            assert!(
+                m >= wb_g2 + 2 * g_mac && r_reg.len() >= g_mac && sh_bit >= (tc_full.len() - 1) + g_mac,
+                "w2_fast G2 MAC guard overlap: k={} m={} wb={} g={} sh={}",
+                k, m, wb_g2, g_mac, sh_bit
+            );
+            debug_assert!(r_reg[..g_mac].iter().all(|q| !dpool_g2_all.contains(q)));
+        }
+        let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc_g2.len());
+        acc_full.extend_from_slice(&r_reg[..g_mac]);
+        acc_full.extend_from_slice(&acc_g2);
+        let dpool_mac = &dpool_g2_all[..];
+        let p_hi = p.p_shr_u128(sh_bit) as u64;
+        let d_center = if g_mac > 0 { 1u64 << (g_mac - 1) } else { 0 };
+        let tc_net_left = m as isize - sh_bit as isize;
+        let bias_mac = if sh_bit == 0 { 0 } else { ((wb_g2 + g_mac).min(k + 1) / 4) as u64 };
+        let g2_fwd = |e: &mut Emit| {
+            e.cneg_mod(&[h_cand], &tc_full, dpool_mac);
+            e.cadd_mod(&[h_cand], t_new, &tc_full, dpool_mac);
+            emit_add_shifted_hi(e, &[h_cand], t_new, &acc_full, tc_net_left, false, tmp_c, dpool_mac);
+            let _ = emit_mac_prod_hi(e, &[h_cand], r_reg, &tc_full, &acc_full, sh_bit, true, tmp_c, dpool_mac);
+            e.csub_const_u64(&[h_cand], &acc_full, p_hi + bias_mac + d_center, dpool_mac);
+        };
+        g2_fwd(e);
+        e.x(acc_g2[wb_g2 + 1]);
+        if current_test_hooks().w2_force_g2_zero_k != Some(k) {
+            e.ccx(h_cand, acc_g2[wb_g2 + 1], h_f2);
+        }
+        e.x(acc_g2[wb_g2 + 1]);
+        e.reverse(g2_fwd);
+    }
+    toggle_cand_f2(e);
+
+    // ---------------------------------------------------------------------------------------------
+    // STEP 1b: Detect `fire1` into `h_f1 = h[1]` (`h_f2` implies `h_f1`; else test `G_1 = (Tc << m) + rc*tc - P > 0`!)
+    //   Compute `en_try1 = h[3] = !h_f2 & (Tc[k] | Tc[k-1])` directly, freeing `h[4]` as `tmp_c` ->
+    //   widens `G_1` to `wb_g1 = 38.min(ex - 2)` (+1 bit -> 2x fewer misses, 0 extra ops!).
+    // ---------------------------------------------------------------------------------------------
+    e.cx(h_f2, h_f1);
+    let en_try1 = h[3];
+    let toggle_en_try1 = |e: &mut Emit| {
+        let dp = make_dirty(&p.p_lanes, extra_v, &[&[h_f2, t_new[k], t_new[k - 1], en_try1]]);
+        e.x(h_f2);
+        e.cx(h_f2, en_try1);
+        e.x(t_new[k]);
+        e.x(t_new[k - 1]);
+        e.mcx_dirty(&[h_f2, t_new[k], t_new[k - 1]], en_try1, &dp);
+        e.x(t_new[k - 1]);
+        e.x(t_new[k]);
+        e.x(h_f2);
+    };
+    toggle_en_try1(e);
+    {
+        let g_mac = if p.n >= 64 && r_reg.len() >= 14 { 10usize } else { 0usize };
+        let wb_g1 = 38usize.min(ex - 2).min(p.n - g_mac);
+        let tmp_c = h[4];
+        let acc_g1 = &extra_v[..wb_g1 + 2];
+        let dpool_g1_all = make_dirty(&p.p_lanes, &extra_v[wb_g1 + 2..], &[&h, &[p.sig_lane], r_reg, t_new, &t_small, acc_g1]);
+        let sh_bit = p.n - wb_g1 - g_mac;
+        if g_mac > 0 {
+            assert!(
+                m >= wb_g1 + 2 * g_mac && r_reg.len() >= g_mac && sh_bit >= (t_small.len() - 1) + g_mac,
+                "w2_fast G1 MAC guard overlap: k={} m={} wb={} g={} sh={}",
+                k, m, wb_g1, g_mac, sh_bit
+            );
+            debug_assert!(r_reg[..g_mac].iter().all(|q| !dpool_g1_all.contains(q)));
+        }
+        let mut acc_full: Vec<u16> = Vec::with_capacity(g_mac + acc_g1.len());
+        acc_full.extend_from_slice(&r_reg[..g_mac]);
+        acc_full.extend_from_slice(acc_g1);
+        let dpool_mac = &dpool_g1_all[..];
+        let p_hi = p.p_shr_u128(sh_bit) as u64;
+        let d_center = if g_mac > 0 { 1u64 << (g_mac - 1) } else { 0 };
+        let tc_net_left = m as isize - sh_bit as isize;
+        let bias_mac = if sh_bit == 0 { 0 } else { ((wb_g1 + g_mac).min(k + 1) / 4) as u64 };
+        let g1_fwd = |e: &mut Emit| {
+            emit_add_shifted_hi(e, &[en_try1], t_new, &acc_full, tc_net_left, false, tmp_c, dpool_mac);
+            let _ = emit_mac_prod_hi(e, &[en_try1], r_reg, &t_small, &acc_full, sh_bit, false, tmp_c, dpool_mac);
+            e.csub_const_u64(&[en_try1], &acc_full, p_hi - bias_mac + d_center, dpool_mac);
+        };
+        g1_fwd(e);
+        e.x(acc_g1[wb_g1 + 1]);
+        if current_test_hooks().w2_force_g1_zero_k != Some(k) {
+            e.ccx(en_try1, acc_g1[wb_g1 + 1], h_f1);
+        }
+        e.x(acc_g1[wb_g1 + 1]);
+        e.reverse(g1_fwd);
+    }
+    toggle_en_try1(e);
+
+    // Repay & clear `b_fire2(k)` and `b_fire1(k)`!
+    e.z_c(h_f2, p.b_fire2(k));
+    e.bstore0(p.b_fire2(k));
+    e.z_c(h_f1, p.b_fire1(k));
+    e.bstore0(p.b_fire1(k));
+    mark!("S1_G2G1");
+
+    // ---------------------------------------------------------------------------------------------
+    // STEP 2: Under `h_f2`: `tc_full <- Tc - tc_full = T_old < 2^k` (clearing `h_tck = h[0]` -> `0` ALWAYS!)
+    // ---------------------------------------------------------------------------------------------
+    let dpool_s2 = make_dirty(&p.p_lanes, extra_v, &[&[h_f1, h_f2, p.sig_lane], t_new, &tc_full]);
+    e.cneg_mod(&[h_f2], &tc_full, &dpool_s2);
+    e.cadd_mod(&[h_f2], t_new, &tc_full, &dpool_s2);
+
+    // ---------------------------------------------------------------------------------------------
+    // STEP 3: ONE SINGLE `case123` CALL (`en = h_f1`, `add_b = Some(h_f2)`) restoring `r_old` into `r_reg`!
+    // ---------------------------------------------------------------------------------------------
+    let mut fc_c1: Vec<u16> = vec![h[0], h[3], h[4]];
+    fc_c1.extend_from_slice(extra_v);
+    let dpool_c1 = make_dirty(&p.p_lanes, &[], &[&[h_f1, h_f2, p.sig_lane], r_reg, t_new, &t_small, &fc_c1]);
+    case123_replace_ex_cap(e, p, &[h_f1], r_reg, t_new, &t_small, &fc_c1, &dpool_c1, false, Some(h_f2), ctz_k);
+
+    // Clear `h_f1 = h[1]` in 1 `CX`, restore `sig`, swap `(T_old, t_small)` under `f1 = r_reg[m - 1]`!
+    let f1 = r_reg[m - 1];
+    e.cx(f1, h_f1);
+    e.cx(f1, p.sig_lane);
+    e.cx(h_f2, p.sig_lane);
+    let dpool_sw = make_dirty(&p.p_lanes, extra_v, &[&[f1, h_f2, p.sig_lane], t_big, &t_small]);
+    for j in 0..k {
+        e.cswap(&[f1], t_big[j], t_small[j], &dpool_sw);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // STEP 4: Clear `h_f2 = h[2]` via `H = P - r_old * T_want < 0` (`0` `case123` calls!)
+    //   `h[1], h[3], h[4]` are ALL clean `0` -> widen `H` to `wb_h = 38.min(ex)` (+3 bits -> 8x fewer misses!)!
+    // ---------------------------------------------------------------------------------------------
+    let mut t_ext = t_small.clone();
+    t_ext.push(p.v_lanes[k]);
+    let en_h = h[0]; // disjoint from `r_reg`!
+    e.cx(f1, en_h);
+    {
+        let g_mac = if p.n >= 64 && r_reg.len() >= 14 { 10usize } else { 0usize };
+        let wb_h = 38usize.min(ex).min(p.n - g_mac);
+        let tmp_c = h[4];
+        let mut acc_h_hi: Vec<u16> = Vec::with_capacity(wb_h + 2);
+        acc_h_hi.push(h[1]);
+        acc_h_hi.push(h[3]);
+        acc_h_hi.extend_from_slice(&extra_v[..wb_h]);
+        let dpool_h_all = make_dirty(&p.p_lanes, &extra_v[wb_h..], &[&h, &[p.sig_lane], r_reg, &t_ext, &acc_h_hi]);
+        let sh_bit = p.n - wb_h - g_mac;
+        if g_mac > 0 {
+            assert!(
+                m >= wb_h + 2 * g_mac && r_reg.len() >= g_mac && sh_bit >= (t_ext.len() - 1) + g_mac,
+                "w2_fast H MAC guard overlap: k={} m={} wb={} g={} sh={}",
+                k, m, wb_h, g_mac, sh_bit
+            );
+            debug_assert!(r_reg[..g_mac].iter().all(|q| !dpool_h_all.contains(q)));
+        }
+        let mut acc_h: Vec<u16> = Vec::with_capacity(g_mac + acc_h_hi.len());
+        acc_h.extend_from_slice(&r_reg[..g_mac]);
+        acc_h.extend_from_slice(&acc_h_hi);
+        let dpool_h = &dpool_h_all[..];
+        let p_hi = p.p_shr_u128(sh_bit) as u64;
+        let d_center = if g_mac > 0 { 1u64 << (g_mac - 1) } else { 0 };
+        let bias_mac = if sh_bit == 0 { 0 } else { ((wb_h + g_mac).min(k + 1) / 4) as u64 };
+        let h_fwd = |e: &mut Emit| {
+            e.cadd_const_u64(&[en_h], &acc_h, p_hi - bias_mac - d_center, dpool_h);
+            let _ = emit_mac_prod_hi(e, &[en_h], r_reg, &t_ext, &acc_h, sh_bit, true, tmp_c, dpool_h);
+        };
+        h_fwd(e);
+        e.ccx(en_h, acc_h_hi[wb_h + 1], h_f2);
+        e.reverse(h_fwd);
+    }
+    e.cx(f1, en_h);
+    // ALL 5 `h_lanes[0..5]` are now `0` CLEAN!
+    mark!("S234_C123H");
+
+    if is_direct_qwant(p, k, cfg) {
+        // Direct `q_want` (`k = 25..=58`): Step 5 + Step 6 collapse into ONE `e.reverse(emit_compute_t_want_bucketed)`!
+        mark!("S5_Bkt");
+        e.reverse(|sub| {
+            emit_compute_t_want_bucketed(sub, p, k, cfg.d_cap, extra_v);
+        });
+        mark!("S6_RevThat");
+    } else {
+        // ---------------------------------------------------------------------------------------------
+        // STEP 5: Single-pass `T_want -> ([T_hat, h_ov = h[3]], h_ehi = h[1], h_elo = h[2])` via fused bucketed engine!
+        // ---------------------------------------------------------------------------------------------
+        let h_ehi = h[1];
+        let h_elo = h[2];
+        let h_ov = h[3];
+        emit_w2_step5_bucketed(e, p, k, cfg.d_cap, r_reg, t_big, &t_small, &t_ext, extra_v);
+        mark!("S5_Bkt");
+
+        // ---------------------------------------------------------------------------------------------
+        // STEP 6: `[t_ext, h_ov]` ALREADY holds `T_hat`! Repay `b_ov(k), b_sbit(k)`, clear `(h_ehi, h_elo)`
+        //         via `emit_w1_mac_ehi_elo` (`wb_f = 38.min(ex - 2)`, `tmp_c = h[0]` — exact match to W1 Step 2!),
+        //         then ONE SINGLE `e.reverse(emit_compute_t_hat_bucketed)` (`[T_hat, h_ov] -> t_old`)!
+        // ---------------------------------------------------------------------------------------------
+        e.z_c(h_ehi, p.b_ov(k));
+        e.bstore0(p.b_ov(k));
+        e.z_c(h_elo, p.b_sbit(k));
+        e.bstore0(p.b_sbit(k));
+
+        let en_mac = h[4];
+        e.x(h_ov);
+        e.ccx(f1, h_ov, en_mac);
+        e.x(h_ov);
+        let wb_f_base = 38usize.min(ex - 2).min(p.n);
+        let wb_f = current_test_hooks().f_wb_cap.map_or(wb_f_base, |cap| wb_f_base.min(cap));
+        let acc_f = &extra_v[..wb_f + 2];
+        let tmp_c_f = h[0];
+        let dpool_s6 = make_dirty(
+            &p.p_lanes,
+            &extra_v[wb_f + 2..],
+            &[&h, &[p.sig_lane], r_reg, t_big, &t_ext, acc_f],
+        );
+        emit_w1_mac_ehi_elo(e, p, k, wb_f, en_mac, h_ov, r_reg, t_big, &t_ext, acc_f, tmp_c_f, h_ehi, h_elo, &dpool_s6, false);
+        e.x(h_ov);
+        e.ccx(f1, h_ov, en_mac);
+        e.x(h_ov);
+        // Now `h[0] = h[1] = h[2] = h[4] = 0`, `extra_v = 0`, and `[t_ext, h[3]] = T_hat`!
+        e.reverse(|sub| {
+            emit_compute_t_hat_bucketed(sub, p, k, cfg.d_cap, extra_v);
+        });
+        mark!("S6_RevThat");
+    }
+}
+
+// =================================================================================================
+// DIRECT `Q = 626, e = 19, Sym-(128, 128)` LEVEL `k = 127` ROUND (`W1 + W2` ON STRICTLY 4 HELPERS!)
+//   Layout (`max_q = 625`):
+//     - `r_lanes[0..256]` = `0..256` (`r_reg = 0..129`, `t_small = (129..256).rev()`)
+//     - `p_lanes[0..237]` = `256..493` (`237` dirty passenger lanes, `e = 19`)
+//     - `h4 = [499, 500, 501, 502]` (STRICTLY 4 clean helpers!)
+//     - `sig_lane = 503`
+//     - `v_lanes[0..128]` = `(493..626) \ {499..=503}` (`t_big = v_lanes[0..127]`, `v127 = v_lanes[127]`)
+// =================================================================================================
+
+/// Private classical bits for standalone `Sym-(128, 128) k = 127` round (strictly inside Census-free `62552..=63999`).
+pub const SYM128_K127_BITS: [u16; 4] = [63184, 63185, 63186, 63187]; // [b_fire1, b_ov, b_sbit, b_fire2]
+
+pub fn sym128_k127_params() -> WalkParams {
+    let h4 = [499u16, 500, 501, 502];
+    let v_lanes: Vec<u16> = (493..626u16).filter(|&q| q != 503 && !h4.contains(&q)).collect();
+    assert_eq!(v_lanes.len(), 128);
+    assert_eq!(*v_lanes.last().unwrap(), 625);
+    WalkParams {
+        n: 256,
+        r_lim: 128,
+        v_lim: 128,
+        c_p: (1u64 << 32) + 977,
+        c_naf: vec![(32, false), (10, false), (6, true), (4, false), (0, false)],
+        cm1_naf: vec![(32, false), (10, false), (6, true), (4, false)],
+        p_naf: vec![
+            (256, false),
+            (32, true),
+            (10, true),
+            (6, false),
+            (4, true),
+            (0, true),
+        ],
+        r_lanes: (0..256u16).collect(),
+        p_lanes: (256..493u16).collect(),
+        v_lanes,
+        sig_lane: 503,
+        h_lanes: [499, 500, 501, 502, NONE],
+        bit_base: 62552,
+        bit_limit: 63998,
+        scratch_bit: 63999,
+        width: 626,
+    }
+}
+
+/// Exact `q_hat` lower `d + 1` bits (`q_lo`) given constant `q_msb_val = q_hat[d + 1]` (`w = d + 4`, `k = 127`).
+#[allow(clippy::too_many_arguments)]
+fn compute_q_hat_d_exact_const_msb(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d: usize,
+    en_sub: u16,
+    q_msb_val: bool,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_lo: &[u16], // `d + 1` bits
+    rem: &[u16],  // `w = d + 4` bits
+    c_bit: u16,   // leased `t_big[j - 1]`
+    dirty: &[u16],
+) {
+    let m = p.n - k;
+    let j = k - d;
+    let w = d + 4;
+    assert_eq!(q_lo.len(), d + 1);
+    assert_eq!(rem.len(), w);
+    let sr = m.saturating_sub(w);
+    let st = j.saturating_sub(w);
+    let lt = j - st;
+    assert_eq!(lt, w, "compute_q_hat_d_exact_const_msb expects lt == w at k=127");
+    let sh_q = lt - 3; // `d + 1`
+    let p_hi = p.p_shr_u128(sr + st + sh_q);
+
+    let r_lo = &r_reg[sr..m - 1];
+    let t_lo = &t_big[st..j - 1];
+    let t_hi = &t_small[st..j];
+    let t_top = &t_hi[sh_q..lt];
+    let dpool = make_dirty(dirty, &[], &[&[en_sub, c_bit], r_lo, t_lo, t_hi, q_lo, rem]);
+
+    emit_q_hi_into_rem(e, p, en_sub, r_lo, rem, p_hi, c_bit, true, &[], &dpool, false);
+    let sub_t_top = |e: &mut Emit| {
+        if !t_top.is_empty() {
+            if t_top.len() == w {
+                e.csub_mod(&[en_sub], t_top, rem, &dpool);
+            } else {
+                e.csub_asym_guarded(en_sub, &[en_sub], t_top, rem, c_bit, &dpool);
+            }
+        }
+    };
+    sub_t_top(e);
+    if q_msb_val {
+        e.csub_norm_div(&[en_sub], t_lo, rem, &dpool);
+    }
+
+    // Forward restoring division for `s = d` down to `0` (`s < sh_q` always!)
+    let mut win = Vec::with_capacity(w + 1);
+    win.extend_from_slice(rem);
+    win.push(c_bit);
+    for s in (0..d + 1).rev() {
+        e.cswap(&[en_sub], rem[w - 1], c_bit, &dpool);
+        e.crot_left(&[en_sub], rem, 1, &dpool);
+        e.x(t_hi[s]);
+        e.ccx(en_sub, t_hi[s], rem[0]);
+        e.x(t_hi[s]);
+        e.cge_norm_div(&[en_sub], &win, t_lo, q_lo[s], &dpool);
+        e.csub_norm_div(&[en_sub, q_lo[s]], t_lo, &win, &dpool);
+    }
+
+    // Reverse restoring division without modifying `q_lo`!
+    for s in 0..d + 1 {
+        e.cadd_norm_div(&[en_sub, q_lo[s]], t_lo, &win, &dpool);
+        e.x(t_hi[s]);
+        e.ccx(en_sub, t_hi[s], rem[0]);
+        e.x(t_hi[s]);
+        e.crot_right(&[en_sub], rem, 1, &dpool);
+        e.cswap(&[en_sub], rem[w - 1], c_bit, &dpool);
+    }
+    if q_msb_val {
+        e.cadd_norm_div(&[en_sub], t_lo, rem, &dpool);
+    }
+    e.reverse(sub_t_top);
+    emit_q_hi_into_rem(e, p, en_sub, r_lo, rem, p_hi, c_bit, true, &[], &dpool, true);
+}
+
+/// Exact `W1` `compute_T_hat` at `k = 127` on strictly 4 clean helpers `h4 = [h0, h1, h2, h3]` (`w = d + 4`, `max_q <= 625`).
+/// Maps `(t_old, v127=0, h3=0) -> (T_hat[0..128], ov_t in h3)` (and subtracts `T_old` if `correct_ov && h3 == 1`).
+fn emit_compute_t_hat_k127_4h(e: &mut Emit, p: &WalkParams, d_cap: usize, correct_ov: bool) {
+    let k = 127usize;
+    let m = 129usize;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let v127 = p.v_lanes[k];
+    let t_small = p.t_reg(k);
+    let mut t_ext = t_small.clone();
+    t_ext.push(v127);
+    let h0 = p.h_lanes[0];
+    let h1 = p.h_lanes[1];
+    let h2 = p.h_lanes[2];
+    let h3 = p.h_lanes[3]; // `ov_q`
+    let mut t_ext_ov = t_ext.clone();
+    t_ext_ov.push(h3);
+
+    for d in 0..d_cap.min(k - 1) {
+        let j = k - d;
+        let w = d + 4;
+        let sr = m - w;
+        let st = j - w;
+        let sh_q = w - 3;
+        let p_hi = p.p_shr_u128(sr + st + sh_q);
+        let r_lo = &r_reg[sr..m - 1];
+        let t_lo = &t_big[st..j - 1];
+        let t_hi = &t_small[st..j];
+        let t_top = &t_hi[sh_q..w];
+
+        // 1. Toggle `en_d = h0 = r_reg[128] & (t_big[j..127] == 0) & t_big[j - 1]`
+        let toggle_en_d = |e: &mut Emit| {
+            let dpool_e = make_dirty(&p.p_lanes, &[], &[&[h0, r_reg[m - 1]], t_big]);
+            e.xs(&t_big[j..k]);
+            let mut cc = Vec::with_capacity(d + 2);
+            cc.push(r_reg[m - 1]);
+            cc.push(t_big[j - 1]);
+            cc.extend_from_slice(&t_big[j..k]);
+            e.mcx_dirty(&cc, h0, &dpool_e);
+            e.xs(&t_big[j..k]);
+        };
+        toggle_en_d(e);
+
+        // 2a. Compute `q_msb = q_hat[d + 1]` into `h2` (`q_lo` = `[t_big[j..127], h1]` are clean `0`!)
+        {
+            e.cx(h0, r_reg[m - 1]);
+            e.cx(h0, t_big[j - 1]);
+            let mut rem_a = Vec::with_capacity(w);
+            rem_a.extend_from_slice(&t_small[j..k]);
+            rem_a.push(v127);
+            rem_a.push(h1);
+            rem_a.push(h3);
+            rem_a.push(r_reg[m - 1]);
+            let dpool_a = make_dirty(&p.p_lanes, &[], &[&[h0, h2, t_big[j - 1]], r_lo, t_lo, t_hi, &rem_a]);
+            let step_msb = |e: &mut Emit| {
+                emit_q_hi_into_rem(e, p, h0, r_lo, &rem_a, p_hi, t_big[j - 1], true, &[], &dpool_a, false);
+                if !t_top.is_empty() {
+                    if t_top.len() == w {
+                        e.csub_mod(&[h0], t_top, &rem_a, &dpool_a);
+                    } else {
+                        e.csub_asym_guarded(h0, &[h0], t_top, &rem_a, t_big[j - 1], &dpool_a);
+                    }
+                }
+            };
+            step_msb(e);
+            e.cge_norm_div(&[h0], &rem_a, t_lo, h2, &dpool_a);
+            e.reverse(step_msb);
+            e.cx(h0, t_big[j - 1]);
+            e.cx(h0, r_reg[m - 1]);
+        }
+
+        // 2b. `q_msb`-split on `(h0, h2)` -> compute `q_lo = [t_big[j..127], h1]` with exact `w = d + 4`!
+        let mut q_lo: Vec<u16> = Vec::with_capacity(d + 1);
+        q_lo.extend_from_slice(&t_big[j..k]);
+        q_lo.push(h1);
+        e.cx(h2, h0);
+        for &(q_msb_val, en_sub, rem_free) in &[(false, h0, h2), (true, h2, h0)] {
+            e.cx(en_sub, r_reg[m - 1]);
+            e.cx(en_sub, t_big[j - 1]);
+            let mut rem = Vec::with_capacity(w);
+            rem.extend_from_slice(&t_small[j..k]);
+            rem.push(v127);
+            rem.push(rem_free);
+            rem.push(h3);
+            rem.push(r_reg[m - 1]);
+            compute_q_hat_d_exact_const_msb(
+                e, p, k, d, en_sub, q_msb_val, r_reg, t_big, &t_small,
+                &q_lo, &rem, t_big[j - 1], &p.p_lanes,
+            );
+            e.cx(en_sub, t_big[j - 1]);
+            e.cx(en_sub, r_reg[m - 1]);
+        }
+        e.cx(h2, h0);
+
+        // 3. Consume `q_final = [t_big[j..127], h1, h2]` into `t_ext_ov = [t_small, v127, h3]`!
+        let mut q_final = q_lo;
+        q_final.push(h2);
+        let dpool_dm = make_dirty(&p.p_lanes, &[], &[&[h0, p.sig_lane], &t_ext_ov, t_big, &q_final]);
+        e.reverse(|sub| {
+            sub.divmod_inplace_norm(&[h0], &t_ext_ov, &t_big[..j - 1], &q_final, None, &dpool_dm);
+        });
+
+        // 4. Optional `correct_ov`: now `h1, h2` are clean `0` again!
+        if correct_ov {
+            let dpool_ov = make_dirty(&p.p_lanes, &[], &[&[h0, h1, h2, h3], &t_ext, &t_big[..j]]);
+            e.ccx(h0, h3, h1);
+            e.csub_asym(&[h1], &t_big[..j], &t_ext, h2, &dpool_ov);
+            e.ccx(h0, h3, h1);
+        }
+
+        toggle_en_d(e);
+    }
+}
+
+/// Exact `W2` `k = 127` quotient-difference check with 2-bit top split `(q_1[d], q_1[d + 1]) = (q_d_val, q_msb_val)`!
+/// Uses ONLY `q_lo = t_big[j..127]` (`d` bits), `rem` (`d + 4` bits), `c_bit = t_big[j - 1]`, and `out_diff = h3`!
+#[allow(clippy::too_many_arguments)]
+fn check_q_hat_gt_q1_const_top2(
+    e: &mut Emit,
+    p: &WalkParams,
+    k: usize,
+    d: usize,
+    en_sub: u16,
+    q_d_val: bool,
+    q_msb_val: bool,
+    r_reg: &[u16],
+    t_big: &[u16],
+    t_small: &[u16],
+    q_lo: &[u16], // `d` bits (`t_big[j..k]`)
+    rem: &[u16],  // `w = d + 4` bits
+    out_diff: u16,
+    c_bit: u16,   // leased `t_big[j - 1]`
+    dirty: &[u16],
+) {
+    if d == 0 && q_d_val && q_msb_val {
+        // `q_1 == 3 == 2^2 - 1` -> `q_1 + 1 == 4` overflows 2 bits -> `diff == 0` always!
+        return;
+    }
+    let m = p.n - k;
+    let j = k - d;
+    let w = d + 4;
+    let sr = m - w;
+    let st = j - w;
+    let lt = w;
+    let sh_q = lt - 3; // `d + 1`
+    let p_hi = p.p_shr_u128(sr + st + sh_q);
+    let r_lo = &r_reg[sr..m - 1];
+    let t_lo = &t_big[st..j - 1];
+    let t_hi = &t_small[st..j];
+    let t_top = &t_hi[sh_q..lt];
+    let dpool = make_dirty(dirty, &[], &[&[en_sub, c_bit, out_diff], r_lo, t_lo, t_hi, q_lo, rem]);
+
+    let mut win_full = Vec::with_capacity(w + 1);
+    win_full.extend_from_slice(rem);
+    win_full.push(c_bit);
+    let s_win = &win_full[..lt + 1];
+
+    let step_fwd = |e: &mut Emit| {
+        if d > 0 {
+            e.cinc_dirty(&[en_sub], q_lo, &dpool);
+        }
+        emit_q_hi_into_rem(e, p, en_sub, r_lo, rem, p_hi, c_bit, true, &[], &dpool, false);
+        if !t_top.is_empty() {
+            if t_top.len() == w {
+                e.csub_mod(&[en_sub], t_top, rem, &dpool);
+            } else {
+                e.csub_asym_guarded(en_sub, &[en_sub], t_top, rem, c_bit, &dpool);
+            }
+        }
+        // Step `s = d + 1 == sh_q` (`off = 0`): subtract `q_p1[d + 1] * T_hi`
+        {
+            if q_msb_val {
+                e.csub_norm_div(&[en_sub], t_lo, s_win, &dpool);
+            } else if q_d_val {
+                // `q_p1[d + 1] == wrapped` (`[q_lo == 0]`, always 1 when `d == 0`)
+                if d == 0 {
+                    e.csub_norm_div(&[en_sub], t_lo, s_win, &dpool);
+                } else {
+                    e.xs(q_lo);
+                    let mut cc = Vec::with_capacity(1 + d);
+                    cc.push(en_sub);
+                    cc.extend_from_slice(q_lo);
+                    e.csub_norm_div(&cc, t_lo, s_win, &dpool);
+                    e.xs(q_lo);
+                }
+            }
+        }
+        // Step `s = d < sh_q`: `q_p1[d] = (q_d_val ^ wrapped)`!
+        {
+            if d == 0 {
+                // `wrapped == true` => `q_p1[0] = !q_d_val`
+                let q0_val = !q_d_val;
+                if !q0_val {
+                    e.ccx(en_sub, s_win[lt - 1], s_win[lt]);
+                }
+                e.crot_left(&[en_sub], s_win, 1, &dpool);
+                e.x(t_hi[0]);
+                e.ccx(en_sub, t_hi[0], s_win[0]);
+                e.x(t_hi[0]);
+                if q0_val {
+                    e.csub_norm_div(&[en_sub], t_lo, s_win, &dpool);
+                }
+            } else if !q_d_val {
+                // `q_p1[d] == wrapped == [q_lo == 0]`!
+                // Sign-extend when `q_p1[d] == 0` (`q_lo != 0`): `en_sub & s_win[lt-1]` XOR `en_sub & (q_lo==0) & s_win[lt-1]`
+                e.ccx(en_sub, s_win[lt - 1], s_win[lt]);
+                e.xs(q_lo);
+                let mut cc_se = Vec::with_capacity(2 + d);
+                cc_se.push(en_sub);
+                cc_se.push(s_win[lt - 1]);
+                cc_se.extend_from_slice(q_lo);
+                e.mcx_dirty(&cc_se, s_win[lt], &dpool);
+                e.xs(q_lo);
+                e.crot_left(&[en_sub], s_win, 1, &dpool);
+                e.x(t_hi[d]);
+                e.ccx(en_sub, t_hi[d], s_win[0]);
+                e.x(t_hi[d]);
+                e.xs(q_lo);
+                let mut cc_sub = Vec::with_capacity(1 + d);
+                cc_sub.push(en_sub);
+                cc_sub.extend_from_slice(q_lo);
+                e.csub_norm_div(&cc_sub, t_lo, s_win, &dpool);
+                e.xs(q_lo);
+            } else {
+                // `q_p1[d] == !wrapped == [q_lo != 0]`!
+                // Sign-extend when `q_p1[d] == 0` (`q_lo == 0`):
+                e.xs(q_lo);
+                let mut cc_se = Vec::with_capacity(2 + d);
+                cc_se.push(en_sub);
+                cc_se.push(s_win[lt - 1]);
+                cc_se.extend_from_slice(q_lo);
+                e.mcx_dirty(&cc_se, s_win[lt], &dpool);
+                e.xs(q_lo);
+                e.crot_left(&[en_sub], s_win, 1, &dpool);
+                e.x(t_hi[d]);
+                e.ccx(en_sub, t_hi[d], s_win[0]);
+                e.x(t_hi[d]);
+                // Subtract `T_hi` under `en_sub`, then add back under `en_sub & [q_lo == 0]`!
+                e.csub_norm_div(&[en_sub], t_lo, s_win, &dpool);
+                e.xs(q_lo);
+                let mut cc_add = Vec::with_capacity(1 + d);
+                cc_add.push(en_sub);
+                cc_add.extend_from_slice(q_lo);
+                e.cadd_norm_div(&cc_add, t_lo, s_win, &dpool);
+                e.xs(q_lo);
+            }
+        }
+        // Steps `s = d - 1` down to `0` (`s < sh_q` always!)
+        for s in (0..d).rev() {
+            e.x(q_lo[s]);
+            e.mcx_dirty(&[en_sub, q_lo[s], s_win[lt - 1]], s_win[lt], &dpool);
+            e.x(q_lo[s]);
+            e.crot_left(&[en_sub], s_win, 1, &dpool);
+            e.x(t_hi[s]);
+            e.ccx(en_sub, t_hi[s], s_win[0]);
+            e.x(t_hi[s]);
+            e.csub_norm_div(&[en_sub, q_lo[s]], t_lo, s_win, &dpool);
+        }
+    };
+
+    step_fwd(e);
+    let sign_q = win_full[lt];
+    e.x(sign_q);
+    if q_msb_val && q_d_val {
+        e.nonzero_test(&[en_sub, sign_q], q_lo, out_diff, &dpool);
+    } else {
+        e.ccx(en_sub, sign_q, out_diff);
+    }
+    e.x(sign_q);
+    e.reverse(step_fwd);
+}
+
+/// Guarded `case123` helper for `W2 k = 127` Step E forward (`en_guard = h0 = f1 & !h2`, `en_tmp = h2 = h_ov`,
+/// `en_tmp == 0` whenever `en_guard == 1`, may be `1` when `en_guard == 0` -> 100% identity when `en_guard == 0`!).
+#[allow(clippy::too_many_arguments)]
+fn case123_guarded_en_1h(
+    e: &mut Emit,
+    p: &WalkParams,
+    en_guard: u16,
+    en_tmp: u16,
+    x_reg: &[u16],
+    a_reg: &[u16],
+    b_reg: &[u16],
+    dirty: &[u16],
+    sign_cleanup: bool,
+    ctz_cap: usize,
+) {
+    let m_x = x_reg.len();
+    let la = a_reg.len();
+    let lb = b_reg.len();
+    let eff_la = la.min(ctz_cap);
+    let eff_lb = lb.min(ctz_cap);
+    let en_c = [en_guard, en_tmp];
+
+    // Branch 1 (`B` odd, `a_val in 0..eff_la`):
+    for a_val in 0..eff_la {
+        e.xs(&a_reg[..a_val]);
+        let mut cc = Vec::with_capacity(a_val + 3);
+        cc.push(en_guard);
+        cc.push(b_reg[0]);
+        cc.extend_from_slice(&a_reg[..a_val]);
+        cc.push(a_reg[a_val]);
+        e.mcx_dirty(&cc, en_tmp, dirty);
+        e.xs(&a_reg[..a_val]);
+
+        // Lease `b_reg[0]` (`= 1` when `en_guard & en_tmp == 1`) as `tc`!
+        let tc = b_reg[0];
+        e.ccx(en_guard, en_tmp, tc);
+        if a_val > 0 {
+            e.crot_right(&en_c, a_reg, a_val, dirty);
+        }
+        let e_slice = &a_reg[la - a_val..la];
+        let a_odd = &a_reg[..la - a_val];
+        let mut xe: Vec<u16> = Vec::with_capacity(m_x + a_val);
+        xe.extend_from_slice(x_reg);
+        xe.extend_from_slice(e_slice);
+        let w_tot = m_x + a_val;
+        let dpool = make_dirty(dirty, &[], &[&[en_guard, en_tmp, tc], &xe, a_odd, b_reg]);
+
+        if lb > 1 {
+            for i in (0..m_x).rev() {
+                let dst = &xe[i + 1..w_tot];
+                if dst.is_empty() { continue; }
+                let use_b = (lb - 1).min(dst.len());
+                let src = &b_reg[1..1 + use_b];
+                if use_b == dst.len() {
+                    e.cadd_mod(&[en_guard, en_tmp, x_reg[i]], src, dst, &dpool);
+                } else {
+                    e.cadd_cout_with_mid(&[en_guard, en_tmp, x_reg[i]], src, &dst[..use_b], tc, &dpool, |e| {
+                        e.cinc_dirty(&[en_guard, en_tmp, tc], &dst[use_b..], &dpool);
+                    });
+                }
+            }
+        }
+        for &q in &xe { e.ccx(en_guard, en_tmp, q); }
+        e.csub_const_naf(&en_c, &xe, &p.cm1_naf, &dpool);
+        if w_tot > p.n { e.ccx(en_guard, en_tmp, xe[p.n]); }
+        if a_val > 0 {
+            for j in 0..a_val { e.cswap(&en_c, x_reg[j], e_slice[j], &dpool); }
+            e.crot_right(&en_c, x_reg, a_val, &dpool);
+        }
+        if a_odd.len() > 1 {
+            for i in 0..m_x - 1 {
+                let dst = &x_reg[i + 1..m_x];
+                let use_a = (a_odd.len() - 1).min(dst.len());
+                if use_a == 0 { continue; }
+                let src = &a_odd[1..1 + use_a];
+                if use_a == dst.len() {
+                    e.csub_mod(&[en_guard, en_tmp, x_reg[i]], src, dst, &dpool);
+                } else {
+                    e.csub_cout_with_mid(&[en_guard, en_tmp, x_reg[i]], src, &dst[..use_a], tc, &dpool, |e| {
+                        e.cdec_dirty(&[en_guard, en_tmp, tc], &dst[use_a..], &dpool);
+                    });
+                }
+            }
+        }
+        if a_val > 0 {
+            e.crot_left(&en_c, a_reg, a_val, dirty);
+        }
+        e.ccx(en_guard, en_tmp, tc);
+
+        e.xs(&a_reg[..a_val]);
+        e.mcx_dirty(&cc, en_tmp, dirty);
+        e.xs(&a_reg[..a_val]);
+    }
+
+    // Branch 2 (`B` even, `b_val in 1..eff_lb`):
+    e.x(b_reg[0]);
+    for b_val in 1..eff_lb {
+        e.xs(&b_reg[1..b_val]);
+        let mut cc = Vec::with_capacity(b_val + 2);
+        cc.push(en_guard);
+        cc.push(b_reg[0]);
+        cc.extend_from_slice(&b_reg[1..b_val]);
+        cc.push(b_reg[b_val]);
+        e.mcx_dirty(&cc, en_tmp, dirty);
+        e.xs(&b_reg[1..b_val]);
+
+        let tc = a_reg[0];
+        e.ccx(en_guard, en_tmp, tc);
+        e.ccx(en_guard, en_tmp, b_reg[0]);
+        e.crot_right(&en_c, b_reg, b_val, dirty);
+        let b_odd = &b_reg[..lb - b_val];
+        let e_slice = &b_reg[lb - b_val..lb];
+        let mut xe: Vec<u16> = Vec::with_capacity(m_x + b_val);
+        xe.extend_from_slice(x_reg);
+        xe.extend_from_slice(e_slice);
+        let w_tot = m_x + b_val;
+        let dpool = make_dirty(dirty, &[], &[&[en_guard, en_tmp, tc], &xe, a_reg, b_odd]);
+
+        if b_odd.len() > 1 {
+            for i in (0..m_x).rev() {
+                let dst = &x_reg[i + 1..m_x];
+                if dst.is_empty() { continue; }
+                let use_b = (b_odd.len() - 1).min(dst.len());
+                let src = &b_odd[1..1 + use_b];
+                if use_b == dst.len() {
+                    e.cadd_mod(&[en_guard, en_tmp, x_reg[i]], src, dst, &dpool);
+                } else {
+                    e.cadd_cout_with_mid(&[en_guard, en_tmp, x_reg[i]], src, &dst[..use_b], tc, &dpool, |e| {
+                        e.cinc_dirty(&[en_guard, en_tmp, tc], &dst[use_b..], &dpool);
+                    });
+                }
+            }
+        }
+        e.crot_left(&en_c, x_reg, b_val, &dpool);
+        for j in 0..b_val { e.cswap(&en_c, x_reg[j], e_slice[j], &dpool); }
+        for &q in &xe { e.ccx(en_guard, en_tmp, q); }
+        e.csub_const_naf(&en_c, &xe, &p.cm1_naf, &dpool);
+        if w_tot > p.n { e.ccx(en_guard, en_tmp, xe[p.n]); }
+        if la > 1 {
+            for i in 0..w_tot - 1 {
+                let dst = &xe[i + 1..w_tot];
+                let use_a = (la - 1).min(dst.len());
+                if use_a == 0 { continue; }
+                let src = &a_reg[1..1 + use_a];
+                if use_a == dst.len() {
+                    e.csub_mod(&[en_guard, en_tmp, xe[i]], src, dst, &dpool);
+                } else {
+                    e.csub_cout_with_mid(&[en_guard, en_tmp, xe[i]], src, &dst[..use_a], tc, &dpool, |e| {
+                        e.cdec_dirty(&[en_guard, en_tmp, tc], &dst[use_a..], &dpool);
+                    });
+                }
+            }
+        }
+        if sign_cleanup {
+            for &eq in e_slice {
+                e.mcx_dirty(&[en_guard, en_tmp, x_reg[m_x - 1]], eq, &dpool);
+            }
+        }
+        e.crot_left(&en_c, b_reg, b_val, dirty);
+        e.ccx(en_guard, en_tmp, b_reg[0]);
+        e.ccx(en_guard, en_tmp, tc);
+
+        e.xs(&b_reg[1..b_val]);
+        e.mcx_dirty(&cc, en_tmp, dirty);
+        e.xs(&b_reg[1..b_val]);
+    }
+    e.x(b_reg[0]);
+}
+
+/// Standalone `Q = 626, e = 19, Sym-(128, 128)` `W1` level `k = 127` on STRICTLY 4 helpers (`max_q <= 625`)!
+pub fn emit_w1_k127_sym128(e: &mut Emit, p: &WalkParams, d_cap: usize, ctz_cap: usize) {
+    let k = 127usize;
+    let m = 129usize;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let v127 = p.v_lanes[k];
+    let t_small = p.t_reg(k);
+    let mut t_ext = t_small.clone();
+    t_ext.push(v127);
+    let [h0, h1, h2, h3, _] = p.h_lanes;
+    let [b_f1, b_ov, b_sb, b_f2] = SYM128_K127_BITS;
+
+    // 1. Exact `T_hat` (`w = d + 4`) on 4 helpers -> `t_ext = T_hat (ov-corrected)`, `h3 = ov_t` -> `Hmr(h3, b_ov)`
+    emit_compute_t_hat_k127_4h(e, p, d_cap, true);
+    e.hmr(h3, b_ov);
+
+    // 2. `h_f1 = h0 = r_reg[128]`, `h_sb = h1`, `case123 #1` on `fc_c1 = [h2, h3]` (`2` clean helpers!)
+    e.cx(r_reg[m - 1], h0);
+    let mut x_ext = r_reg.to_vec();
+    x_ext.push(h1);
+    let fc_c1 = [h2, h3];
+    let dpool_c1 = make_dirty(&p.p_lanes, &[], &[&[h0, p.sig_lane], &x_ext, t_big, &t_ext, &fc_c1]);
+    case123_replace_ex_cap(e, p, &[h0], &x_ext, t_big, &t_ext, &fc_c1, &dpool_c1, true, None, ctz_cap);
+
+    // 3. `s_bit` correction under `h1`: `h_tn_msb = h2`, `fc_sb = [h3, !h0]` (`2` helpers via `can_lend_vlast`!)
+    {
+        let fc_sb = [h3, h0];
+        let mut t_big_ext = t_big.to_vec();
+        t_big_ext.push(h2);
+        let dpool_sb = make_dirty(&p.p_lanes, &[], &[&[h0, h1, p.sig_lane], r_reg, &t_big_ext, &t_ext, &fc_sb]);
+        e.cneg_mod(&[h1], r_reg, &dpool_sb);
+        e.cneg_mod(&[h1], &t_big_ext, &dpool_sb);
+        e.cadd_mod(&[h1], &t_ext, &t_big_ext, &dpool_sb);
+        e.x(h0);
+        case123_replace_ex_cap(e, p, &[h1], r_reg, &t_ext, &t_big_ext, &fc_sb, &dpool_sb, false, None, ctz_cap);
+        e.x(h0);
+        for j in 0..k + 1 {
+            e.cswap(&[h1], t_big_ext[j], t_ext[j], &dpool_sb);
+        }
+        e.csub_mod(&[h1], &t_ext, &t_big_ext, &dpool_sb);
+    }
+    e.hmr(h1, b_sb);
+
+    // 4. Swap `(T_old, t_small)` under `h0`, flip `sig`
+    let dpool_sw = make_dirty(&p.p_lanes, &[], &[&[h0, h1, h2, h3, p.sig_lane], t_big, &t_small]);
+    for j in 0..k {
+        e.cswap(&[h0], t_big[j], t_small[j], &dpool_sw);
+    }
+    e.cx(h0, p.sig_lane);
+
+    // 5. `fire2 = h0 & r_reg[128]` into `h1`, `Hmr(h0, b_f1)` FIRST (frees `h0` for `t2_ext[127]`!)
+    e.ccx(h0, r_reg[m - 1], h1);
+    e.hmr(h0, b_f1);
+
+    let t_new = &p.v_lanes[..k + 1];
+    let mut t2_ext = t_small.clone();
+    t2_ext.push(h0);
+    let dpool_f2 = make_dirty(&p.p_lanes, &[], &[&[h1, p.sig_lane], r_reg, t_new, &t2_ext, &fc_c1]);
+    e.cadd_mod(&[h1], t_new, &t2_ext, &dpool_f2);
+    case123_replace_ex_cap(e, p, &[h1], r_reg, t_new, &t2_ext, &fc_c1, &dpool_f2, false, None, ctz_cap);
+    for j in 0..k + 1 {
+        e.cswap(&[h1], t_new[j], t2_ext[j], &dpool_f2);
+    }
+    e.cswap(&[h1], h0, r_reg[m - 1], &dpool_f2);
+    e.cx(h1, p.sig_lane);
+    e.hmr(h1, b_f2);
+}
+
+/// Standalone `Q = 626, e = 19, Sym-(128, 128)` `W2` level `k = 127` on STRICTLY 4 helpers (`max_q <= 625`)!
+/// Uses a collaborating lab's exact `tc[127] == 1 => fire2` bypass to leave `tc[127]` in `r_reg[128]` during Step A
+/// (keeping `h0` 100% clean!), 2-bit `(q_d, q_{d+1})` split in Step D for exact `w = d + 4`, and `case123_guarded_en_1h` in Step E!
+pub fn emit_w2_k127_sym128(e: &mut Emit, p: &WalkParams, d_cap: usize, ctz_cap: usize) {
+    let k = 127usize;
+    let m = 129usize;
+    let r_reg = &p.r_lanes[..m];
+    let t_big = &p.v_lanes[..k];
+    let t_new = &p.v_lanes[..k + 1];
+    let v127 = p.v_lanes[k];
+    let t_small = p.t_reg(k);
+    let [h0, h1, h2, h3, _] = p.h_lanes;
+    let [b_f1, b_ov, b_sb, b_f2] = SYM128_K127_BITS;
+
+    // STEP A: Leave `tc[127]` in `r_reg[128]` (a collaborating lab: `tc[127] == 1 => fire2 == 1`, so `h_cand` requires `r_reg[128] == 0`!)
+    // Thus ALL 4 helpers `h0, h1, h2, h3` are clean `0` entering Step A!
+    let h_f2 = h1;
+    let h_cand = h2;
+    let h_rm = h3;
+    let toggle_cand_f2 = |e: &mut Emit| {
+        let dpool_cf = make_dirty(&p.p_lanes, &[], &[&[h_cand, r_reg[m - 1], p.sig_lane], t_new, &t_small]);
+        e.x(r_reg[m - 1]);
+        e.clt(&[t_new[k], r_reg[m - 1], t_small[k - 1]], &t_new[1..k], &t_small[..k - 1], h_cand, &dpool_cf);
+        e.x(r_reg[m - 1]);
+    };
+    toggle_cand_f2(e);
+    let run_step_a = |e: &mut Emit, fc_use: &[u16]| {
+        let mut x_ext = r_reg.to_vec();
+        x_ext.push(h_rm);
+        let dpool_a = make_dirty(&p.p_lanes, &[], &[&[h_f2, h_cand, p.sig_lane], &x_ext, t_new, &t_small, fc_use]);
+        // Note: when `h_cand == 1`, `tc[127] == 0` and `Tc - tc < 2^{127}`, so `t_small <- Tc[0..127] - t_small mod 2^{127}` is exact!
+        e.cneg_mod(&[h_cand], &t_small, &dpool_a);
+        e.cadd_mod(&[h_cand], &t_new[..k], &t_small, &dpool_a);
+        case123_replace_ex_cap(e, p, &[h_cand], &x_ext, t_new, &t_small, fc_use, &dpool_a, false, Some(NONE), ctz_cap);
+    };
+    run_step_a(e, &[h0, h1]);
+    e.x(h_rm);
+    e.ccx(h_cand, h_rm, h_f2);
+    e.x(h_rm);
+    e.reverse(|sub| run_step_a(sub, &[h0]));
+    toggle_cand_f2(e);
+    // Exact Bezout bypass (a collaborating lab): `tc[127] == 1 => fire2 == 1`!
+    e.cx(r_reg[m - 1], h_f2);
+    e.z_c(h_f2, b_f2);
+    e.bstore0(b_f2);
+
+    // Move `tc[127]` out of `r_reg[128]` into `h0`, then run STEP B on `fc_b = [h2, h3]` (`2` clean helpers!)
+    let dpool_top = make_dirty(&p.p_lanes, &[], &[&[h0, h1, h2, h3, p.sig_lane], r_reg, t_new, &t_small]);
+    e.cswap(&[], r_reg[m - 1], h0, &dpool_top);
+    let mut tc_full = t_small.clone();
+    tc_full.push(h0);
+    let fc_b = [h2, h3];
+    let dpool_b = make_dirty(&p.p_lanes, &[], &[&[h_f2, p.sig_lane], r_reg, t_new, &tc_full, &fc_b]);
+    e.cx(h_f2, p.sig_lane);
+    case123_replace_ex_cap(e, p, &[h_f2], r_reg, t_new, &tc_full, &fc_b, &dpool_b, false, None, ctz_cap);
+    for j in 0..k + 1 {
+        e.cswap(&[h_f2], t_new[j], tc_full[j], &dpool_b);
+    }
+    e.csub_mod(&[h_f2], t_new, &tc_full, &dpool_b);
+    e.cx(r_reg[m - 1], h_f2);
+    // Now ALL 4 helpers `h0, h1, h2, h3` are `0` CLEAN!
+
+    // STEP C: Exact Call 4 (`fc_c4 = [h2, h3]`) + Call 5 (`fc_c5 = [h3, !h0]` via `can_lend_vlast`!)
+    let toggle_try1 = |e: &mut Emit| {
+        e.x(t_new[k]);
+        e.x(t_new[k - 1]);
+        e.ccx(t_new[k], t_new[k - 1], h0);
+        e.x(t_new[k - 1]);
+        e.x(t_new[k]);
+        e.x(h0);
+    };
+    toggle_try1(e);
+    let mut x_c4 = r_reg.to_vec();
+    x_c4.push(h1);
+    let fc_c4 = [h2, h3];
+    let dpool_c4 = make_dirty(&p.p_lanes, &[], &[&[h0, p.sig_lane], &x_c4, t_new, &t_small, &fc_c4]);
+    case123_replace_ex_cap(e, p, &[h0], &x_c4, t_new, &t_small, &fc_c4, &dpool_c4, false, None, ctz_cap);
+
+    e.cx(h1, h2);
+    let mut x_c5 = r_reg.to_vec();
+    x_c5.push(h2);
+    let fc_c5 = [h3, h0];
+    let dpool_c5 = make_dirty(&p.p_lanes, &[], &[&[h0, h1, p.sig_lane], &x_c5, t_new, &t_small, &fc_c5]);
+    e.x(h0);
+    case123_replace_ex_cap(e, p, &[h1], &x_c5, &t_small, t_new, &fc_c5, &dpool_c5, false, None, ctz_cap);
+    e.x(h0);
+    e.cx(h0, h1);
+    e.cx(r_reg[m - 1], h1);
+    toggle_try1(e);
+
+    let f1 = r_reg[m - 1];
+    e.z_c(f1, b_f1);
+    e.bstore0(b_f1);
+    e.cx(f1, p.sig_lane);
+    let dpool_sw = make_dirty(&p.p_lanes, &[], &[&[f1, h0, h1, h2, h3, p.sig_lane], t_big, &t_small]);
+    for j in 0..k {
+        e.cswap(&[f1], t_big[j], t_small[j], &dpool_sw);
+    }
+
+    // STEP D: Compute `h_diff = h3 = [q_hat == q_1 + 1]` via 2-bit `(q_d, q_{d+1})` split (EXACT `w = d + 4`),
+    //         leaving `t_ext = T_new` intact (`h0 = h1 = h2 = 0`, `h3 = h_diff`)!
+    let mut t_ext = t_small.clone();
+    t_ext.push(v127);
+    for d in 0..d_cap.min(k - 1) {
+        let j = k - d;
+        let toggle_en_d = |e: &mut Emit| {
+            let dpool_e = make_dirty(&p.p_lanes, &[], &[&[h0, f1, h3], t_big]);
+            e.xs(&t_big[j..k]);
+            let mut cc = Vec::with_capacity(d + 2);
+            cc.push(f1);
+            cc.push(t_big[j - 1]);
+            cc.extend_from_slice(&t_big[j..k]);
+            e.mcx_dirty(&cc, h0, &dpool_e);
+            e.xs(&t_big[j..k]);
+        };
+        toggle_en_d(e);
+
+        let mut q_final: Vec<u16> = Vec::with_capacity(d + 2);
+        q_final.extend_from_slice(&t_big[j..k]);
+        q_final.push(h1);
+        q_final.push(h2);
+        let dpool_dm = make_dirty(&p.p_lanes, &[], &[&[h0, h3, p.sig_lane], &t_ext, t_big, &q_final]);
+        e.divmod_inplace_norm(&[h0], &t_ext, &t_big[..j - 1], &q_final, None, &dpool_dm);
+
+        // 4 exact bijections isolating `(q_1[d], q_1[d + 1]) == (q_d_val, q_msb_val)` into `h0` with `h1 == h2 == 0`!
+        let q_lo = &t_big[j..k];
+        for &(q_d_val, q_msb_val) in &[(false, false), (true, false), (false, true), (true, true)] {
+            if d == 0 && q_d_val && q_msb_val { continue; }
+            let enter_case = |e: &mut Emit| {
+                if q_d_val { e.cx(h0, h1); }
+                if q_msb_val { e.cx(h0, h2); }
+                e.cx(h1, h0);
+                e.x(h1);
+                e.ccx(h1, h2, h0);
+                e.x(h1);
+            };
+            enter_case(e);
+            e.cx(h0, r_reg[m - 1]);
+            e.cx(h0, t_big[j - 1]);
+            let mut rem: Vec<u16> = Vec::with_capacity(d + 4);
+            rem.extend_from_slice(&t_small[j..k]);
+            rem.push(v127);
+            rem.push(h1);
+            rem.push(h2);
+            rem.push(r_reg[m - 1]);
+            check_q_hat_gt_q1_const_top2(
+                e, p, k, d, h0, q_d_val, q_msb_val, r_reg, t_big, &t_small,
+                q_lo, &rem, h3, t_big[j - 1], &p.p_lanes,
+            );
+            e.cx(h0, t_big[j - 1]);
+            e.cx(h0, r_reg[m - 1]);
+            e.reverse(enter_case);
+        }
+
+        e.reverse(|sub| {
+            sub.divmod_inplace_norm(&[h0], &t_ext, &t_big[..j - 1], &q_final, None, &dpool_dm);
+        });
+        toggle_en_d(e);
+    }
+
+    // STEP E: Convert `T_new -> [T_hat, h2 = ov_t]` by adding `h3 * T_old` into `[t_ext, h2]`,
+    //         repay `b_ov`, `CX(h2, h3)` (`h3 = s_bit`), repay `b_sbit`, clear `h3` via `case123`,
+    //         and run `reverse(emit_compute_t_hat_k127_4h(correct_ov = false))`!
+    {
+        let dpool_add = make_dirty(&p.p_lanes, &[], &[&[h0, h1, h2, h3, p.sig_lane], t_big, &t_ext]);
+        e.cadd_cout_with_mid(&[h3], t_big, &t_ext[..k], h0, &dpool_add, |e| {
+            e.ccx(h0, t_ext[k], h2);
+            e.cx(h0, t_ext[k]);
+        });
+    }
+    e.z_c(h2, b_ov);
+    e.bstore0(b_ov);
+    e.cx(h2, h3);
+    e.z_c(h3, b_sb);
+    e.bstore0(b_sb);
+
+    // Clear `h3 = s_bit` via forward `case123_guarded_en_1h(en_guard=h0, en_tmp=h2)` + `CX(h1, h3)` + reverse 2-helper `case123`!
+    e.x(h2);
+    e.ccx(f1, h2, h0);
+    e.x(h2);
+    let mut x_e = r_reg.to_vec();
+    x_e.push(h1);
+    {
+        let dpool_ef = make_dirty(&p.p_lanes, &[], &[&[h0, h2, h3, p.sig_lane], &x_e, t_big, &t_ext]);
+        case123_guarded_en_1h(e, p, h0, h2, &x_e, t_big, &t_ext, &dpool_ef, true, ctz_cap);
+    }
+    e.cx(h1, h3); // `h3` IS NOW `0` CLEAN!
+    {
+        let fc_e_rev = [h3, h2];
+        let dpool_er = make_dirty(&p.p_lanes, &[], &[&[h0, p.sig_lane], &x_e, t_big, &t_ext, &fc_e_rev]);
+        e.reverse(|sub| {
+            case123_replace_ex_cap(sub, p, &[h0], &x_e, t_big, &t_ext, &fc_e_rev, &dpool_er, true, None, ctz_cap);
+        });
+    }
+    e.x(h2);
+    e.ccx(f1, h2, h0);
+    e.x(h2);
+
+    // Move `ov_t` from `h2 -> h3` and reverse `emit_compute_t_hat_k127_4h(correct_ov = false)` (`[T_hat, h3] -> [t_old, 0]`)!
+    let dpool_mv = make_dirty(&p.p_lanes, &[], &[&[h2, h3]]);
+    e.cswap(&[], h2, h3, &dpool_mv);
+    e.reverse(|sub| {
+        emit_compute_t_hat_k127_4h(sub, p, d_cap, false);
+    });
+}
