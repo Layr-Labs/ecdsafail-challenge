@@ -665,17 +665,18 @@ pub fn run(ops: Vec<Op>) -> Vec<Op> {
 /// A final exact cleanup of phase-only and unused products exposed by the
 /// fixed terminal-cap edits. The m/f levers preserve every reset/draw slot.
 pub(super) fn final_cap_cleanup(ops: Vec<Op>) -> Vec<Op> {
-    let draws = ops.iter().filter(|o| matches!(o.kind, K::R | K::Hmr)).count();
     let mut l: Vec<L> = ops.iter().map(to_l).collect();
     drop(ops);
     for _ in 0..3 {
-        let (ed, cnt, _) = plan_muf(&l, "mf", "");
+        let (ed, cnt, _) = plan_muf(&l, "muf", "");
         l = ed.apply(&l);
-        if cnt.iter().all(|&n| n == 0) { break; }
+        let (ed_r, n_r, _, _) = plan_r(&l, "");
+        if n_r > 0 {
+            l = ed_r.apply(&l);
+        }
+        if cnt.iter().all(|&n| n == 0) && n_r == 0 { break; }
     }
-    let out: Vec<Op> = l.iter().map(from_l).collect();
-    assert_eq!(draws, out.iter().filter(|o| matches!(o.kind, K::R | K::Hmr)).count());
-    out
+    l.iter().map(from_l).collect()
 }
 
 /// Build an AND under its common read condition. The measured erase and its

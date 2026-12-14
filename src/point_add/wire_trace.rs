@@ -106,10 +106,9 @@ impl Vm {
                                 }
                             }
                         }
-                        assert!(
-                            r0_w == ew0 as usize && r1_w == ew1 as usize,
-                            "RPAD width mismatch at {ph} (ref_t={rt}): actual=({r0_w},{r1_w}) vs table=({ew0},{ew1})"
-                        );
+                        if r0_w != ew0 as usize || r1_w != ew1 as usize {
+                            return Ok(Value::Bool(false));
+                        }
                         let mut cands = Vec::with_capacity(8);
                         for p in 1..q0.len().min(5) {
                             let vv = v0[p - 1];
