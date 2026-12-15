@@ -273,25 +273,27 @@ fn simplify_with_products(ops: Vec<Op>, use_products: bool) -> Vec<Op> {
     let mut truth = Support::new(&ops);
     let mut products = use_products.then(|| product::Index::new(&truth, &ops));
     let mut result = Vec::with_capacity(ops.len());
-    for op in ops {
-        // Query the pre-op state; remove old keys before truth mutates it.
-        let product_hit = products
-            .as_mut()
-            .and_then(|index| index.before(&truth, &op));
-        let affine_rewrite = affine.step(&op);
-        let quadratic_rewrite = quadratic.step(&op);
-        let truth_rewrite = truth.step(&op);
-        if let Some(index) = &mut products {
-            index.after(&truth, &op);
-        }
-        let rewrite = match (affine_rewrite, quadratic_rewrite) {
-            (Rewrite::Keep, Rewrite::Keep) => truth_rewrite,
-            (Rewrite::Keep, quadratic_proof) => quadratic_proof,
-            (affine_proof, _) => affine_proof,
-        };
-        match (rewrite, product_hit) {
-            (Rewrite::Keep, Some(hit)) => hit.emit(op, &mut result),
-            (old_proof, _) => old_proof.emit(op, &mut result),
+    for chunk in super::fast_cond::into_chunks(ops).into_iter().rev() {
+        for op in chunk {
+            // Query the pre-op state; remove old keys before truth mutates it.
+            let product_hit = products
+                .as_mut()
+                .and_then(|index| index.before(&truth, &op));
+            let affine_rewrite = affine.step(&op);
+            let quadratic_rewrite = quadratic.step(&op);
+            let truth_rewrite = truth.step(&op);
+            if let Some(index) = &mut products {
+                index.after(&truth, &op);
+            }
+            let rewrite = match (affine_rewrite, quadratic_rewrite) {
+                (Rewrite::Keep, Rewrite::Keep) => truth_rewrite,
+                (Rewrite::Keep, quadratic_proof) => quadratic_proof,
+                (affine_proof, _) => affine_proof,
+            };
+            match (rewrite, product_hit) {
+                (Rewrite::Keep, Some(hit)) => hit.emit(op, &mut result),
+                (old_proof, _) => old_proof.emit(op, &mut result),
+            }
         }
     }
     result
@@ -351,3 +353,6 @@ pub(crate) fn simplify_classical(ops:Vec<Op>)->Vec<Op>{
  eprintln!("CLASSICAL_XOR_FACTORS native_hits={hits} complement_hits={complement_hits} condition_depth_proxy_saving={proxy} measurements_added=0 quantum_scratch_added=0");
  out
 }
+
+
+
