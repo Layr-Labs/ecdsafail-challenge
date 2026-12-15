@@ -1,0 +1,6231 @@
+//! Macro-Block Payload Carrier for Self-Dual Bounded-Overshoot Lehmer 3-of-4 Euclid Inversion:
+//!   F_pl = H_pl^{-1} o SWITCH_pl o H_pl : (x, dy) -> (+-1/x, +-dy/x mod p)
+//!
+//! Payload register `p_reg[0..259]` layout at every column boundary (holding `(d_{j-1}, L_{j-1})`):
+//!   - `d_{j-1}` in `p_reg[0 .. 257 - bl(t_j))` (LSB-first, `0 <= d_{j-1} < r_{j-1}`)
+//!   - `|L_{j-1}|` reversed from `p_reg[257]` downwards: bit `k` at `p_reg[257 - k]` (`0 <= k < bl(t_j)`)
+//!   - `l_sign = p_reg[258]` (`0` if `L >= 0`, `1` if `L < 0`; canonical `|L| == 0 => l_sign == 0`)
+//! Since `r_{j-1} * t_j < p < 2^{256}`, `bl(r_{j-1}) + bl(t_j) <= 257` unconditionally, leaving at
+//! least one guaranteed zero gap qubit `p_reg[257 - bl(t_j)]` between `d_{j-1}` and `|L_{j-1}|`!
+
+#![allow(dead_code)]
+
+use super::arith::cswap_regs;
+use super::builder::B;
+use super::lehmer_inv::{
+    add_const_1_pool, add_prod_signed, add_signed_tail, add_uncontrolled_tail, barrel_rot,
+    cadd_fast, check_t_next0_fits_inplace, clz_probe_pool, compute_c_from_bd, csub_fast,
+    div_exact_inplace, div_rem_fixed, div_rem_inv, div_rem_nr,
+    div_rem_nr_inv, div_rem_nr_inv_with_pad, div_rem_nr_inv_zero_q,
+    div_rem_nr_inv_zero_q_with_pad, div_rem_nr_with_pad, ge_probe_pool, map_cp_exact_g,
+    map_cp_fast, map_cp_fast_g, mcx_pool, mul_exact_inplace, mul_odd_small_exact, neg_mod2k_pool,
+    nz_probe_pool, should_use_map_cp_exact, step0_predict_q0, step0_predict_q0_fused,
+    substep11_predict_only_256_cp, swap_rotate_left, top_prod_acc, top_prod_acc_signed,
+    top_prod_acc_signed_zero_out, v2_probe_pool, ColSpec,
+};
+use super::mask::ge_const;
+use crate::circuit::QubitId;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlStageProf {
+    pub s10_t: u64,
+    pub s11_t: u64,
+    pub s24_t: u64,
+    pub s5_t: u64,
+    pub post_t: u64,
+    pub p1: u64,
+    pub p2: u64,
+    pub p3: u64,
+    pub p4: u64,
+    pub p_end: u64,
+}
+
+thread_local! {
+    static LAST_PL_STAGE_PROF: std::cell::Cell<PlStageProf> =
+        std::cell::Cell::new(PlStageProf::default());
+}
+
+pub fn last_pl_stage_prof() -> PlStageProf {
+    LAST_PL_STAGE_PROF.with(|c| c.get())
+}
+
+/// Target peak qubit cap for adaptive clean `andc`/`anc` pool sizing.
+pub const LEHMER_Q_CAP: usize = 740;
+
+static ACTIVE_Q_CAP: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_lehmer_q_cap(cap: usize) {
+    ACTIVE_Q_CAP.store(cap, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn lehmer_q_cap() -> usize {
+    let cur = ACTIVE_Q_CAP.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    let val = std::env::var("LEHMER_Q_CAP")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v >= 680)
+        .unwrap_or(LEHMER_Q_CAP);
+    ACTIVE_Q_CAP.store(val, Ordering::Relaxed);
+    val
+}
+
+#[inline]
+fn extra_pool(b: &B, cap: usize, reserve: usize, max_extra: usize) -> usize {
+    cap.saturating_sub(b.live as usize + reserve).min(max_extra)
+}
+
+/// Exact Fibonacci upper bound on `bl(e_s)` at Lehmer step `s` inside a `B`-bit macro-block:
+/// `t_{j+1+s} >= F_{s+1} * Tprev` and `t_{j+2+s} = q_s * t_{j+1+s} + t_{j+s} < 2^B * Tprev`,
+/// with `0 <= dw_s <= u_s => e_s = dw_s // v_s <= u_s // v_s = q_s <= (2^B - 1 - F_s) / F_{s+1}`.
+#[inline]
+pub fn fib_e_bits(b_step: usize, s: usize) -> usize {
+    const FIB: [usize; 28] = [
+        0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181,
+        6765, 10946, 17711, 28657, 46368, 75025, 121393, 196418,
+    ];
+    let f_prev = if s == 0 { 0 } else { FIB[s.min(27)] };
+    let f_cur = FIB[(s + 1).min(27)];
+    let lim = ((1usize << b_step).saturating_sub(1 + f_prev)) / f_cur;
+    if lim == 0 { 1 } else { (usize::BITS - lim.leading_zeros()) as usize }
+}
+
+/// Exact Fibonacci upper bound on `m_lim` for a `B`-bit macro-block (`F_{m_lim + 1} < 2^B <= F_{m_lim + 2}`).
+#[inline]
+pub fn m_lim_for_b(b_step: usize) -> usize {
+    const FIB: [usize; 28] = [
+        0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181,
+        6765, 10946, 17711, 28657, 46368, 75025, 121393, 196418,
+    ];
+    let limit = 1usize << b_step;
+    let mut k = 1usize;
+    while k + 1 < FIB.len() && FIB[k + 1] < limit {
+        k += 1;
+    }
+    k.saturating_sub(1).max(1)
+}
+
+/// Tie-breaker mode for `W0 = s_k * L - t_{k-1} + t_k - tie_bit`:
+///   - `ExactFromParity`: `tie_bit = [s_k == +1]` (100% exact on forward `H_pl` and known-`s_y` `H_pl^{-1}`)
+///   - `Zero`: `tie_bit = 0` (used on `col >= 2` of unknown-`s_y` `T1`'s `H_pl^{-1}`, boundary rate < 2^{-15})
+///   - `ExactFromLowProbe`: probes exact `[k is odd]` from `(t_k, t_{k-1})` (used on `col 0, 1` of `T1`'s `H_pl^{-1}`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TieMode {
+    ExactFromParity,
+    Zero,
+    ExactFromLowProbe,
+    Step0LowProbeOnly,
+    ExternalParity(QubitId),
+    Step0ExternalAndUncompute(QubitId),
+}
+
+/// Exact small-width Euclid parity probe (`w <= 16` bits):
+/// Given coprime `(a_reg = t_k, b_reg = t_{k-1})` (`a_reg >= 1`, `0 <= b_reg < a_reg`),
+/// computes `steps_par_out ^= (k - 1) & 1` (= `[(k - 1) is odd]` = `![k is odd]`).
+/// Uses `max_steps` (`12` for `w <= 8`, `23` for `w <= 16`) and restores ALL scratch to `|0>`!
+pub fn low_euclid_parity_probe(
+    b: &mut B,
+    a_reg: &[QubitId], // len w <= 16
+    b_reg: &[QubitId], // len <= w
+    steps_par_out: QubitId,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty: &[QubitId],
+) {
+    let w = a_reg.len();
+    assert!(w >= 1 && w <= 20);
+    if b_reg.is_empty() {
+        // t_0 = 0, t_1 = 1 -> k = 1 -> (k - 1) & 1 = 0 -> NO-OP!
+        return;
+    }
+    let max_steps = if w <= 8 { 12usize } else if w <= 15 { 21usize } else if w <= 16 { 22usize } else { 24usize };
+    let u = b.alloc_n(w);
+    let v = b.alloc_n(w);
+    let b_p = b.alloc_n(w);
+    let d_p = b.alloc_n(w);
+    let ok = b.alloc_n(max_steps);
+    let q_tmp = b.alloc_n(w);
+    let tmp = b.alloc();
+    let spar = b.alloc();
+    // ok[s+1..] + q_tmp[uw..] already provide >= uw + 1 clean wires for every s -> ZERO nr_pad needed (-22 Q, always NR!)
+    let p_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 2 * w));
+    let mut base_lp: Vec<QubitId> = Vec::with_capacity(pool.len() + p_extra.len());
+    base_lp.extend_from_slice(pool);
+    base_lp.extend_from_slice(&p_extra);
+
+    b.begin();
+    for i in 0..w { b.cx(a_reg[i], u[i]); }
+    for (i, &q) in b_reg.iter().enumerate() { if i < w { b.cx(q, v[i]); } }
+    b.x(d_p[0]);
+
+    const FIB: [usize; 28] = [
+        0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610,
+        987, 1597, 2584, 4181, 6765, 10946, 17711, 28657, 46368, 75025, 121393, 196418,
+    ];
+    let max_val = (1usize << w) - 1;
+    for s in 0..max_steps {
+        let lim = max_val / FIB[(s + 1).min(27)];
+        if lim < 2 { break; }
+        let uw = ((usize::BITS - lim.leading_zeros()) as usize).min(w);
+        let u_sl = &u[..uw];
+        let v_sl = &v[..uw];
+        let q_sl = &q_tmp[..uw];
+        let mut free_pad: Vec<QubitId> = Vec::with_capacity(max_steps + w);
+        free_pad.extend_from_slice(&ok[s + 1..]);
+        free_pad.extend_from_slice(&q_tmp[uw..]);
+        let mut lp_pool = Vec::with_capacity(base_lp.len() + free_pad.len());
+        lp_pool.extend_from_slice(&base_lp);
+        lp_pool.extend_from_slice(&free_pad);
+        let use_nr = lp_pool.len() >= uw + 1;
+        nz_probe_pool(b, v_sl, ok[s], None, &lp_pool, dirty);
+        if use_nr {
+            div_rem_nr_with_pad(b, u_sl, v_sl, q_sl, Some(ok[s]), c0, h, &base_lp, dirty, &free_pad);
+        } else {
+            div_rem_fixed(b, u_sl, v_sl, q_sl, Some(ok[s]), c0, h, &lp_pool, dirty);
+        }
+        cswap_regs(b, ok[s], u_sl, v_sl);
+        if s == 0 {
+            cswap_regs(b, ok[0], &b_p[..uw], q_sl);
+        } else if s == 1 {
+            let mut d_ctrls = Vec::with_capacity(w);
+            d_ctrls.push(ok[1]);
+            for &q in &d_p[1..] { b.x(q); d_ctrls.push(q); }
+            mcx_pool(b, &d_ctrls, tmp, &lp_pool, dirty);
+            for &q in &d_p[1..] { b.x(q); }
+            b.cx(tmp, b_p[0]);
+            if use_nr {
+                div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[1]), c0, h, &base_lp, dirty, &free_pad);
+            } else {
+                div_rem_inv(b, &b_p, &d_p, q_sl, Some(ok[1]), c0, h, &lp_pool, dirty);
+            }
+            add_const_1_pool(b, &b_p, Some(tmp), false, &lp_pool, dirty);
+            let mut d_ctrls2 = Vec::with_capacity(w);
+            d_ctrls2.push(ok[1]);
+            for &q in &d_p[1..] { b.x(q); d_ctrls2.push(q); }
+            mcx_pool(b, &d_ctrls2, tmp, &lp_pool, dirty);
+            for &q in &d_p[1..] { b.x(q); }
+        } else {
+            if use_nr {
+                div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[s]), c0, h, &base_lp, dirty, &free_pad);
+            } else {
+                div_rem_inv(b, &b_p, &d_p, q_sl, Some(ok[s]), c0, h, &lp_pool, dirty);
+            }
+        }
+        cswap_regs(b, ok[s], &b_p, &d_p);
+        b.cx(ok[s], spar);
+    }
+    let rec = b.end();
+    b.play(&rec, false);
+    b.cx(spar, steps_par_out);
+    b.play(&rec, true);
+
+    b.free_n(&p_extra);
+    b.free(spar);
+    b.free(tmp);
+    b.free_n(&q_tmp);
+    b.free_n(&ok);
+    b.free_n(&d_p);
+    b.free_n(&b_p);
+    b.free_n(&v);
+    b.free_n(&u);
+}
+
+/// Controlled swap of two single qubits `a <-> b` controlled on `ctl`.
+#[inline]
+fn cswap_bit(b: &mut B, ctl: QubitId, a: QubitId, q: QubitId) {
+    b.cx(q, a);
+    b.ccx(ctl, a, q);
+    b.cx(q, a);
+}
+
+/// Step 0 payload advance (`k = j`):
+///   Entry: `step0_ok` already computed, `y_reg[..tprev] = t_{j-1}`, `q_reg[..b_len] = t_j`,
+///          `r_reg = r_j`, `sign_lane = (j - 1) & 1`, `p_reg` holds `(d_{j-1}, L_{j-1})`,
+///          `l_pad` (`b_step` clean `|0>` qubits).
+///   Exit (when `step0_ok == 1`):
+///          `p_reg[0..256-tprev]` holds `d_j < r_j`,
+///          `l_work = [p_reg[257..256-tprev], l_pad]` + `p_reg[258]` holds `L_j` (signed-mag),
+///          with `e_j` simultaneously computed AND erased via ONE `div_rem_inv`!
+///   Exit (when `step0_ok == 0`): exact NO-OP!
+pub fn step0_payload_advance(
+    b: &mut B,
+    r_reg: &[QubitId], // len 256 - tprev, holds r_j
+    tm1: &[QubitId],   // len tprev, holds t_{j-1}
+    tj: &[QubitId],    // len b_len = max(1, tprev), holds t_j
+    p_reg: &[QubitId], // len 259
+    l_pad: &[QubitId], // len b_step (clean |0> on entry, holds overflow bits of |L_j| on exit!)
+    tprev: usize,
+    ti: usize,
+    q0_bits: usize,
+    step0_ok: QubitId,
+    sign_lane: QubitId,
+    tie_mode: TieMode,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId], // len >= 4
+    dirty_d: &[QubitId], // disjoint from p_reg[0..256-tprev], r_reg, d_hi, e_j, pool, c0, h
+    dirty_l: &[QubitId], // len >= ti + 5, disjoint from l_work, l_sign, tm1, tj, pool, c0, h
+) {
+    let a_len = 256 - tprev;
+    let b_len = tj.len();
+    let l_sign = p_reg[258];
+
+    // l_work: [p[257], p[256], ..., p[256-tprev], l_pad[0..b_step]], len = tprev + 2 + b_step = ti + 2
+    let mut l_work: Vec<QubitId> = Vec::with_capacity(ti + 2);
+    for k in 0..(tprev + 2) {
+        l_work.push(p_reg[257 - k]);
+    }
+    l_work.extend_from_slice(l_pad);
+    assert_eq!(l_work.len(), ti + 2);
+
+    // 0. Hoist low_euclid_parity_probe BEFORE e_j allocation (saves 23 Q at peak so w=20 fits Q <= 720!)
+    let use_low_probe = tie_mode == TieMode::ExactFromLowProbe || tie_mode == TieMode::Step0LowProbeOnly;
+    let tie_q = if use_low_probe { Some(b.alloc()) } else { None };
+    if let Some(tq) = tie_q {
+        // tq = [j is odd] = 1 ^ ((j - 1) & 1)
+        b.x(tq);
+        low_euclid_parity_probe(b, tj, tm1, tq, c0, h, pool, dirty_l);
+    }
+
+    // 1. Divide d_{j-1} by r_j -> d_j (< r_j < 2^{a_len}) and e_j (when step0_ok == 1)!
+    //    Exact bound: when step0_ok == 1, 0 <= e_j <= q_j < 2^{ti}, so e_j needs at most e_bits = q0_bits.min(ti) bits!
+    //    Also l_pad is unconditionally |0> throughout Step 1 -> lend it into p_div for +b_step clean andc lanes!
+    let e_bits = q0_bits.min(ti);
+    let e_j = if tprev == 0 {
+        let e_j = b.alloc_n(e_bits);
+        let p_div_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        let mut p_div = Vec::with_capacity(pool.len() + l_pad.len() + p_div_ex.len());
+        p_div.extend_from_slice(pool);
+        p_div.extend_from_slice(l_pad);
+        p_div.extend_from_slice(&p_div_ex);
+        div_rem_nr(b, &p_reg[0..256], r_reg, &e_j, Some(step0_ok), c0, h, &p_div, dirty_d);
+        b.free_n(&p_div_ex);
+        e_j
+    } else {
+        let lzt_max = e_bits.min(b_len.saturating_sub(1)).min(30);
+        let k_lim = lzt_max.min(257usize.saturating_sub(a_len));
+        let d_hi = b.alloc_n(lzt_max + 1);
+        let p_therm_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, k_lim));
+        let mut p_therm: Vec<QubitId> = Vec::with_capacity(pool.len() + l_pad.len() + p_therm_ex.len());
+        p_therm.extend_from_slice(pool);
+        p_therm.extend_from_slice(l_pad);
+        p_therm.extend_from_slice(&p_therm_ex);
+
+        if p_therm.len() >= k_lim {
+            // Direct thermometer prefix-AND: p_k = step0_ok & [lzt >= k] -> 2*k_lim T (10x faster, -7 Q vs clz+ge_const!)
+            for k in 1..=k_lim {
+                let prev = if k == 1 { step0_ok } else { p_therm[k - 2] };
+                let tbit = tj[b_len - k];
+                b.x(tbit);
+                b.and_c(prev, tbit, p_therm[k - 1]);
+                b.x(tbit);
+            }
+            for k in 0..=k_lim {
+                let sw_g = if k == 0 { step0_ok } else { p_therm[k - 1] };
+                cswap_bit(b, sw_g, p_reg[a_len + k], d_hi[k]);
+            }
+            for k in (1..=k_lim).rev() {
+                let prev = if k == 1 { step0_ok } else { p_therm[k - 2] };
+                let tbit = tj[b_len - k];
+                b.x(tbit);
+                b.and_u(prev, tbit, p_therm[k - 1]);
+                b.x(tbit);
+            }
+            b.free_n(&p_therm_ex);
+        } else {
+            b.free_n(&p_therm_ex);
+            let lzt_w = if lzt_max <= 15 { 4usize } else { 5usize };
+            let lzt = b.alloc_n(lzt_w);
+            let cmp = b.alloc();
+            let do_sw = b.alloc();
+            let p_clz_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, lzt_max));
+            let mut p_clz = Vec::with_capacity(pool.len() + l_pad.len() + p_clz_ex.len());
+            p_clz.extend_from_slice(pool);
+            p_clz.extend_from_slice(l_pad);
+            p_clz.extend_from_slice(&p_clz_ex);
+
+            b.begin();
+            clz_probe_pool(b, tj, &lzt, lzt_max, None, cmp, &p_clz, dirty_l);
+            let clz_rec = b.end();
+            b.play(&clz_rec, false);
+
+            for k in 0..=lzt_max {
+                if a_len + k >= 258 { break; }
+                ge_const(b, &lzt, k as isize, cmp, &p_clz);
+                b.and_c(step0_ok, cmp, do_sw);
+                cswap_bit(b, do_sw, p_reg[a_len + k], d_hi[k]);
+                b.and_u(step0_ok, cmp, do_sw);
+                ge_const(b, &lzt, k as isize, cmp, &p_clz);
+            }
+
+            b.play(&clz_rec, true);
+            b.free_n(&p_clz_ex);
+            b.free(do_sw);
+            b.free(cmp);
+            b.free_n(&lzt);
+        }
+
+        let e_j = b.alloc_n(e_bits);
+        let mut d_full: Vec<QubitId> = Vec::with_capacity(a_len + d_hi.len());
+        d_full.extend_from_slice(&p_reg[0..a_len]);
+        d_full.extend_from_slice(&d_hi);
+        let p_div_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        let mut p_div = Vec::with_capacity(pool.len() + l_pad.len() + p_div_ex.len());
+        p_div.extend_from_slice(pool);
+        p_div.extend_from_slice(l_pad);
+        p_div.extend_from_slice(&p_div_ex);
+        div_rem_nr(b, &d_full, r_reg, &e_j, Some(step0_ok), c0, h, &p_div, dirty_d);
+        b.free_n(&p_div_ex);
+
+        b.free_n(&d_hi);
+        e_j
+    };
+
+    // 2. Update L_{j-1} -> L_j AND erase e_j -> |0> in ONE div_rem_inv!
+    // Reclaim freed d_hi qubits into local pool for 1.0-T/bit d_g-masked div_rem_nr_inv!
+    let mut l_ext: Vec<QubitId> = Vec::with_capacity(ti + 3);
+    l_ext.extend_from_slice(&l_work);
+    l_ext.push(l_sign);
+
+    let g_tmp = b.alloc();
+    let e_nz = b.alloc();
+    let p_l_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+    let mut p_l_all: Vec<QubitId> = Vec::with_capacity(pool.len() + p_l_extra.len());
+    p_l_all.extend_from_slice(pool);
+    p_l_all.extend_from_slice(&p_l_extra);
+    let pool_l: &[QubitId] = &p_l_all;
+
+    b.begin();
+    // Ungated w0_prep (exact identity U^dag U = I when step0_ok == 0 since e_nz == 0 & g_tmp == 0!):
+    // 2a. Signed-mag -> two's comp, then multiply by s_j (1.0 T/bit via neg_mod2k_pool!)
+    neg_mod2k_pool(b, &l_work, Some(l_sign), pool_l, dirty_l);
+    neg_mod2k_pool(b, &l_ext, Some(sign_lane), pool_l, dirty_l);
+
+    // 2c. l_ext += -tm1 + tj - tie_bit (1.0 T/bit uncontrolled adders; -tie_bit folded into c0 for ZERO extra T!)
+    if tprev > 0 {
+        match tie_mode {
+            TieMode::ExactFromParity => {
+                b.x(c0);
+                b.cx(sign_lane, c0);
+                add_uncontrolled_tail(b, true, &l_ext[..tprev], tm1, &l_ext[tprev..], c0, h, pool_l, dirty_l);
+                b.cx(sign_lane, c0);
+                b.x(c0);
+            }
+            TieMode::ExternalParity(kp) | TieMode::Step0ExternalAndUncompute(kp) => {
+                b.x(c0);
+                b.cx(kp, c0);
+                add_uncontrolled_tail(b, true, &l_ext[..tprev], tm1, &l_ext[tprev..], c0, h, pool_l, dirty_l);
+                b.cx(kp, c0);
+                b.x(c0);
+            }
+            TieMode::ExactFromLowProbe | TieMode::Step0LowProbeOnly => {
+                let tq = tie_q.unwrap();
+                b.cx(tq, c0);
+                add_uncontrolled_tail(b, true, &l_ext[..tprev], tm1, &l_ext[tprev..], c0, h, pool_l, dirty_l);
+                b.cx(tq, c0);
+            }
+            TieMode::Zero => {
+                add_uncontrolled_tail(b, true, &l_ext[..tprev], tm1, &l_ext[tprev..], c0, h, pool_l, dirty_l);
+            }
+        }
+        add_uncontrolled_tail(b, false, &l_ext[..b_len], tj, &l_ext[b_len..], c0, h, pool_l, dirty_l);
+    } else {
+        add_uncontrolled_tail(b, false, &l_ext[..b_len], tj, &l_ext[b_len..], c0, h, pool_l, dirty_l);
+        match tie_mode {
+            TieMode::ExactFromParity => {
+                b.x(sign_lane);
+                add_const_1_pool(b, &l_ext, Some(sign_lane), true, pool_l, dirty_l);
+                b.x(sign_lane);
+            }
+            TieMode::ExternalParity(kp) | TieMode::Step0ExternalAndUncompute(kp) => {
+                b.x(kp);
+                add_const_1_pool(b, &l_ext, Some(kp), true, pool_l, dirty_l);
+                b.x(kp);
+            }
+            TieMode::Zero => {}
+            TieMode::ExactFromLowProbe | TieMode::Step0LowProbeOnly => {
+                let tq = tie_q.unwrap();
+                add_const_1_pool(b, &l_ext, Some(tq), true, pool_l, dirty_l);
+            }
+        }
+    }
+    let w0_prep = b.end();
+
+    b.play(&w0_prep, false);
+
+    // Compute e_nz = [e_j != 0] (already 0 whenever step0_ok == 0!)
+    nz_probe_pool(b, &e_j, e_nz, None, pool_l, dirty_l);
+    // Single 1.0-T/bit non-restoring div_rem_nr_inv_zero_q (e_nz == 0 => e_j == 0!) -> adds e_j * tj AND erases e_j -> |0>!
+    div_rem_nr_inv_zero_q(b, &l_ext[..ti + 2], tj, &e_j, Some(e_nz), c0, h, pool_l, dirty_l);
+
+    // Uncompute e_nz = step0_ok & !l_ext[msb] & [l_ext[..ti+2] >= tj]!
+    b.x(l_ext[ti + 2]);
+    b.and_c(step0_ok, l_ext[ti + 2], g_tmp);
+    ge_probe_pool(b, &l_ext[..ti + 2], tj, e_nz, Some(g_tmp), c0, pool_l, dirty_l);
+    b.and_u(step0_ok, l_ext[ti + 2], g_tmp);
+    b.x(l_ext[ti + 2]);
+
+    // Reverse w0_prep: restores L_j into canonical signed-magnitude (l_work, l_sign)!
+    b.play(&w0_prep, true);
+
+    b.free_n(&p_l_extra);
+    b.free(e_nz);
+    b.free(g_tmp);
+    b.free_n(&e_j);
+    if let Some(tq) = tie_q {
+        low_euclid_parity_probe(b, tj, tm1, tq, c0, h, pool, dirty_l);
+        b.x(tq);
+        b.free(tq);
+    }
+    if let TieMode::Step0ExternalAndUncompute(kp) = tie_mode {
+        low_euclid_parity_probe(b, tj, tm1, kp, c0, h, pool, dirty_l);
+    }
+}
+
+/// 100% EXACT Step 0 quotient computation / erasure at `tprev >= 125`:
+/// Uses exact `map_cp_fast` (`y_ext: t_{j-1} -> r_{j-1} = (p - t_{j-1} * r_j) / t_j`) + `div_rem_fixed` / `div_rem_inv`.
+/// - `!erase` (`gate == None`): computes exact `q0 = floor(r_{j-1} / r_j)` into `q0`, restoring `y_base = t_{j-1}`.
+/// - `erase` (`gate == Some(act)`): erases `q0` to `|0>` when `act == 1`; exact identity when `act == 0` (`q0 == 0`).
+fn step0_exact_q0(
+    b: &mut B,
+    r_sl: &[QubitId],
+    y_base: &[QubitId],
+    tj: &[QubitId],
+    q0: &[QubitId],
+    gate: Option<QubitId>,
+    erase: bool,
+    c0: QubitId,
+    h: QubitId,
+    dirty: &[QubitId],
+) {
+    let a_len = r_sl.len();
+    let tprev = y_base.len();
+    let q0_bits = q0.len();
+    let y_div_len = a_len + q0_bits;
+    assert!(y_div_len > tprev);
+    let y_pad_len = y_div_len - tprev;
+    let emax_ex = 19usize;
+
+    let y_pad = b.alloc_n(y_pad_len);
+    let y_v2 = b.alloc_n(emax_ex);
+    let ez = b.alloc_n(5);
+    let tmp = b.alloc();
+    let one_c = b.alloc();
+    let p_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(2));
+
+    let mut y_div = Vec::with_capacity(y_div_len);
+    y_div.extend_from_slice(y_base);
+    y_div.extend_from_slice(&y_pad);
+
+    let mut y_ext = Vec::with_capacity(y_div_len + emax_ex);
+    y_ext.extend_from_slice(&y_div);
+    y_ext.extend_from_slice(&y_v2);
+
+    b.begin();
+    b.x(one_c);
+    map_cp_fast(b, &y_ext, r_sl, tj, &[one_c], one_c, emax_ex, 28, &ez, tmp, c0, h, &p_ex, dirty);
+    b.x(one_c);
+    let mcp_rec = b.end();
+
+    b.play(&mcp_rec, false);
+    if !erase {
+        div_rem_nr_with_pad(b, &y_div, r_sl, q0, gate, c0, h, &p_ex, dirty, &y_v2);
+        let mut add_pool = p_ex.clone();
+        add_pool.extend_from_slice(&y_v2);
+        add_prod_signed(b, &y_div, r_sl, q0, false, c0, h, &add_pool, dirty);
+    } else {
+        // NOTE: `y_v2` is NOT guaranteed |0> on inactive shots; `div_rem_nr_inv_zero_q` uses 1.0-T/bit!
+        add_prod_signed(b, &y_div, r_sl, q0, true, c0, h, &p_ex, dirty);
+        div_rem_nr_inv_zero_q(b, &y_div, r_sl, q0, gate, c0, h, &p_ex, dirty);
+    }
+    b.play(&mcp_rec, true);
+
+    b.free_n(&p_ex);
+    b.free(one_c);
+    b.free(tmp);
+    b.free_n(&ez);
+    b.free_n(&y_v2);
+    b.free_n(&y_pad);
+}
+
+/// Complete Step 1.0 of `h_col_pl`: predicts `q0`, computes `step0_ok`, executes Step 0 payload
+/// BEFORE mutating `(y_reg, q_reg)`, then advances `(y_reg, q_reg)` to `(t_j, t_{j+1})` and erases `q0`.
+/// Note: `y_ovf` returns `|0>` after `cswap_regs` for ALL `B >= 1`; `l_pad` returns `|0>` after
+/// `step0_payload_advance` iff `B <= 2` (`|L_j| < 2^{ti} <= 2^{tprev + 2}`).
+pub fn step0_predict_and_advance_pl(
+    b: &mut B,
+    r_reg: &[QubitId],
+    y_base: &[QubitId],            // len tprev
+    y_ovf_ext: Option<&[QubitId]>, // Some(y_ovf) at tprev == 0 (since t_1 = 1 sits in y_ovf[0]!); None for tprev >= 1!
+    q_reg: &[QubitId],             // len ti
+    p_reg: &[QubitId],
+    l_pad_ext: Option<&[QubitId]>, // Some(l_pad) when B >= 3; None when B <= 2
+    tprev: usize,
+    ti: usize,
+    w: usize,
+    q0_bits: usize,
+    step0_ok: QubitId,
+    sign_lane: QubitId,
+    tie_mode: TieMode,
+    c0: QubitId,
+    h: QubitId,
+    dirty_l: &[QubitId],
+) {
+    let b_len = tprev.max(1);
+    let b_step = ti - tprev;
+    let a_len = 256 - tprev;
+    let q0 = b.alloc_n(q0_bits);
+    let g0 = 2usize;
+    let cap = lehmer_q_cap();
+    // Zero-overhead fused Step 0 reuses q_reg[tprev..ti] as y_ovf (0 alloc!) and [u_hi(2), active, prev_neg, tmp] as ovf_cnt(5)!
+    // When barrel-NR fits (0 inner allocs beyond 2*(w+g0)+7), reserve 4 fewer qubits -> +4 clean andc lanes in p_q0!
+    let barrel_res = 2 * (w + g0) + 7;
+    let barrel_ok = q0_bits >= 4 && (w + g0 + q0_bits) >= 32 && (b.live as usize + barrel_res + q0_bits + 16) <= cap;
+    let fused_res = if barrel_ok { barrel_res } else { 2 * (w + g0) + 11 };
+    let use_fused = (b.live as usize + fused_res) <= cap;
+    let nr_res = if use_fused { 11usize } else { 9usize };
+    let y_ovf_step0: &[QubitId] = y_ovf_ext.unwrap_or(&q_reg[tprev..ti]);
+
+    if use_fused {
+        // Zero-overhead fused single-pass Step 0: computes BOTH step0_ok and q0 = step0_ok ? q0_pred : 0 in ONE pass!
+        let p_q0 = b.alloc_n(extra_pool(b, cap, fused_res, 256));
+        step0_predict_q0_fused(
+            b, r_reg, y_base, y_ovf_step0, &q_reg[..b_len], ti, w, &q0, step0_ok, c0, h, &p_q0, p_reg,
+        );
+        b.free_n(&p_q0);
+    } else {
+        // 1. Predict q0 (tight restoring fallback when slack < 2*(w+2)+11)
+        {
+            let p_q0 = b.alloc_n(extra_pool(b, lehmer_q_cap(), nr_res + 2 * (w + g0), 256));
+            step0_predict_q0(b, r_reg, y_base, &q_reg[..b_len], w, &q0, None, false, c0, h, &p_q0, p_reg);
+            b.free_n(&p_q0);
+        }
+
+        // 2. Check step0_ok = [t_{j-1} + q0 * t_j < 2^{ti}] in-place (only 5 ancillas, reuses q_reg[tprev..ti] as y_ovf!)
+        {
+            let p_ck = b.alloc_n(extra_pool(b, lehmer_q_cap(), 5, 256));
+            check_t_next0_fits_inplace(b, y_base, y_ovf_step0, &q_reg[..b_len], &q0, ti, step0_ok, c0, h, &p_ck, p_reg);
+            b.free_n(&p_ck);
+        }
+    }
+
+    // 3. Execute Step 0 payload while y_base == t_{j-1} and q_reg[..b_len] == t_j!
+    //    For B >= 3, l_pad_ext carries ONLY the (b_step - 2) low overflow bits; top 2 bits return |0> on exit -> allocate/free locally!
+    {
+        let l_pad_local = match l_pad_ext {
+            None => b.alloc_n(b_step),
+            Some(lo) => b.alloc_n(b_step - lo.len()),
+        };
+        let mut l_pad_full: Vec<QubitId> = Vec::with_capacity(b_step);
+        if let Some(lo) = l_pad_ext { l_pad_full.extend_from_slice(lo); }
+        l_pad_full.extend_from_slice(&l_pad_local);
+        let l_pad_ref: &[QubitId] = &l_pad_full;
+        let mut dirty_d: Vec<QubitId> = Vec::with_capacity(tprev + b_len + tprev + 6);
+        dirty_d.extend_from_slice(y_base);
+        dirty_d.extend_from_slice(&q_reg[..b_len]);
+        dirty_d.extend_from_slice(&p_reg[a_len..]);
+        let e_bits = q0_bits.min(ti);
+        let d_extra = if dirty_d.len() < e_bits + 4 { b.alloc_n(e_bits + 4 - dirty_d.len()) } else { vec![] };
+        dirty_d.extend_from_slice(&d_extra);
+
+        // q_reg[b_len..ti] is unconditionally |0> throughout step0_payload_advance -> lend into p_pl!
+        let q_zeros = &q_reg[b_len..ti];
+        let lzt_max = e_bits.min(b_len.saturating_sub(1)).min(30);
+        let lp_res = match tie_mode {
+            TieMode::ExactFromLowProbe | TieMode::Step0ExternalAndUncompute(_) => 5 * b_len + 32,
+            TieMode::Step0LowProbeOnly => 5 * b_len + 30,
+            _ => 0,
+        };
+        let res_pl = (e_bits + lzt_max + 2).max(lzt_max + 9).max(lp_res + 4);
+        let need_min = 4usize.saturating_sub(q_zeros.len());
+        let p_pl_alloc = b.alloc_n(extra_pool(b, lehmer_q_cap(), res_pl, if lp_res > 0 { 24 } else { 4 }).max(need_min));
+        let mut p_pl: Vec<QubitId> = Vec::with_capacity(q_zeros.len() + p_pl_alloc.len());
+        p_pl.extend_from_slice(q_zeros);
+        p_pl.extend_from_slice(&p_pl_alloc);
+        step0_payload_advance(
+            b, r_reg, y_base, &q_reg[..b_len], p_reg, l_pad_ref,
+            tprev, ti, q0_bits, step0_ok, sign_lane, tie_mode, c0, h, &p_pl, &dirty_d, dirty_l,
+        );
+        b.free_n(&p_pl_alloc);
+        b.free_n(&d_extra);
+        b.free_n(&l_pad_local);
+    }
+
+    // 4. Advance (y_reg, q_reg) -> (t_j, t_{j+1}) using temporary y_ovf (returns |0> after cswap_regs for tprev >= 1!)
+    {
+        let y_ovf_local = if y_ovf_ext.is_none() { b.alloc_n(b_step) } else { vec![] };
+        let y_ovf_ref: &[QubitId] = y_ovf_ext.unwrap_or(&y_ovf_local);
+        let mut y_full: Vec<QubitId> = Vec::with_capacity(ti);
+        y_full.extend_from_slice(y_base);
+        y_full.extend_from_slice(y_ovf_ref);
+        let p_adv = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+        if use_fused {
+            // Exact theorem: 0 <= t_{j-1} < t_j ALWAYS holds for xr in (0, p/2], and q0 == 0 when step0_ok == 0 -> gate = None!
+            div_rem_nr_inv_zero_q(b, &y_full, &q_reg[..b_len], &q0, None, c0, h, &p_adv, p_reg);
+        } else {
+            div_rem_nr_inv(b, &y_full, &q_reg[..b_len], &q0, Some(step0_ok), c0, h, &p_adv, p_reg);
+        }
+        cswap_regs(b, step0_ok, &y_full, q_reg);
+        b.free_n(&p_adv);
+        b.free_n(&y_ovf_local);
+    }
+
+    // 5. Erase q0 on inactive shots (!step0_ok) ONLY if non-fused path was taken!
+    if !use_fused {
+        let p_q0 = b.alloc_n(extra_pool(b, lehmer_q_cap(), nr_res + 2 * (w + g0), 256));
+        b.x(step0_ok);
+        step0_predict_q0(b, r_reg, y_base, &q_reg[..b_len], w, &q0, Some(step0_ok), true, c0, h, &p_q0, p_reg);
+        b.x(step0_ok);
+        b.free_n(&p_q0);
+    }
+    b.free_n(&q0);
+}
+
+/// Read-only Sub-step 1.1 prediction for `h_col_pl`:
+/// Outputs `(a_col, c_col, m_par_col, a_pl_col, b_pl_col)` using `(D0, U1, dw)` top-slice Lehmer!
+/// Frees ALL internal `S1.1` scratch before returning.
+pub fn substep11_predict_only_pl(
+    b: &mut B,
+    r_reg: &[QubitId],
+    y_base: &[QubitId],
+    y_ovf_ext: Option<&[QubitId]>,
+    q_reg: &[QubitId],
+    d_base: &[QubitId],
+    p_reg: &[QubitId],
+    tprev: usize,
+    ti: usize,
+    b_step: usize,
+    w: usize,
+    m_lim: usize,
+    step0_ok: QubitId,
+    a_col: &[QubitId],
+    c_col: &[QubitId],
+    m_par_col: QubitId,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+) -> (Vec<QubitId>, Vec<QubitId>) {
+    let (a_pl, b_pl, _) = substep11_predict_only_pl_cp(
+        b, r_reg, y_base, y_ovf_ext, q_reg, d_base, p_reg,
+        tprev, ti, b_step, w, m_lim, step0_ok, a_col, c_col, None, m_par_col, c0, h, pool,
+    );
+    (a_pl, b_pl)
+}
+
+/// Read-only Sub-step 1.1 prediction for `h_col_pl` with optional direct `c_p_col` emission
+/// (tracks `(a_p, c_p)` inside `part_fused` to eliminate `compute_c_from_bd` in Step A!).
+pub fn substep11_predict_only_pl_cp(
+    b: &mut B,
+    r_reg: &[QubitId],              // len a_len = 256 - tprev, holds r_j
+    y_base: &[QubitId],             // len tprev, holds t_j when step0_ok == 1 (for tprev >= 1)
+    y_ovf_ext: Option<&[QubitId]>,  // Some(y_ovf) at tprev == 0; None for tprev >= 1 (freed before Pass 2 -> -b_step Q!)
+    q_reg: &[QubitId],              // len ti, holds t_{j+1} when step0_ok == 1
+    d_base: &[QubitId],             // len a_len = 256 - tprev, holds d_j when step0_ok == 1
+    p_reg: &[QubitId],              // full 259-Q passenger (for building disjoint dirty slice)
+    tprev: usize,
+    ti: usize,
+    b_step: usize,
+    w: usize,
+    m_lim: usize,
+    step0_ok: QubitId,
+    a_col: &[QubitId],    // len b_step, |0> -> a_col
+    c_col: &[QubitId],    // len b_step, |0> -> c_col
+    c_p_col: Option<&[QubitId]>, // optional len b_step, |0> -> c_p_col when emitted
+    m_par_col: QubitId,   // |0> -> m_par_col
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+) -> (Vec<QubitId>, Vec<QubitId>, bool) {
+    let a_len = r_reg.len();
+    let b_len = tprev.max(1);
+    let guard = 2usize;
+    let use_signed = w >= 21;
+    let bias = (w + guard) / 4 + 1;
+    let lzt_max = (if tprev < 64 { 22usize } else { 19usize }).min(b_len.saturating_sub(1));
+    let lzr_max = 26usize.min(a_len.saturating_sub(1));
+    let sr = a_len.min(w + 28);
+    let st = b_len.min(w + 26);
+    let r_top = &r_reg[a_len - sr..];
+    let d_top = &d_base[a_len - sr..];
+    let tj_top = if tprev == 0 { &y_ovf_ext.unwrap()[0..1] } else { &y_base[b_len - st..b_len] };
+
+    // Disjoint dirty slice for do_uv_pl (all p_reg outside d_top: >= 200 wires!)
+    let mut dirty_pl: Vec<QubitId> = Vec::with_capacity(p_reg.len() - sr);
+    dirty_pl.extend_from_slice(&p_reg[0..a_len - sr]);
+    dirty_pl.extend_from_slice(&p_reg[a_len..]);
+
+    let do_v = |b: &mut B, v_dst: &[QubitId]| {
+        let lzr = b.alloc_n(5);
+        let lzt = b.alloc_n(5);
+        let tmp = b.alloc();
+        let p_buf = b.alloc_n(w + lzt_max + guard);
+        let p_uv = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, w + lzt_max + guard + 8));
+
+        b.begin();
+        clz_probe_pool(b, r_top, &lzr, lzr_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+        if st > 1 {
+            clz_probe_pool(b, tj_top, &lzt, lzt_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+        }
+        barrel_rot(b, r_top, &lzr, false);
+        let s_u1 = (sr + b_len).saturating_sub(w + lzt_max + guard);
+        if use_signed {
+            if q_reg.len() >= r_top.len() {
+                top_prod_acc_signed_zero_out(b, &p_buf, q_reg, r_top, s_u1, false, c0, h, &p_uv, &dirty_pl);
+            } else {
+                top_prod_acc_signed_zero_out(b, &p_buf, r_top, q_reg, s_u1, false, c0, h, &p_uv, &dirty_pl);
+            }
+        } else {
+            top_prod_acc(b, &p_buf, r_top, q_reg, s_u1, false, c0, h, &p_uv, &dirty_pl);
+        }
+        for &q in &p_buf { b.x(q); }
+        if lzt_max > 0 { barrel_rot(b, &p_buf[guard..], &lzt, false); }
+        let v_rec = b.end();
+        b.play(&v_rec, false);
+        for i in 0..w { b.cx(p_buf[guard + lzt_max + i], v_dst[i]); }
+        b.play(&v_rec, true);
+
+        b.free_n(&p_uv);
+        b.free_n(&p_buf);
+        b.free(tmp);
+        b.free_n(&lzt);
+        b.free_n(&lzr);
+    };
+
+    let u_prep = |b: &mut B, u_ext: &[QubitId], inv: bool| {
+        let lzr = b.alloc_n(5);
+        let lzt = b.alloc_n(5);
+        let tmp = b.alloc();
+        let p_uv = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, w + guard + 8));
+
+        b.begin();
+        clz_probe_pool(b, r_top, &lzr, lzr_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+        if st > 1 {
+            clz_probe_pool(b, tj_top, &lzt, lzt_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+            barrel_rot(b, tj_top, &lzt, false);
+        }
+        barrel_rot(b, r_top, &lzr, false);
+        let rot_rec = b.end();
+
+        let s_d = (sr + st).saturating_sub(w + guard);
+        b.begin();
+        if s_d > 0 && !use_signed {
+            for bit in 0..5 {
+                if ((bias >> bit) & 1) == 1 { b.x(u_ext[bit]); }
+            }
+        }
+        if use_signed {
+            top_prod_acc_signed_zero_out(b, u_ext, r_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        } else {
+            top_prod_acc(b, u_ext, r_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        }
+        let tp_rec = b.end();
+
+        b.play(&rot_rec, false);
+        b.play(&tp_rec, inv);
+        b.play(&rot_rec, true);
+
+        b.free_n(&p_uv);
+        b.free(tmp);
+        b.free_n(&lzt);
+        b.free_n(&lzr);
+    };
+
+    let dw_prep = |b: &mut B, dw_ext: &[QubitId], inv: bool| {
+        let lzr = b.alloc_n(5);
+        let lzt = b.alloc_n(5);
+        let tmp = b.alloc();
+        let p_uv = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, w + guard + 8));
+
+        b.begin();
+        clz_probe_pool(b, r_top, &lzr, lzr_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+        if st > 1 {
+            clz_probe_pool(b, tj_top, &lzt, lzt_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+            barrel_rot(b, tj_top, &lzt, false);
+        }
+        barrel_rot(b, d_top, &lzr, false);
+        let rot_rec = b.end();
+
+        let s_d = (sr + st).saturating_sub(w + guard);
+        b.begin();
+        if s_d > 0 && !use_signed {
+            for bit in 0..5 {
+                if ((bias >> bit) & 1) == 1 { b.x(dw_ext[bit]); }
+            }
+        }
+        if use_signed {
+            top_prod_acc_signed_zero_out(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        } else {
+            top_prod_acc(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        }
+        let tp_rec = b.end();
+
+        b.play(&rot_rec, false);
+        b.play(&tp_rec, inv);
+        b.play(&rot_rec, true);
+
+        b.free_n(&p_uv);
+        b.free(tmp);
+        b.free_n(&lzt);
+        b.free_n(&lzr);
+    };
+
+    let q_cap = lehmer_q_cap();
+    let prep_all = |b: &mut B, p_buf: &[QubitId], u_ext: &[QubitId], dw_opt: Option<&[QubitId]>, inv: bool| {
+        let lzr = b.alloc_n(5);
+        let lzt = b.alloc_n(5);
+        let tmp = b.alloc();
+        let p_uv = b.alloc_n(extra_pool(b, q_cap, 0, w + lzt_max + guard + 8));
+
+        b.begin();
+        clz_probe_pool(b, r_top, &lzr, lzr_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+        if st > 1 {
+            clz_probe_pool(b, tj_top, &lzt, lzt_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+        }
+        let lz_rec = b.end();
+
+        b.begin();
+        barrel_rot(b, r_top, &lzr, false);
+        let rot_r = b.end();
+
+        b.begin();
+        if st > 1 { barrel_rot(b, tj_top, &lzt, false); }
+        let rot_tj = b.end();
+
+        let s_u1 = (sr + b_len).saturating_sub(w + lzt_max + guard);
+        b.begin();
+        if use_signed {
+            if q_reg.len() >= r_top.len() {
+                top_prod_acc_signed_zero_out(b, p_buf, q_reg, r_top, s_u1, false, c0, h, &p_uv, &dirty_pl);
+            } else {
+                top_prod_acc_signed_zero_out(b, p_buf, r_top, q_reg, s_u1, false, c0, h, &p_uv, &dirty_pl);
+            }
+        } else {
+            top_prod_acc(b, p_buf, r_top, q_reg, s_u1, false, c0, h, &p_uv, &dirty_pl);
+        }
+        for &q in p_buf { b.x(q); }
+        if lzt_max > 0 { barrel_rot(b, &p_buf[guard..], &lzt, false); }
+        let v_tp = b.end();
+
+        let s_d = (sr + st).saturating_sub(w + guard);
+        b.begin();
+        if s_d > 0 && !use_signed {
+            for bit in 0..5 {
+                if ((bias >> bit) & 1) == 1 { b.x(u_ext[bit]); }
+            }
+        }
+        if use_signed {
+            top_prod_acc_signed_zero_out(b, u_ext, r_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        } else {
+            top_prod_acc(b, u_ext, r_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        }
+        let u_tp = b.end();
+
+        b.play(&lz_rec, false);
+        if !inv {
+            b.play(&rot_r, false);
+            b.play(&v_tp, false);
+            b.play(&rot_tj, false);
+            b.play(&u_tp, false);
+            b.play(&rot_r, true);
+            if let Some(dw_ext) = dw_opt {
+                b.begin();
+                barrel_rot(b, d_top, &lzr, false);
+                let rot_d = b.end();
+                b.begin();
+                if s_d > 0 && !use_signed {
+                    for bit in 0..5 {
+                        if ((bias >> bit) & 1) == 1 { b.x(dw_ext[bit]); }
+                    }
+                }
+                if use_signed {
+                    top_prod_acc_signed_zero_out(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+                } else {
+                    top_prod_acc(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+                }
+                let dw_tp = b.end();
+                b.play(&rot_d, false);
+                b.play(&dw_tp, false);
+                b.play(&rot_d, true);
+            }
+            b.play(&rot_tj, true);
+        } else {
+            b.play(&rot_tj, false);
+            if let Some(dw_ext) = dw_opt {
+                b.begin();
+                barrel_rot(b, d_top, &lzr, false);
+                let rot_d = b.end();
+                b.begin();
+                if s_d > 0 && !use_signed {
+                    for bit in 0..5 {
+                        if ((bias >> bit) & 1) == 1 { b.x(dw_ext[bit]); }
+                    }
+                }
+                if use_signed {
+                    top_prod_acc_signed_zero_out(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+                } else {
+                    top_prod_acc(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+                }
+                let dw_tp = b.end();
+                b.play(&rot_d, false);
+                b.play(&dw_tp, true);
+                b.play(&rot_d, true);
+            }
+            b.play(&rot_r, false);
+            b.play(&u_tp, true);
+            b.play(&rot_tj, true);
+            b.play(&v_tp, true);
+            b.play(&rot_r, true);
+        }
+        b.play(&lz_rec, true);
+
+        b.free_n(&p_uv);
+        b.free(tmp);
+        b.free_n(&lzt);
+        b.free_n(&lzr);
+    };
+
+    let prep_udw_shared = |b: &mut B, u_ext: &[QubitId], dw_ext: &[QubitId], inv: bool| {
+        let lzr = b.alloc_n(5);
+        let lzt = b.alloc_n(5);
+        let tmp = b.alloc();
+        let p_uv = b.alloc_n(extra_pool(b, q_cap, 0, w + guard + 8));
+
+        b.begin();
+        clz_probe_pool(b, r_top, &lzr, lzr_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+        if st > 1 {
+            clz_probe_pool(b, tj_top, &lzt, lzt_max, Some(step0_ok), tmp, &p_uv, &dirty_pl);
+            barrel_rot(b, tj_top, &lzt, false);
+        }
+        let lt_rec = b.end();
+
+        b.begin();
+        barrel_rot(b, r_top, &lzr, false);
+        let rot_r = b.end();
+
+        b.begin();
+        barrel_rot(b, d_top, &lzr, false);
+        let rot_d = b.end();
+
+        let s_d = (sr + st).saturating_sub(w + guard);
+        b.begin();
+        if s_d > 0 && !use_signed {
+            for bit in 0..5 {
+                if ((bias >> bit) & 1) == 1 { b.x(u_ext[bit]); }
+            }
+        }
+        if use_signed {
+            top_prod_acc_signed_zero_out(b, u_ext, r_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        } else {
+            top_prod_acc(b, u_ext, r_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        }
+        let u_tp = b.end();
+
+        b.begin();
+        if s_d > 0 && !use_signed {
+            for bit in 0..5 {
+                if ((bias >> bit) & 1) == 1 { b.x(dw_ext[bit]); }
+            }
+        }
+        if use_signed {
+            top_prod_acc_signed_zero_out(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        } else {
+            top_prod_acc(b, dw_ext, d_top, tj_top, s_d, false, c0, h, &p_uv, &dirty_pl);
+        }
+        let dw_tp = b.end();
+
+        b.play(&lt_rec, false);
+        b.play(&rot_r, false);
+        b.play(&u_tp, inv);
+        b.play(&rot_r, true);
+        b.play(&rot_d, false);
+        b.play(&dw_tp, inv);
+        b.play(&rot_d, true);
+        b.play(&lt_rec, true);
+
+        b.free_n(&p_uv);
+        b.free(tmp);
+        b.free_n(&lzt);
+        b.free_n(&lzr);
+    };
+
+    // Exact adaptive mode selection: Fused Single-Pass S1.1 (B >= 3, deletes all of Pass 2!) + Direct-p_buf v_prep
+    // + Local `q_hist` tape (Tier 1) lending future `q_hist[s+1..] + e_hist[s+1..] + ok[s+1..]` as free clean pad/pool!
+    let e_fib: usize = (0..m_lim).map(|s| fib_e_bits(b_step, s)).sum();
+    let mut pf_min_qh = 1usize;
+    let mut pf_min_qt = 1usize;
+    for s in 0..m_lim {
+        let qs_w = fib_e_bits(b_step, s);
+        let future_e: usize = (s + 1..m_lim).map(|k| fib_e_bits(b_step, k)).sum();
+        let fut_ok = m_lim - 1 - s;
+        pf_min_qh = pf_min_qh.max((qs_w + 1).saturating_sub(2 * future_e + fut_ok));
+        pf_min_qt = pf_min_qt.max((qs_w + 1).saturating_sub((b_step - qs_w) + future_e + fut_ok));
+    }
+    let borrow_q_p2 = b_step >= 5
+        && m_lim >= 3
+        && fib_e_bits(b_step, m_lim - 1) == 1
+        && (0..m_lim - 1).all(|s| {
+            let qs_w = fib_e_bits(b_step, s);
+            let fut = (s + 1..m_lim).map(|k| fib_e_bits(b_step, k)).sum::<usize>() + (m_lim - 1 - s);
+            fut >= qs_w + if s == 1 { 1 } else { 0 }
+        });
+    let y_ovf_n = if y_ovf_ext.is_none() { b_step } else { 0 };
+    let fused_qh_body = ((w + guard) + 7 * b_step + y_ovf_n + m_lim + 2 * e_fib + 5 + pf_min_qh)
+        .max((w + guard) + 2 * b_step + 11);
+    let p1_body = 4 * b_step + y_ovf_n + m_lim + 6;
+    let p2_body = 2 * b_step + if b_step == 2 && m_lim == 3 {
+        (w + guard) + 12
+    } else if b_step == 3 && m_lim == 4 {
+        (w + guard) + 15
+    } else if b_step == 4 && m_lim == 6 {
+        (w + guard) + 20
+    } else if borrow_q_p2 {
+        (w + guard) + 4 * b_step + m_lim + e_fib + 1
+    } else {
+        (w + guard) + 5 * b_step + m_lim + e_fib + 1 + pf_min_qt
+    };
+    let twopass_peak = 11usize.max(p1_body).max(p2_body);
+
+    let live0 = b.live as usize;
+    let direct_uv = (w + lzt_max + guard) + (w + guard);
+    let sep_uv = w + (w + guard);
+    let sep_v_ok = (live0 + w + (w + lzt_max + guard) + 11) <= q_cap;
+    // Priority: (1) fused+direct_v+q_hist; (2) twopass+direct_v for B<=5 (decoded B=2/3/4 or zero-q_tmp B=5 beats fused+sep_v!);
+    // (3) fused+sep_v+q_hist for B>=5 when direct_v no longer fits; (4) twopass+sep_v!
+    let (use_fused, use_direct_v, use_q_hist) = if b_step >= 3 && (live0 + direct_uv + fused_qh_body) <= q_cap {
+        (true, true, true)
+    } else if b_step <= 5 && (live0 + direct_uv + twopass_peak) <= q_cap {
+        (false, true, false)
+    } else if b_step >= 5 && sep_v_ok && (live0 + sep_uv + fused_qh_body) <= q_cap {
+        (true, false, true)
+    } else if (live0 + direct_uv + twopass_peak) <= q_cap {
+        (false, true, false)
+    } else {
+        (false, false, false)
+    };
+
+    if use_fused {
+        let a_pl_col = b.alloc_n(b_step);
+        let b_pl_col = b.alloc_n(b_step);
+        let (v_storage, u_ext, dw_ext) = if use_direct_v {
+            let p_buf = b.alloc_n(w + lzt_max + guard);
+            let u_ext = b.alloc_n(w + guard);
+            let dw_ext = b.alloc_n(w + guard);
+            prep_all(b, &p_buf, &u_ext, Some(&dw_ext), false);
+            (p_buf, u_ext, dw_ext)
+        } else {
+            let v_reg = b.alloc_n(w);
+            do_v(b, &v_reg);
+            let u_ext = b.alloc_n(w + guard);
+            let dw_ext = b.alloc_n(w + guard);
+            prep_udw_shared(b, &u_ext, &dw_ext, false);
+            (v_reg, u_ext, dw_ext)
+        };
+        let v_reg: &[QubitId] = if use_direct_v {
+            &v_storage[guard + lzt_max..guard + lzt_max + w]
+        } else {
+            &v_storage
+        };
+        let u_reg = &u_ext[guard..];
+        let dw_reg = &dw_ext[guard..];
+
+        let b_p = b.alloc_n(b_step);
+        let d_p = b.alloc_n(b_step);
+        let a_pl = b.alloc_n(b_step);
+        let b_pl = b.alloc_n(b_step);
+        let m_par_p = b.alloc();
+        let ok = b.alloc_n(m_lim);
+        let q_hist: Vec<Vec<QubitId>> = if use_q_hist {
+            (0..m_lim).map(|s| b.alloc_n(fib_e_bits(b_step, s))).collect()
+        } else {
+            vec![]
+        };
+        let q_tmp = if use_q_hist { vec![] } else { b.alloc_n(b_step) };
+        let e_hist: Vec<Vec<QubitId>> = (0..m_lim).map(|s| b.alloc_n(fib_e_bits(b_step, s))).collect();
+        let v_nz = b.alloc();
+        let g_run = b.alloc();
+        let g_undo = b.alloc();
+        let tmp = b.alloc();
+        let u_ge_v = g_undo;
+
+        let y_ovf_p1 = if y_ovf_ext.is_none() { b.alloc_n(b_step) } else { vec![] };
+        let y_ovf_ref: &[QubitId] = y_ovf_ext.unwrap_or(&y_ovf_p1);
+        let mut y_p1 = Vec::with_capacity(ti);
+        y_p1.extend_from_slice(y_base);
+        y_p1.extend_from_slice(y_ovf_ref);
+        let ck_w = 28usize;
+        let ck_sh = ti.saturating_sub(ck_w);
+        let ti_hi_bits = ti - ck_sh;
+        let th_prev = &y_p1[ck_sh..ti];
+        let th_cur = &q_reg[ck_sh..ti];
+        let th_ovf = b.alloc_n(b_step);
+        let mut th_ext = Vec::with_capacity(ti_hi_bits + b_step);
+        th_ext.extend_from_slice(th_prev);
+        th_ext.extend_from_slice(&th_ovf);
+
+        let pf_min = if use_q_hist { pf_min_qh } else { pf_min_qt };
+        let emit_cp = c_p_col.is_some() && use_q_hist && (b.live as usize + 2 * b_step + pf_min) <= q_cap;
+        let a_p = if emit_cp { b.alloc_n(b_step) } else { vec![] };
+        let c_p = if emit_cp { b.alloc_n(b_step) } else { vec![] };
+        let pf_extra = b.alloc_n(extra_pool(b, q_cap, 0, 256).max(pf_min));
+        let mut pf_pool = pool.to_vec();
+        pf_pool.extend_from_slice(&pf_extra);
+
+        // Keep S1.1 pools strictly disjoint from output cols so rare T4 w-rounding errors never hit Hmr(and_u) as cl=0 phase-only!
+        let run_fused = |b: &mut B, base_pool: &[QubitId]| {
+            b.cx(step0_ok, d_p[0]);
+            if emit_cp { b.cx(step0_ok, a_p[0]); }
+
+            for s in 0..m_lim {
+                let qs_w = fib_e_bits(b_step, s);
+                let q_sl: &[QubitId] = if use_q_hist { &q_hist[s] } else { &q_tmp[..qs_w] };
+                let mut free_pad: Vec<QubitId> = Vec::with_capacity(2 * e_fib + m_lim);
+                if use_q_hist {
+                    for qh in &q_hist[s + 1..] { free_pad.extend_from_slice(qh); }
+                } else {
+                    free_pad.extend_from_slice(&q_tmp[qs_w..]);
+                }
+                for future_e in &e_hist[s + 1..] {
+                    free_pad.extend_from_slice(future_e);
+                }
+                free_pad.extend_from_slice(&ok[s + 1..]);
+
+                // Before `dw // v`, `e_hist[s]` is ALSO |0>!
+                let mut u_pad: Vec<QubitId> = Vec::with_capacity(free_pad.len() + e_hist[s].len());
+                u_pad.extend_from_slice(&free_pad);
+                u_pad.extend_from_slice(&e_hist[s]);
+                let mut u_pool = Vec::with_capacity(base_pool.len() + u_pad.len());
+                u_pool.extend_from_slice(base_pool);
+                u_pool.extend_from_slice(&u_pad);
+
+                let mut s_pool = Vec::with_capacity(base_pool.len() + free_pad.len());
+                s_pool.extend_from_slice(base_pool);
+                s_pool.extend_from_slice(&free_pad);
+
+                let prev_ok = if s == 0 { step0_ok } else { ok[s - 1] };
+                nz_probe_pool(b, v_reg, v_nz, None, &u_pool, p_reg);
+                b.and_c(prev_ok, v_nz, g_run);
+
+                // Final-step qs_w == 1 shortcut: check [v <= u < 2v] & [th_prev + th_cur < 2^ti] without div_rem_nr or cswap(u,v)/cswap(th)!
+                if s + 1 == m_lim && qs_w == 1 {
+                    ge_probe_pool(b, u_reg, v_reg, q_sl[0], Some(g_run), c0, &u_pool, p_reg);
+                    b.x(v_reg[w - 1]);
+                    b.and_c(q_sl[0], v_reg[w - 1], tmp);
+                    b.x(v_reg[w - 1]);
+                    ge_probe_pool(b, &u_reg[1..], &v_reg[..w - 1], u_ge_v, Some(tmp), c0, &u_pool, p_reg);
+                    add_uncontrolled_tail(b, false, &th_ext[..ti_hi_bits], th_cur, &th_ext[ti_hi_bits..], c0, h, &u_pool, p_reg);
+                    let mut ctrls = Vec::with_capacity(2 + th_ovf.len());
+                    ctrls.push(q_sl[0]);
+                    b.x(u_ge_v); ctrls.push(u_ge_v);
+                    for &q in &th_ovf { b.x(q); ctrls.push(q); }
+                    mcx_pool(b, &ctrls, ok[s], &u_pool, p_reg);
+                    for &q in &th_ovf { b.x(q); }
+                    b.x(u_ge_v);
+                    ge_probe_pool(b, &u_reg[1..], &v_reg[..w - 1], u_ge_v, Some(tmp), c0, &u_pool, p_reg);
+                    b.x(v_reg[w - 1]);
+                    b.and_u(q_sl[0], v_reg[w - 1], tmp);
+                    b.x(v_reg[w - 1]);
+                    b.and_u(prev_ok, v_nz, g_run);
+                    nz_probe_pool(b, v_reg, v_nz, None, &u_pool, p_reg);
+
+                    ge_probe_pool(b, dw_reg, v_reg, e_hist[s][0], Some(ok[s]), c0, &s_pool, p_reg);
+                    cadd_fast(b, ok[s], &b_pl, &a_pl, b_step, c0, h, &s_pool, p_reg);
+                    add_const_1_pool(b, &b_pl, Some(e_hist[s][0]), false, &s_pool, p_reg);
+                    cadd_fast(b, ok[s], &b_p, &d_p, b_step, c0, h, &s_pool, p_reg);
+                    if emit_cp {
+                        cadd_fast(b, ok[s], &a_p, &c_p, b_step, c0, h, &s_pool, p_reg);
+                    }
+                    cswap_regs(b, ok[s], &b_p, &d_p);
+                    if emit_cp { cswap_regs(b, ok[s], &a_p, &c_p); }
+                    cswap_regs(b, ok[s], &a_pl, &b_pl);
+                    b.cx(ok[s], m_par_p);
+                    continue;
+                }
+
+                div_rem_nr_with_pad(b, u_reg, v_reg, q_sl, Some(g_run), c0, h, base_pool, p_reg, &u_pad);
+                add_prod_signed(b, &th_ext, th_cur, q_sl, false, c0, h, &u_pool, p_reg);
+
+                ge_probe_pool(b, u_reg, v_reg, u_ge_v, None, c0, &u_pool, p_reg);
+                nz_probe_pool(b, q_sl, tmp, None, &u_pool, p_reg);
+                let mut ctrls = Vec::with_capacity(3 + th_ovf.len());
+                ctrls.push(g_run);
+                b.x(u_ge_v); ctrls.push(u_ge_v);
+                ctrls.push(tmp);
+                for &q in &th_ovf { b.x(q); ctrls.push(q); }
+                mcx_pool(b, &ctrls, ok[s], &u_pool, p_reg);
+                for &q in &th_ovf { b.x(q); }
+                b.x(u_ge_v);
+                nz_probe_pool(b, q_sl, tmp, None, &u_pool, p_reg);
+                ge_probe_pool(b, u_reg, v_reg, u_ge_v, None, c0, &u_pool, p_reg);
+
+                // Zero-Undo Theorem (V8-T3): when use_q_hist == true, leave (u_reg, th_ext, q_hist[s*]) untouched on rejected step s*!
+                if !use_q_hist {
+                    b.x(ok[s]);
+                    b.and_c(g_run, ok[s], g_undo);
+                    b.x(ok[s]);
+                    if qs_w >= 3 && u_pool.len() >= qs_w + 3 {
+                        let gq = &u_pool[..qs_w];
+                        let p_sub = &u_pool[qs_w..];
+                        for i in 0..qs_w { b.and_c(g_undo, q_sl[i], gq[i]); }
+                        add_prod_signed(b, &th_ext, th_cur, gq, true, c0, h, p_sub, p_reg);
+                        for i in (0..qs_w).rev() { b.and_u(g_undo, q_sl[i], gq[i]); }
+                    } else {
+                        for (k, &qk) in q_sl.iter().enumerate() {
+                            if k < th_ext.len() {
+                                let nm = th_cur.len().min(th_ext.len() - k);
+                                b.and_c(g_undo, qk, tmp);
+                                csub_fast(b, tmp, &th_ext[k..], &th_cur[..nm], th_ext.len(), c0, h, &u_pool, p_reg);
+                                b.and_u(g_undo, qk, tmp);
+                            }
+                        }
+                    }
+                    div_rem_nr_inv_with_pad(b, u_reg, v_reg, q_sl, Some(g_undo), c0, h, base_pool, p_reg, &u_pad);
+                    b.x(ok[s]);
+                    b.and_u(g_run, ok[s], g_undo);
+                    b.x(ok[s]);
+                }
+
+                b.and_u(prev_ok, v_nz, g_run);
+                nz_probe_pool(b, v_reg, v_nz, None, &u_pool, p_reg);
+
+                // Payload step gated directly on ok[s] (ZERO Pass 2, ZERO rejected payload steps!)
+                if s + 1 == m_lim && e_hist[s].len() == 1 {
+                    ge_probe_pool(b, dw_reg, v_reg, e_hist[s][0], Some(ok[s]), c0, &s_pool, p_reg);
+                } else {
+                    div_rem_nr_with_pad(b, dw_reg, v_reg, &e_hist[s], Some(ok[s]), c0, h, base_pool, p_reg, &free_pad);
+                }
+                let eh = &e_hist[s];
+                if use_q_hist {
+                    if s == 0 {
+                        for i in 0..eh.len() { b.cx(eh[i], b_pl[i]); }
+                        for i in 0..q_sl.len().min(b_step) { b.ccx(ok[0], q_sl[i], b_p[i]); }
+                    } else if s_pool.len() >= qs_w + 1 {
+                        let q_ok = &s_pool[..qs_w];
+                        let p_r = &s_pool[qs_w..];
+                        for i in 0..qs_w { b.and_c(ok[s], q_sl[i], q_ok[i]); }
+                        add_prod_signed(b, &b_pl, &a_pl, q_ok, false, c0, h, p_r, p_reg);
+                        add_prod_signed(b, &b_p, &d_p, q_ok, false, c0, h, p_r, p_reg);
+                        if emit_cp {
+                            if s == 1 {
+                                for i in 0..qs_w.min(b_step) { b.cx(q_ok[i], a_p[i]); }
+                            } else {
+                                add_prod_signed(b, &a_p, &c_p, q_ok, false, c0, h, p_r, p_reg);
+                            }
+                        }
+                        for i in (0..qs_w).rev() { b.and_u(ok[s], q_sl[i], q_ok[i]); }
+                        add_uncontrolled_tail(b, false, &b_pl[..eh.len()], eh, &b_pl[eh.len()..], c0, h, &s_pool, p_reg);
+                    } else {
+                        for (k, &qk) in q_sl.iter().enumerate() {
+                            b.and_c(ok[s], qk, tmp);
+                            if k < b_step {
+                                cadd_fast(b, tmp, &b_pl[k..], &a_pl[..(b_step - k)], b_step - k, c0, h, &s_pool, p_reg);
+                                cadd_fast(b, tmp, &b_p[k..], &d_p[..(b_step - k)], b_step - k, c0, h, &s_pool, p_reg);
+                                if emit_cp {
+                                    if s == 1 {
+                                        b.cx(tmp, a_p[k]);
+                                    } else {
+                                        cadd_fast(b, tmp, &a_p[k..], &c_p[..(b_step - k)], b_step - k, c0, h, &s_pool, p_reg);
+                                    }
+                                }
+                            }
+                            b.and_u(ok[s], qk, tmp);
+                        }
+                        add_uncontrolled_tail(b, false, &b_pl[..eh.len()], eh, &b_pl[eh.len()..], c0, h, &s_pool, p_reg);
+                    }
+                } else {
+                    if s == 0 {
+                        for i in 0..eh.len() { b.cx(eh[i], b_pl[i]); }
+                    } else {
+                        add_prod_signed(b, &b_pl, &a_pl, q_sl, false, c0, h, &s_pool, p_reg);
+                        add_uncontrolled_tail(b, false, &b_pl[..eh.len()], eh, &b_pl[eh.len()..], c0, h, &s_pool, p_reg);
+                    }
+                    if s == 0 {
+                        cswap_regs(b, ok[0], &b_p, q_sl);
+                    } else if s == 1 {
+                        let mut d_ctrls = Vec::with_capacity(b_step);
+                        d_ctrls.push(ok[1]);
+                        for &q in &d_p[1..] { b.x(q); d_ctrls.push(q); }
+                        mcx_pool(b, &d_ctrls, tmp, &s_pool, p_reg);
+                        for &q in &d_p[1..] { b.x(q); }
+                        b.cx(tmp, b_p[0]);
+                        div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[1]), c0, h, base_pool, p_reg, &free_pad);
+                        add_const_1_pool(b, &b_p, Some(tmp), false, &s_pool, p_reg);
+                        let mut d_ctrls2 = Vec::with_capacity(b_step);
+                        d_ctrls2.push(ok[1]);
+                        for &q in &d_p[1..] { b.x(q); d_ctrls2.push(q); }
+                        mcx_pool(b, &d_ctrls2, tmp, &s_pool, p_reg);
+                        for &q in &d_p[1..] { b.x(q); }
+                    } else {
+                        div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[s]), c0, h, base_pool, p_reg, &free_pad);
+                    }
+                }
+
+                cswap_regs(b, ok[s], u_reg, v_reg);
+                cswap_regs(b, ok[s], th_prev, th_cur);
+                cswap_regs(b, ok[s], &b_p, &d_p);
+                if emit_cp { cswap_regs(b, ok[s], &a_p, &c_p); }
+                cswap_regs(b, ok[s], &a_pl, &b_pl);
+                b.cx(ok[s], m_par_p);
+            }
+        };
+
+        b.begin();
+        run_fused(b, &pf_pool);
+        let part_fused = b.end();
+        b.play(&part_fused, false);
+        for i in 0..b_step {
+            b.cx(b_p[i], a_col[i]);
+            b.cx(d_p[i], c_col[i]);
+            b.cx(a_pl[i], a_pl_col[i]);
+            b.cx(b_pl[i], b_pl_col[i]);
+        }
+        if emit_cp {
+            let cp_dst = c_p_col.unwrap();
+            for i in 0..b_step { b.cx(c_p[i], cp_dst[i]); }
+        }
+        b.cx(m_par_p, m_par_col);
+        b.cx(step0_ok, m_par_col);
+        b.play(&part_fused, true);
+
+        b.free_n(&pf_extra);
+        b.free_n(&c_p);
+        b.free_n(&a_p);
+        b.free_n(&th_ovf);
+        b.free_n(&y_ovf_p1);
+        b.free(tmp);
+        b.free(g_undo);
+        b.free(g_run);
+        b.free(v_nz);
+        for eh in e_hist.iter().rev() { b.free_n(eh); }
+        b.free_n(&q_tmp);
+        for qh in q_hist.iter().rev() { b.free_n(qh); }
+        b.free_n(&ok);
+        b.free(m_par_p);
+        b.free_n(&b_pl);
+        b.free_n(&a_pl);
+        b.free_n(&d_p);
+        b.free_n(&b_p);
+
+        if use_direct_v {
+            prep_all(b, &v_storage, &u_ext, Some(&dw_ext), true);
+            b.free_n(&dw_ext);
+            b.free_n(&u_ext);
+            b.free_n(&v_storage);
+        } else {
+            prep_udw_shared(b, &u_ext, &dw_ext, true);
+            b.free_n(&dw_ext);
+            b.free_n(&u_ext);
+            do_v(b, &v_storage);
+            b.free_n(&v_storage);
+        }
+        return (a_pl_col, b_pl_col, emit_cp);
+    }
+
+    // Two-pass path (B == 2 decoded Pass 2 OR tight Q): still uses direct_v + shared prep when slack permits!
+    let (v_storage, u_ext) = if use_direct_v {
+        let p_buf = b.alloc_n(w + lzt_max + guard);
+        let u_ext = b.alloc_n(w + guard);
+        prep_all(b, &p_buf, &u_ext, None, false);
+        (p_buf, u_ext)
+    } else {
+        let v_reg = b.alloc_n(w);
+        do_v(b, &v_reg);
+        let u_ext = b.alloc_n(w + guard);
+        u_prep(b, &u_ext, false);
+        (v_reg, u_ext)
+    };
+    let v_reg: &[QubitId] = if use_direct_v {
+        &v_storage[guard + lzt_max..guard + lzt_max + w]
+    } else {
+        &v_storage
+    };
+    let u_reg = &u_ext[guard..];
+
+    // === PASS 1: Compute (a_col, c_col, m_par_col) with running (th_prev, th_cur) — ZERO dw/e_hist/a_pl/b_pl! ===
+    // Uses local q_hist + Zero-Undo Theorem (V8-T3) whenever it fits under cap (ALWAYS true for B=2,3,4 since p1_qh < p2_body)!
+    {
+        let p1_use_qh = (b.live as usize + 3 * b_step + y_ovf_n + m_lim + e_fib + 7) <= q_cap;
+        let b_p = b.alloc_n(b_step);
+        let d_p = b.alloc_n(b_step);
+        let m_par_p = b.alloc();
+        let ok = b.alloc_n(m_lim);
+        let q_hist_p1: Vec<Vec<QubitId>> = if p1_use_qh {
+            (0..m_lim).map(|s| b.alloc_n(fib_e_bits(b_step, s))).collect()
+        } else {
+            vec![]
+        };
+        let q_tmp = if p1_use_qh { vec![] } else { b.alloc_n(b_step) };
+        let v_nz = b.alloc();
+        let g_run = b.alloc();
+        let g_undo = b.alloc();
+        let tmp = b.alloc();
+        let u_ge_v = g_undo;
+
+        // Zero-allocation in-place top-slice (th_prev, th_cur) directly on (y_base + y_ovf_p1, q_reg) (-50 Q!)
+        // y_ovf_p1 is freed BEFORE Pass 2 -> saves -b_step Q at Pass 2 peak!
+        let y_ovf_p1 = if y_ovf_ext.is_none() { b.alloc_n(b_step) } else { vec![] };
+        let y_ovf_ref: &[QubitId] = y_ovf_ext.unwrap_or(&y_ovf_p1);
+        let mut y_p1 = Vec::with_capacity(ti);
+        y_p1.extend_from_slice(y_base);
+        y_p1.extend_from_slice(y_ovf_ref);
+        let ck_w = 28usize;
+        let ck_sh = ti.saturating_sub(ck_w);
+        let ti_hi_bits = ti - ck_sh;
+        let th_prev = &y_p1[ck_sh..ti];
+        let th_cur = &q_reg[ck_sh..ti];
+        let th_ovf = b.alloc_n(b_step);
+        let mut th_ext = Vec::with_capacity(ti_hi_bits + b_step);
+        th_ext.extend_from_slice(th_prev);
+        th_ext.extend_from_slice(&th_ovf);
+
+        let p1_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+        let mut p1_pool = pool.to_vec();
+        p1_pool.extend_from_slice(&p1_extra);
+
+        let run_p1 = |b: &mut B, base_p1_pool: &[QubitId]| {
+            b.cx(step0_ok, d_p[0]);
+
+            for s in 0..m_lim {
+                let qs_w = fib_e_bits(b_step, s);
+                let q_sl: &[QubitId] = if p1_use_qh { &q_hist_p1[s] } else { &q_tmp[..qs_w] };
+                let mut free_pad: Vec<QubitId> = Vec::with_capacity(e_fib + m_lim);
+                if p1_use_qh {
+                    for qh in &q_hist_p1[s + 1..] { free_pad.extend_from_slice(qh); }
+                } else {
+                    free_pad.extend_from_slice(&q_tmp[qs_w..]);
+                }
+                free_pad.extend_from_slice(&ok[s + 1..]);
+                let mut s_pool = Vec::with_capacity(base_p1_pool.len() + free_pad.len());
+                s_pool.extend_from_slice(base_p1_pool);
+                s_pool.extend_from_slice(&free_pad);
+                let pool = &s_pool;
+                let use_nr_s = pool.len() >= qs_w + 1;
+                let prev_ok = if s == 0 { step0_ok } else { ok[s - 1] };
+                nz_probe_pool(b, &v_reg, v_nz, None, pool, p_reg);
+                b.and_c(prev_ok, v_nz, g_run);
+
+                if s + 1 == m_lim && qs_w == 1 {
+                    ge_probe_pool(b, &u_reg, &v_reg, q_sl[0], Some(g_run), c0, pool, p_reg);
+                    b.x(v_reg[w - 1]);
+                    b.and_c(q_sl[0], v_reg[w - 1], tmp);
+                    b.x(v_reg[w - 1]);
+                    ge_probe_pool(b, &u_reg[1..], &v_reg[..w - 1], u_ge_v, Some(tmp), c0, pool, p_reg);
+                    add_uncontrolled_tail(b, false, &th_ext[..ti_hi_bits], th_cur, &th_ext[ti_hi_bits..], c0, h, pool, p_reg);
+                    let mut ctrls = Vec::with_capacity(2 + th_ovf.len());
+                    ctrls.push(q_sl[0]);
+                    b.x(u_ge_v); ctrls.push(u_ge_v);
+                    for &q in &th_ovf { b.x(q); ctrls.push(q); }
+                    mcx_pool(b, &ctrls, ok[s], pool, p_reg);
+                    for &q in &th_ovf { b.x(q); }
+                    b.x(u_ge_v);
+                    ge_probe_pool(b, &u_reg[1..], &v_reg[..w - 1], u_ge_v, Some(tmp), c0, pool, p_reg);
+                    b.x(v_reg[w - 1]);
+                    b.and_u(q_sl[0], v_reg[w - 1], tmp);
+                    b.x(v_reg[w - 1]);
+                    b.and_u(prev_ok, v_nz, g_run);
+                    nz_probe_pool(b, &v_reg, v_nz, None, pool, p_reg);
+
+                    cadd_fast(b, ok[s], &b_p, &d_p, b_step, c0, h, pool, p_reg);
+                    cswap_regs(b, ok[s], &b_p, &d_p);
+                    b.cx(ok[s], m_par_p);
+                    continue;
+                }
+
+                if use_nr_s {
+                    div_rem_nr_with_pad(b, &u_reg, &v_reg, q_sl, Some(g_run), c0, h, base_p1_pool, p_reg, &free_pad);
+                } else {
+                    div_rem_fixed(b, &u_reg, &v_reg, q_sl, Some(g_run), c0, h, pool, p_reg);
+                }
+                add_prod_signed(b, &th_ext, th_cur, q_sl, false, c0, h, pool, p_reg);
+
+                ge_probe_pool(b, &u_reg, &v_reg, u_ge_v, None, c0, pool, p_reg);
+                nz_probe_pool(b, q_sl, tmp, None, pool, p_reg);
+                let mut ctrls = Vec::with_capacity(3 + th_ovf.len());
+                ctrls.push(g_run);
+                b.x(u_ge_v); ctrls.push(u_ge_v);
+                ctrls.push(tmp);
+                for &q in &th_ovf { b.x(q); ctrls.push(q); }
+                mcx_pool(b, &ctrls, ok[s], pool, p_reg);
+                for &q in &th_ovf { b.x(q); }
+                b.x(u_ge_v);
+                nz_probe_pool(b, q_sl, tmp, None, pool, p_reg);
+                ge_probe_pool(b, &u_reg, &v_reg, u_ge_v, None, c0, pool, p_reg);
+
+                if !p1_use_qh {
+                    b.x(ok[s]);
+                    b.and_c(g_run, ok[s], g_undo);
+                    b.x(ok[s]);
+                    if qs_w >= 3 && pool.len() >= qs_w + 3 {
+                        let gq = &pool[..qs_w];
+                        let p_sub = &pool[qs_w..];
+                        for i in 0..qs_w { b.and_c(g_undo, q_sl[i], gq[i]); }
+                        add_prod_signed(b, &th_ext, th_cur, gq, true, c0, h, p_sub, p_reg);
+                        for i in (0..qs_w).rev() { b.and_u(g_undo, q_sl[i], gq[i]); }
+                    } else {
+                        for (k, &qk) in q_sl.iter().enumerate() {
+                            if k < th_ext.len() {
+                                let nm = th_cur.len().min(th_ext.len() - k);
+                                b.and_c(g_undo, qk, tmp);
+                                csub_fast(b, tmp, &th_ext[k..], &th_cur[..nm], th_ext.len(), c0, h, pool, p_reg);
+                                b.and_u(g_undo, qk, tmp);
+                            }
+                        }
+                    }
+                    if use_nr_s {
+                        div_rem_nr_inv_with_pad(b, &u_reg, &v_reg, q_sl, Some(g_undo), c0, h, base_p1_pool, p_reg, &free_pad);
+                    } else {
+                        div_rem_inv(b, &u_reg, &v_reg, q_sl, Some(g_undo), c0, h, pool, p_reg);
+                    }
+                    b.x(ok[s]);
+                    b.and_u(g_run, ok[s], g_undo);
+                    b.x(ok[s]);
+                }
+
+                b.and_u(prev_ok, v_nz, g_run);
+                nz_probe_pool(b, &v_reg, v_nz, None, pool, p_reg);
+
+                if p1_use_qh {
+                    if s == 0 {
+                        for i in 0..q_sl.len().min(b_step) { b.ccx(ok[0], q_sl[i], b_p[i]); }
+                    } else if pool.len() >= qs_w + 1 {
+                        let q_ok = &pool[..qs_w];
+                        let p_r = &pool[qs_w..];
+                        for i in 0..qs_w { b.and_c(ok[s], q_sl[i], q_ok[i]); }
+                        add_prod_signed(b, &b_p, &d_p, q_ok, false, c0, h, p_r, p_reg);
+                        for i in (0..qs_w).rev() { b.and_u(ok[s], q_sl[i], q_ok[i]); }
+                    } else {
+                        for (k, &qk) in q_sl.iter().enumerate() {
+                            b.and_c(ok[s], qk, tmp);
+                            if k < b_step {
+                                cadd_fast(b, tmp, &b_p[k..], &d_p[..(b_step - k)], b_step - k, c0, h, pool, p_reg);
+                            }
+                            b.and_u(ok[s], qk, tmp);
+                        }
+                    }
+                } else if s == 0 {
+                    cswap_regs(b, ok[0], &b_p, q_sl);
+                } else if s == 1 {
+                    let mut d_ctrls = Vec::with_capacity(b_step);
+                    d_ctrls.push(ok[1]);
+                    for &q in &d_p[1..] { b.x(q); d_ctrls.push(q); }
+                    mcx_pool(b, &d_ctrls, tmp, pool, p_reg);
+                    for &q in &d_p[1..] { b.x(q); }
+                    b.cx(tmp, b_p[0]);
+                    if use_nr_s {
+                        div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[1]), c0, h, base_p1_pool, p_reg, &free_pad);
+                    } else {
+                        div_rem_inv(b, &b_p, &d_p, q_sl, Some(ok[1]), c0, h, pool, p_reg);
+                    }
+                    add_const_1_pool(b, &b_p, Some(tmp), false, pool, p_reg);
+                    let mut d_ctrls2 = Vec::with_capacity(b_step);
+                    d_ctrls2.push(ok[1]);
+                    for &q in &d_p[1..] { b.x(q); d_ctrls2.push(q); }
+                    mcx_pool(b, &d_ctrls2, tmp, pool, p_reg);
+                    for &q in &d_p[1..] { b.x(q); }
+                } else {
+                    if use_nr_s {
+                        div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[s]), c0, h, base_p1_pool, p_reg, &free_pad);
+                    } else {
+                        div_rem_inv(b, &b_p, &d_p, q_sl, Some(ok[s]), c0, h, pool, p_reg);
+                    }
+                }
+
+                cswap_regs(b, ok[s], &u_reg, &v_reg);
+                cswap_regs(b, ok[s], th_prev, th_cur);
+                cswap_regs(b, ok[s], &b_p, &d_p);
+                b.cx(ok[s], m_par_p);
+            }
+        };
+
+        b.begin();
+        run_p1(b, &p1_pool);
+        let part1 = b.end();
+        b.play(&part1, false);
+        for i in 0..b_step {
+            b.cx(b_p[i], a_col[i]);
+            b.cx(d_p[i], c_col[i]);
+        }
+        b.cx(m_par_p, m_par_col);
+        b.cx(step0_ok, m_par_col);
+        b.play(&part1, true);
+
+        b.free_n(&p1_extra);
+        b.free_n(&th_ovf);
+        b.free_n(&y_ovf_p1);
+        b.free(tmp);
+        b.free(g_undo);
+        b.free(g_run);
+        b.free(v_nz);
+        b.free_n(&q_tmp);
+        for qh in q_hist_p1.iter().rev() { b.free_n(qh); }
+        b.free_n(&ok);
+        b.free(m_par_p);
+        b.free_n(&d_p);
+        b.free_n(&b_p);
+    }
+
+    // === PASS 2: Compute (a_pl_col, b_pl_col) guided by (a_col, c_col) — ZERO th/g_undo/u_ge_v, direct dw_ext! ===
+    let a_pl_col = b.alloc_n(b_step);
+    let b_pl_col = b.alloc_n(b_step);
+    if b_step == 2 && m_lim == 3 {
+        // Exact 7-case decoded B=2 Pass 2: ZERO u//v division, ZERO b_p/d_p/q_tmp/a_pl/b_pl -> -10 Q & ~15k T/col!
+        let dw_ext = b.alloc_n(w + guard);
+        dw_prep(b, &dw_ext, false);
+        let dw_reg = &dw_ext[guard..];
+
+        let ok0 = b.alloc();
+        let ok1 = b.alloc();
+        let ok2 = b.alloc();
+        let q0_2 = b.alloc();
+        let e0 = b.alloc_n(2);
+        let e1 = b.alloc_n(2);
+        let e2 = b.alloc();
+        let p2_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(3));
+        let mut p2_pool = pool.to_vec();
+        p2_pool.extend_from_slice(&p2_extra);
+        let pool = &p2_pool;
+
+        let run_p2 = |b: &mut B, lp: &[QubitId]| {
+            // ok0 = [a_col != 0] = !( !a0 & !a1 )
+            b.x(a_col[0]); b.x(a_col[1]);
+            b.and_c(a_col[0], a_col[1], ok0);
+            b.x(ok0);
+            b.x(a_col[0]); b.x(a_col[1]);
+            // ok1 = a1 ^ (a0 & m_par_col), ok2 = a1 & !m_par_col, q0_2 = a1 & m_par_col
+            b.and_c(a_col[0], m_par_col, ok1);
+            b.cx(a_col[1], ok1);
+            b.x(m_par_col);
+            b.and_c(a_col[1], m_par_col, ok2);
+            b.x(m_par_col);
+            b.and_c(a_col[1], m_par_col, q0_2);
+
+            // Step 0: e0 = dw // v (gated ok0; e1 + e2 are |0> so pool gets +3 clean wires!)
+            let mut p2_e0 = lp.to_vec();
+            p2_e0.extend_from_slice(&e1);
+            p2_e0.push(e2);
+            div_rem_nr(b, dw_reg, &v_reg, &e0, Some(ok0), c0, h, &p2_e0, p_reg);
+
+            // Compute v1 = u - q0 * v in u_reg (q0 = 1 if ok1 ^ q0_2, q0 = 2 if q0_2)
+            b.cx(q0_2, ok1);
+            csub_fast(b, ok1, &u_reg, &v_reg, w, c0, h, &p2_e0, p_reg);
+            b.cx(q0_2, ok1);
+            csub_fast(b, q0_2, &u_reg[1..], &v_reg[..w - 1], w - 1, c0, h, &p2_e0, p_reg);
+
+            // Step 1: e1 = dw // v1 (gated ok1; e2 is |0> so pool gets +1 clean wire -> >= 4!)
+            let mut p2_e1 = lp.to_vec();
+            p2_e1.push(e2);
+            div_rem_nr(b, dw_reg, &u_reg, &e1, Some(ok1), c0, h, &p2_e1, p_reg);
+
+            // Step 2 (case 7 only, ok2 == 1): v2 = v - v1 in v_reg, e2 = [dw >= v2] (1-bit!)
+            csub_fast(b, ok2, &v_reg, &u_reg, w, c0, h, lp, p_reg);
+            ge_probe_pool(b, dw_reg, &v_reg, e2, Some(ok2), c0, lp, p_reg);
+        };
+
+        b.begin();
+        run_p2(b, pool);
+        let part2 = b.end();
+        b.play(&part2, false);
+
+        // Copy b_pl_col = ok1 ? (e0 + ok2 * e1[0]) : 0
+        b.ccx(ok1, e0[0], b_pl_col[0]);
+        b.ccx(ok1, e0[1], b_pl_col[1]);
+        b.and_c(ok2, e1[0], pool[0]);
+        b.ccx(pool[0], b_pl_col[0], b_pl_col[1]);
+        b.cx(pool[0], b_pl_col[0]);
+        b.and_u(ok2, e1[0], pool[0]);
+
+        // Copy a_pl_col = (dbl ? 2*e0 : e0) + e1 + e2 (mod 4), where dbl = ok2 ^ (a0 & c0 & c1 & m_par_col)
+        b.and_c(a_col[0], m_par_col, pool[1]);
+        b.and_c(c_col[0], c_col[1], pool[2]);
+        b.and_c(pool[1], pool[2], pool[0]);
+        b.cx(ok2, pool[0]);
+        b.cx(e0[0], a_pl_col[0]);
+        b.cx(e0[1], a_pl_col[1]);
+        b.ccx(pool[0], e0[0], a_pl_col[0]);
+        b.ccx(pool[0], e0[0], a_pl_col[1]);
+        b.cx(ok2, pool[0]);
+        b.and_u(pool[1], pool[2], pool[0]);
+        b.and_u(c_col[0], c_col[1], pool[2]);
+        b.and_u(a_col[0], m_par_col, pool[1]);
+        b.ccx(e1[0], a_pl_col[0], a_pl_col[1]);
+        b.cx(e1[0], a_pl_col[0]);
+        b.cx(e1[1], a_pl_col[1]);
+        b.ccx(e2, a_pl_col[0], a_pl_col[1]);
+        b.cx(e2, a_pl_col[0]);
+
+        b.play(&part2, true);
+
+        b.free_n(&p2_extra);
+        b.free(e2);
+        b.free_n(&e1);
+        b.free_n(&e0);
+        b.free(q0_2);
+        b.free(ok2);
+        b.free(ok1);
+        b.free(ok0);
+
+        dw_prep(b, &dw_ext, true);
+        b.free_n(&dw_ext);
+    } else if b_step == 3 && m_lim == 4 {
+        // Exact 37-state decoded B=3 Pass 2: ZERO u//v division, ZERO b_p/d_p/q_tmp/a_pl/b_pl -> -14 Q & -7..10k T/col!
+        let dw_ext = b.alloc_n(w + guard);
+        dw_prep(b, &dw_ext, false);
+        let dw_reg = &dw_ext[guard..];
+
+        let ok0 = b.alloc();
+        let ok1 = b.alloc();
+        let ok2 = b.alloc();
+        let ok3 = b.alloc();
+        let e0 = b.alloc_n(3);
+        let e1 = b.alloc_n(3);
+        let e2 = b.alloc_n(2);
+        let e3 = b.alloc();
+        let p2_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(2));
+        let mut p2_pool = pool.to_vec();
+        p2_pool.extend_from_slice(&p2_extra);
+        let pool = &p2_pool;
+
+        let inp: [QubitId; 7] = [
+            a_col[0], a_col[1], a_col[2], c_col[0], c_col[1], c_col[2], m_par_col,
+        ];
+        let xor_esop = |b: &mut B, target: QubitId, terms: &[&[(usize, bool)]], lp: &[QubitId]| {
+            for &lits in terms {
+                if lits.is_empty() {
+                    b.x(target);
+                    continue;
+                }
+                let mut ctrls = Vec::with_capacity(lits.len());
+                for &(idx, pol) in lits {
+                    if !pol { b.x(inp[idx]); }
+                    ctrls.push(inp[idx]);
+                }
+                mcx_pool(b, &ctrls, target, lp, p_reg);
+                for &(idx, pol) in lits {
+                    if !pol { b.x(inp[idx]); }
+                }
+            }
+        };
+
+        // Verified exact ESOP decoders across all 37 reachable B=3 states (0=a0..2=a2, 3=c0..5=c2, 6=mp):
+        const T_OK3: &[&[(usize, bool)]] = &[
+            &[(1, false), (2, true), (3, true), (4, true), (6, true)],
+            &[(0, true), (1, true), (3, true), (4, false), (6, true)],
+        ];
+        const T_Q2_2: &[&[(usize, bool)]] = &[&[(0, true), (2, true), (3, true), (6, true)]];
+        const T_Q0_0: &[&[(usize, bool)]] = &[
+            &[(0, true), (6, true)],
+            &[(0, false), (3, true), (6, false)],
+            &[(0, true), (1, true), (6, false)],
+            &[(2, true), (3, false), (6, false)],
+            &[(0, false), (1, false), (4, true), (6, true)],
+            &[(0, true), (1, true), (3, true), (4, false), (6, false)],
+        ];
+        const T_Q0_1: &[&[(usize, bool)]] = &[
+            &[(1, true), (6, true)],
+            &[(0, true), (1, true), (3, true), (4, false)],
+            &[(1, false), (2, true), (3, true), (4, true), (6, false)],
+        ];
+        const T_Q0_2: &[&[(usize, bool)]] = &[
+            &[(2, true), (6, true)],
+            &[(1, false), (2, true), (3, true), (4, true), (6, true)],
+        ];
+        const T_Q1_0: &[&[(usize, bool)]] = &[
+            &[(0, false), (3, true), (6, false)],
+            &[(0, true), (1, true), (3, true), (4, false)],
+            &[(0, true), (2, true), (3, true), (6, true)],
+        ];
+        const T_Q1_1: &[&[(usize, bool)]] = &[
+            &[(0, true), (1, true), (6, false)],
+            &[(2, true), (4, false), (6, false)],
+            &[(0, false), (1, false), (4, true), (6, true)],
+            &[(0, true), (2, true), (3, true), (6, false)],
+            &[(0, true), (1, true), (3, true), (4, false), (6, false)],
+        ];
+        const T_Q1_2: &[&[(usize, bool)]] = &[
+            &[(2, true), (6, false)],
+            &[(1, false), (2, true), (3, true), (6, false)],
+        ];
+        const T_CA0_0: &[&[(usize, bool)]] = &[
+            &[(6, true)],
+            &[(0, false), (3, true), (6, false)],
+            &[(0, true), (1, true), (3, true), (4, false)],
+            &[(4, false), (5, false), (6, true)],
+        ];
+        const T_CA0_1: &[&[(usize, bool)]] = &[
+            &[(0, true), (2, true), (3, true)],
+            &[(0, true), (1, true), (6, false)],
+            &[(0, true), (1, true), (3, true), (4, false)],
+            &[(2, true), (4, false)],
+            &[(0, false), (1, false), (2, true), (6, true)],
+        ];
+        const T_CB0_0: &[&[(usize, bool)]] = &[
+            &[(0, true)],
+            &[(3, true), (4, true), (6, true)],
+            &[(1, true), (3, true), (4, false), (6, false)],
+            &[(1, false), (3, true), (4, false), (5, true), (6, true)],
+        ];
+        const T_CB0_1: &[&[(usize, bool)]] = &[
+            &[(1, true)],
+            &[(3, false), (4, false), (6, true)],
+            &[(3, true), (4, true), (5, false), (6, true)],
+            &[(3, true), (4, true), (5, true), (6, false)],
+            &[(1, true), (2, true)],
+            &[(1, false), (2, false), (3, true), (4, true), (5, true)],
+        ];
+        const T_CB0_2: &[&[(usize, bool)]] = &[
+            &[(1, false), (3, true), (5, true), (6, true)],
+            &[(1, true), (4, true), (5, true), (6, false)],
+            &[(2, true), (4, false)],
+            &[(2, true), (3, false)],
+            &[(3, false), (4, true), (5, true), (6, true)],
+        ];
+        const T_CB1_0: &[&[(usize, bool)]] = &[
+            &[(5, true)],
+            &[(1, false), (2, false), (5, true), (6, false)],
+            &[(4, true), (5, false), (6, true)],
+            &[(1, true), (5, false), (6, false)],
+            &[(0, false), (1, false), (4, true), (6, true)],
+            &[(0, false), (1, true), (4, false), (6, false)],
+            &[(0, true), (1, true), (4, true), (6, false)],
+            &[(0, true), (1, true), (3, true), (4, false), (6, true)],
+        ];
+        const T_CB1_1: &[&[(usize, bool)]] = &[
+            &[(0, false), (2, false), (5, true), (6, false)],
+            &[(1, false), (2, true), (3, true), (4, true), (6, true)],
+            &[(0, true), (1, true), (4, true), (6, false)],
+            &[(0, true), (1, true), (3, true), (4, false), (6, true)],
+        ];
+
+        let run_p2 = |b: &mut B, lp: &[QubitId]| {
+            let mut p2_e0 = Vec::with_capacity(lp.len() + 6);
+            p2_e0.extend_from_slice(lp);
+            p2_e0.extend_from_slice(&e1);
+            p2_e0.extend_from_slice(&e2);
+            p2_e0.push(e3);
+            let mut p2_e1 = Vec::with_capacity(lp.len() + 3);
+            p2_e1.extend_from_slice(lp);
+            p2_e1.extend_from_slice(&e2);
+            p2_e1.push(e3);
+            let mut p2_e2 = Vec::with_capacity(lp.len() + 1);
+            p2_e2.extend_from_slice(lp);
+            p2_e2.push(e3);
+
+            // ok0 = [a_col != 0], ok1 = ok0 ^ (a0 & !a1 & !a2 & !mp), ok3 = T_OK3, ok2 = ok3 ^ (!mp & (a1 | a2))
+            nz_probe_pool(b, a_col, ok0, None, &p2_e0, p_reg);
+            b.cx(ok0, ok1);
+            xor_esop(b, ok1, &[&[(0, true), (1, false), (2, false), (6, false)]], &p2_e0);
+            xor_esop(b, ok3, T_OK3, &p2_e0);
+            b.cx(ok3, ok2);
+            b.x(m_par_col);
+            b.cx(m_par_col, ok2);
+            b.x(a_col[1]); b.x(a_col[2]);
+            mcx_pool(b, &[m_par_col, a_col[1], a_col[2]], ok2, &p2_e0, p_reg);
+            b.x(a_col[1]); b.x(a_col[2]);
+            b.x(m_par_col);
+
+            // Step 0: e0 = dw // v (gated ok0), then v1 = u - q0 * v in u_reg (reusing idle e1[0..3] for q0!)
+            div_rem_nr(b, dw_reg, &v_reg, &e0, Some(ok0), c0, h, &p2_e0, p_reg);
+            xor_esop(b, e1[0], T_Q0_0, &p2_e1);
+            xor_esop(b, e1[1], T_Q0_1, &p2_e1);
+            xor_esop(b, e1[2], T_Q0_2, &p2_e1);
+            add_prod_signed(b, &u_reg, &v_reg, &e1, true, c0, h, &p2_e1, p_reg);
+            xor_esop(b, e1[2], T_Q0_2, &p2_e1);
+            xor_esop(b, e1[1], T_Q0_1, &p2_e1);
+            xor_esop(b, e1[0], T_Q0_0, &p2_e1);
+
+            // Step 1: e1 = dw // v1 (gated ok1), then v2 = v - q1 * v1 in v_reg (reusing idle [e2[0], e2[1], e3] for q1!)
+            div_rem_nr(b, dw_reg, &u_reg, &e1, Some(ok1), c0, h, &p2_e1, p_reg);
+            let q1_buf = [e2[0], e2[1], e3];
+            xor_esop(b, q1_buf[0], T_Q1_0, lp);
+            xor_esop(b, q1_buf[1], T_Q1_1, lp);
+            xor_esop(b, q1_buf[2], T_Q1_2, lp);
+            add_prod_signed(b, &v_reg, &u_reg, &q1_buf, true, c0, h, lp, p_reg);
+            xor_esop(b, q1_buf[2], T_Q1_2, lp);
+            xor_esop(b, q1_buf[1], T_Q1_1, lp);
+            xor_esop(b, q1_buf[0], T_Q1_0, lp);
+
+            // Step 2: e2 = dw // v2 (gated ok2), then v3 = v1 - q2 * v2 in u_reg (q2 in {1, 2} when ok3==1; reuse idle e3!)
+            div_rem_nr(b, dw_reg, &v_reg, &e2, Some(ok2), c0, h, &p2_e2, p_reg);
+            xor_esop(b, e3, T_Q2_2, lp);
+            csub_fast(b, e3, &u_reg[1..], &v_reg[..w - 1], w - 1, c0, h, lp, p_reg);
+            b.cx(e3, ok3);
+            csub_fast(b, ok3, &u_reg, &v_reg, w, c0, h, lp, p_reg);
+            b.cx(e3, ok3);
+            xor_esop(b, e3, T_Q2_2, lp);
+
+            // Step 3 (m==4 only, ok3 == 1): e3 = [dw >= v3] (1-bit!)
+            ge_probe_pool(b, dw_reg, &u_reg, e3, Some(ok3), c0, lp, p_reg);
+        };
+
+        b.begin();
+        run_p2(b, pool);
+        let part2 = b.end();
+        b.play(&part2, false);
+
+        // Accumulate b_pl_col = (cA0 * e0 + (ok2 + q2_is_2) * e1 + ok3 * e2) mod 8
+        cadd_fast(b, ok3, &b_pl_col, &e2, 3, c0, h, pool, p_reg);
+        {
+            let q2_2 = pool[0];
+            let ca1_0 = pool[1];
+            let p_rem = &pool[2..];
+            xor_esop(b, q2_2, T_Q2_2, p_rem);
+            b.cx(ok2, ca1_0);
+            b.cx(q2_2, ca1_0);
+            cadd_fast(b, ca1_0, &b_pl_col, &e1, 3, c0, h, p_rem, p_reg);
+            cadd_fast(b, q2_2, &b_pl_col[1..3], &e1[..2], 2, c0, h, p_rem, p_reg);
+            b.cx(q2_2, ca1_0);
+            b.cx(ok2, ca1_0);
+            xor_esop(b, q2_2, T_Q2_2, p_rem);
+        }
+        {
+            let bit_q = pool[0];
+            let p_rem = &pool[1..];
+            for (k, terms) in [T_CA0_0, T_CA0_1, T_Q1_2].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &b_pl_col[k..], &e0[..3 - k], 3 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+        }
+
+        // Accumulate a_pl_col = (cB0 * e0 + cB1 * e1 + e2 + e3) mod 8 (latest iterate; e2==0 when !ok2, e3==0 when !ok3!)
+        add_uncontrolled_tail(b, false, &a_pl_col[..2], &e2, &a_pl_col[2..3], c0, h, pool, p_reg);
+        add_const_1_pool(b, &a_pl_col, Some(e3), false, pool, p_reg);
+        {
+            let bit_q = pool[0];
+            let p_rem = &pool[1..];
+            for (k, terms) in [T_CB1_0, T_CB1_1].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &a_pl_col[k..], &e1[..3 - k], 3 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+            for (k, terms) in [T_CB0_0, T_CB0_1, T_CB0_2].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &a_pl_col[k..], &e0[..3 - k], 3 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+        }
+
+        b.play(&part2, true);
+
+        b.free_n(&p2_extra);
+        b.free(e3);
+        b.free_n(&e2);
+        b.free_n(&e1);
+        b.free_n(&e0);
+        b.free(ok3);
+        b.free(ok2);
+        b.free(ok1);
+        b.free(ok0);
+
+        dw_prep(b, &dw_ext, true);
+        b.free_n(&dw_ext);
+    } else if b_step == 4 && m_lim == 6 {
+        // Exact 145-state decoded B=4 Pass 2: ZERO u//v division, ZERO b_p/d_p/q_tmp/a_pl/b_pl, single ok_cur -> -23 Q & -8k+ T/col!
+        let dw_ext = b.alloc_n(w + guard);
+        dw_prep(b, &dw_ext, false);
+        let dw_reg = &dw_ext[guard..];
+
+        let ok_cur = b.alloc();
+        let e0 = b.alloc_n(4);
+        let e1 = b.alloc_n(4);
+        let e2 = b.alloc_n(3);
+        let e3 = b.alloc_n(3);
+        let e4 = b.alloc_n(2);
+        let e5 = b.alloc();
+        let p2_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(2));
+        let mut p2_pool = pool.to_vec();
+        p2_pool.extend_from_slice(&p2_extra);
+        let pool = &p2_pool;
+
+        let inp: [QubitId; 9] = [
+            a_col[0], a_col[1], a_col[2], a_col[3], c_col[0], c_col[1], c_col[2], c_col[3], m_par_col,
+        ];
+        let xor_esop = |b: &mut B, target: QubitId, terms: &[&[(usize, bool)]], lp: &[QubitId]| {
+            for &lits in terms {
+                if lits.is_empty() {
+                    b.x(target);
+                    continue;
+                }
+                let mut ctrls = Vec::with_capacity(lits.len());
+                for &(idx, pol) in lits {
+                    if !pol { b.x(inp[idx]); }
+                    ctrls.push(inp[idx]);
+                }
+                mcx_pool(b, &ctrls, target, lp, p_reg);
+                for &(idx, pol) in lits {
+                    if !pol { b.x(inp[idx]); }
+                }
+            }
+        };
+
+        // Exhaustively verified exact ESOP decoders across all 145 reachable B=4 states (0..3=a, 4..7=c, 8=mp):
+        const T_OK2: &[&[(usize, bool)]] = &[
+            &[(8, false)],
+            &[(3, true), (8, true)],
+            &[(0, true), (2, true), (7, true), (8, true)],
+            &[(1, false), (2, false), (3, false), (8, false)],
+            &[(1, false), (3, true), (6, false), (8, true)],
+            &[(1, true), (2, true), (7, false), (8, true)],
+            &[(1, true), (3, false), (4, false), (8, true)],
+            &[(2, true), (3, true), (5, false), (8, true)],
+            &[(2, true), (4, true), (5, true), (8, true)],
+            &[(0, true), (1, true), (5, true), (6, false), (8, true)],
+            &[(1, true), (4, false), (5, false), (6, true), (8, true)],
+            &[(3, true), (4, true), (5, true), (6, false), (8, true)],
+            &[(0, true), (1, true), (4, true), (5, false), (7, false), (8, true)],
+        ];
+        const T_OK3: &[&[(usize, bool)]] = &[
+            &[(2, true), (8, true)],
+            &[(3, true), (8, true)],
+            &[(2, true), (3, true), (5, false)],
+            &[(3, true), (5, false), (6, false)],
+            &[(0, false), (1, false), (3, true), (8, false)],
+            &[(0, false), (2, true), (7, true), (8, true)],
+            &[(1, false), (2, true), (4, false), (8, false)],
+            &[(1, false), (2, true), (7, false), (8, true)],
+            &[(1, true), (3, true), (6, false), (8, true)],
+            &[(1, true), (4, false), (5, false), (8, true)],
+            &[(2, true), (4, false), (6, true), (8, false)],
+            &[(2, true), (4, true), (5, true), (8, true)],
+            &[(3, true), (4, false), (6, false), (8, true)],
+            &[(0, true), (1, true), (4, true), (5, true), (6, false)],
+            &[(1, true), (3, false), (4, false), (6, true), (8, true)],
+            &[(2, false), (3, true), (5, true), (6, true), (8, false)],
+            &[(0, true), (1, true), (2, false), (4, true), (6, false), (8, false)],
+            &[(0, true), (1, true), (4, true), (5, false), (7, false), (8, true)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, false)],
+        ];
+        const T_OK4: &[&[(usize, bool)]] = &[
+            &[(1, false), (2, true), (4, false), (8, false)],
+            &[(2, true), (4, false), (6, true), (8, false)],
+            &[(0, false), (1, false), (2, false), (5, false), (6, true)],
+            &[(0, false), (1, false), (2, false), (5, true), (8, false)],
+            &[(2, false), (3, true), (5, true), (6, true), (8, false)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, false)],
+            &[(0, true), (1, true), (2, true), (4, true), (5, true), (6, false), (8, false)],
+        ];
+        const T_OK5: &[&[(usize, bool)]] = &[
+            &[(0, false), (1, false), (2, false), (5, false), (6, true), (8, true)],
+        ];
+        const T_Q0_0: &[&[(usize, bool)]] = &[
+            &[],
+            &[(0, false), (8, true)],
+            &[(2, true), (3, true), (4, false)],
+            &[(0, true), (1, false), (6, true), (8, false)],
+            &[(0, true), (2, false), (7, true), (8, false)],
+            &[(0, true), (4, true), (5, false), (8, false)],
+            &[(1, false), (2, true), (4, false), (8, true)],
+            &[(1, false), (4, false), (7, false), (8, false)],
+            &[(2, true), (4, false), (6, true), (8, true)],
+            &[(0, false), (1, false), (5, true), (6, true), (8, true)],
+            &[(0, false), (2, false), (3, true), (5, false), (6, true)],
+            &[(0, false), (2, true), (5, true), (6, false), (8, true)],
+            &[(1, true), (2, false), (3, true), (6, true), (8, false)],
+            &[(2, false), (4, false), (5, true), (6, false), (8, false)],
+            &[(3, true), (4, false), (5, true), (6, true), (8, true)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, true)],
+        ];
+        const T_Q0_1: &[&[(usize, bool)]] = &[
+            &[(1, true), (8, true)],
+            &[(1, false), (4, false), (8, false)],
+            &[(1, false), (5, true), (8, false)],
+            &[(1, true), (2, false), (3, true)],
+            &[(0, false), (3, true), (5, true), (6, false)],
+            &[(0, true), (1, true), (2, false), (7, true)],
+            &[(0, true), (1, true), (4, true), (5, false)],
+            &[(1, false), (2, true), (4, false), (6, false)],
+            &[(1, true), (4, false), (5, true), (6, false)],
+            &[(0, false), (1, true), (2, true), (6, false), (8, true)],
+            &[(0, false), (1, false), (2, false), (5, false), (6, true), (8, false)],
+            &[(0, true), (1, false), (2, true), (5, true), (6, false), (8, false)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, true)],
+        ];
+        const T_Q0_2: &[&[(usize, bool)]] = &[
+            &[(0, false), (2, true), (8, true)],
+            &[(2, true), (4, false), (7, false)],
+            &[(0, false), (1, true), (2, true), (6, false)],
+            &[(0, true), (2, true), (5, true), (6, true)],
+            &[(1, false), (2, true), (5, true), (8, true)],
+            &[(1, false), (3, true), (4, false), (6, true)],
+            &[(0, true), (1, false), (4, true), (5, false), (8, false)],
+            &[(0, true), (2, true), (4, true), (6, true), (8, false)],
+            &[(1, false), (2, false), (5, true), (6, true), (8, false)],
+            &[(1, true), (2, true), (4, false), (5, false), (6, false), (8, true)],
+        ];
+        const T_Q0_3: &[&[(usize, bool)]] = &[
+            &[(2, true), (3, true), (8, true)],
+            &[(3, true), (6, false), (8, true)],
+            &[(3, true), (4, false), (5, false), (8, true)],
+            &[(1, false), (3, true), (4, true), (5, true), (8, true)],
+            &[(0, false), (1, false), (2, false), (5, true), (6, true), (8, true)],
+        ];
+        const T_Q1_0: &[&[(usize, bool)]] = &[
+            &[],
+            &[(0, false), (8, true)],
+            &[(0, true), (5, true), (8, false)],
+            &[(1, false), (3, false), (4, false)],
+            &[(2, true), (4, false), (7, true)],
+            &[(4, false), (6, true), (8, false)],
+            &[(0, false), (1, false), (2, false), (5, false)],
+            &[(0, false), (2, false), (3, false), (7, true)],
+            &[(0, false), (2, false), (6, false), (8, true)],
+            &[(1, false), (2, false), (5, false), (8, false)],
+            &[(1, true), (2, true), (4, false), (5, true), (8, false)],
+            &[(2, false), (3, false), (4, true), (7, true), (8, false)],
+        ];
+        const T_Q1_1: &[&[(usize, bool)]] = &[
+            &[(0, false), (1, false)],
+            &[(1, true), (4, false)],
+            &[(2, false), (4, false), (6, true)],
+            &[(3, true), (6, false), (8, true)],
+            &[(4, false), (6, true), (8, false)],
+            &[(0, false), (1, false), (5, true), (8, false)],
+            &[(0, true), (5, true), (6, true), (8, false)],
+            &[(1, false), (4, false), (5, true), (8, true)],
+            &[(2, false), (3, true), (5, false), (6, true)],
+            &[(0, false), (1, true), (2, true), (6, false), (8, false)],
+            &[(0, true), (1, false), (4, true), (6, false), (8, true)],
+            &[(0, true), (1, true), (2, false), (5, false), (7, true)],
+            &[(1, true), (2, true), (4, true), (6, false), (8, false)],
+        ];
+        const T_Q1_2: &[&[(usize, bool)]] = &[
+            &[(1, true), (2, true), (6, true)],
+            &[(2, true), (3, true), (4, false)],
+            &[(3, true), (5, false), (6, false)],
+            &[(0, false), (1, true), (2, true), (8, true)],
+            &[(0, true), (1, false), (7, false), (8, false)],
+            &[(1, true), (2, true), (4, false), (5, false)],
+            &[(0, false), (2, false), (5, true), (6, true), (8, true)],
+            &[(0, true), (1, false), (4, true), (5, true), (8, false)],
+            &[(0, true), (1, true), (3, true), (4, true), (5, false), (8, false)],
+            &[(0, true), (1, true), (2, true), (4, true), (5, false), (6, true), (8, false)],
+        ];
+        const T_Q1_3: &[&[(usize, bool)]] = &[
+            &[(0, false), (2, true), (3, true)],
+            &[(1, true), (3, true), (6, false)],
+            &[(3, true), (4, false), (5, true)],
+            &[(2, false), (3, true), (4, false), (6, true)],
+        ];
+        const T_Q2_0: &[&[(usize, bool)]] = &[
+            &[],
+            &[(1, true), (2, true), (4, false)],
+            &[(3, true), (6, false), (8, true)],
+            &[(4, false), (6, true), (8, true)],
+            &[(0, true), (1, false), (2, false), (5, false)],
+            &[(0, true), (5, true), (6, true), (8, true)],
+        ];
+        const T_Q2_1: &[&[(usize, bool)]] = &[
+            &[(1, false), (4, false)],
+            &[(1, true), (3, true)],
+            &[(4, false), (6, false)],
+            &[(0, true), (1, false), (5, true)],
+            &[(0, true), (3, true), (5, false)],
+            &[(1, true), (5, false), (6, false)],
+            &[(1, true), (6, true), (8, false)],
+            &[(3, true), (6, false), (8, true)],
+        ];
+        const T_Q2_2: &[&[(usize, bool)]] = &[
+            &[(0, true), (3, true), (5, false)],
+            &[(0, true), (1, false), (3, true), (4, true)],
+        ];
+        const T_Q3_0: &[&[(usize, bool)]] = &[
+            &[],
+            &[(2, false), (4, true), (5, true)],
+        ];
+        const T_Q3_1: &[&[(usize, bool)]] = &[
+            &[(0, true), (2, false)],
+            &[(1, false), (5, true)],
+        ];
+        const T_CA0_0: &[&[(usize, bool)]] = &[
+            &[],
+            &[(0, true), (8, false)],
+            &[(1, true), (4, false)],
+            &[(0, true), (2, true), (5, false)],
+            &[(0, true), (1, true), (3, true), (5, false)],
+            &[(0, true), (1, true), (5, false), (7, false)],
+            &[(0, true), (1, true), (5, true), (6, false)],
+            &[(1, false), (3, true), (4, false), (6, true)],
+            &[(1, false), (2, true), (4, false), (6, true), (7, true)],
+        ];
+        const T_CA0_1: &[&[(usize, bool)]] = &[
+            &[(0, false), (8, true)],
+            &[(1, true), (8, true)],
+            &[(3, true), (5, false)],
+            &[(0, true), (1, true), (5, false)],
+            &[(1, true), (4, false), (6, false)],
+            &[(2, true), (4, false), (5, false)],
+            &[(0, false), (1, false), (3, false), (5, false)],
+            &[(0, true), (1, true), (4, true), (7, false)],
+            &[(0, true), (2, true), (4, true), (6, true)],
+            &[(2, false), (3, true), (4, false), (6, true)],
+        ];
+        const T_CA0_2: &[&[(usize, bool)]] = &[
+            &[(0, true), (3, true), (4, true)],
+            &[(1, true), (2, true), (8, false)],
+            &[(0, false), (1, true), (2, true), (6, false)],
+            &[(0, true), (1, true), (3, true), (5, true)],
+            &[(1, false), (3, true), (6, false), (8, false)],
+            &[(0, false), (2, false), (3, true), (6, true), (8, true)],
+            &[(0, true), (1, false), (2, false), (3, true), (8, false)],
+            &[(0, true), (1, true), (2, true), (4, true), (5, false)],
+            &[(1, false), (2, true), (4, false), (5, true), (8, false)],
+            &[(2, true), (3, false), (4, false), (5, true), (7, true)],
+            &[(0, true), (1, false), (2, true), (5, true), (6, false), (8, false)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, false), (8, true)],
+        ];
+        const T_CA0_3: &[&[(usize, bool)]] = &[
+            &[(2, true), (3, true), (8, false)],
+            &[(3, true), (4, false), (8, false)],
+            &[(1, true), (3, true), (6, false), (8, false)],
+            &[(0, true), (3, true), (5, true), (6, true), (8, false)],
+        ];
+        const T_CA1_0: &[&[(usize, bool)]] = &[
+            &[(8, false)],
+            &[(0, false), (2, true), (8, true)],
+            &[(1, true), (4, false), (8, true)],
+            &[(2, true), (5, false), (8, true)],
+            &[(3, true), (6, true), (8, true)],
+            &[(4, false), (6, false), (8, false)],
+            &[(0, true), (1, false), (3, true), (5, false)],
+            &[(0, true), (1, true), (5, true), (6, false)],
+            &[(1, true), (2, true), (7, false), (8, true)],
+            &[(2, true), (3, true), (4, true), (8, true)],
+            &[(0, true), (1, true), (5, false), (7, false), (8, true)],
+            &[(1, false), (2, false), (5, false), (6, true), (8, false)],
+            &[(1, true), (3, true), (5, true), (6, true), (8, true)],
+            &[(1, true), (4, false), (5, false), (6, false), (8, false)],
+            &[(2, false), (3, true), (4, false), (5, true), (8, false)],
+            &[(2, true), (4, false), (6, true), (7, true), (8, true)],
+            &[(0, true), (1, true), (2, false), (4, true), (6, false), (8, false)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, false)],
+        ];
+        const T_CA1_1: &[&[(usize, bool)]] = &[
+            &[(1, true), (2, true), (4, false)],
+            &[(3, true), (4, true), (6, false)],
+            &[(0, false), (1, false), (2, false), (5, false)],
+            &[(0, true), (1, false), (6, false), (8, false)],
+            &[(0, true), (2, true), (6, false), (8, false)],
+            &[(1, true), (2, false), (3, true), (5, true)],
+            &[(1, true), (2, true), (5, false), (6, false)],
+            &[(2, true), (4, false), (5, false), (6, false)],
+            &[(2, true), (4, false), (5, false), (8, true)],
+            &[(0, false), (1, true), (3, true), (5, false), (8, true)],
+            &[(0, true), (1, false), (3, true), (4, true), (8, true)],
+            &[(0, true), (2, true), (4, true), (7, false), (8, true)],
+            &[(2, false), (3, true), (4, false), (5, true), (8, false)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, false)],
+        ];
+        const T_CA1_2: &[&[(usize, bool)]] = &[
+            &[(3, true), (4, false), (8, true)],
+            &[(0, true), (1, true), (3, true), (8, true)],
+            &[(0, true), (3, true), (5, true), (8, true)],
+            &[(1, true), (3, true), (4, false), (5, true)],
+        ];
+        const T_CA2_0: &[&[(usize, bool)]] = &[
+            &[(8, true)],
+            &[(1, false), (3, false), (4, false), (8, false)],
+            &[(2, true), (4, false), (6, true), (8, false)],
+            &[(0, false), (1, false), (2, false), (5, false), (6, true)],
+            &[(3, true), (4, false), (5, true), (6, true), (8, false)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, false)],
+            &[(0, true), (1, true), (2, true), (4, true), (5, true), (6, false), (8, false)],
+        ];
+        const T_CA2_1: &[&[(usize, bool)]] = &[
+            &[(0, false), (1, false), (5, false), (8, true)],
+            &[(0, false), (3, true), (5, true), (6, false), (8, false)],
+            &[(1, true), (2, false), (3, true), (5, true), (8, false)],
+        ];
+        // cB_0 == c_p identically for all m >= 1!
+        const T_CB0_0: &[&[(usize, bool)]] = &[
+            &[(0, false)],
+            &[(8, false)],
+            &[(4, false), (8, true)],
+            &[(0, false), (5, true), (6, false)],
+            &[(3, false), (4, true), (5, false)],
+            &[(0, true), (2, false), (4, true), (5, false)],
+            &[(1, false), (3, true), (5, false), (6, true)],
+            &[(1, true), (4, true), (5, true), (6, false)],
+            &[(0, false), (1, false), (2, true), (5, false), (6, true)],
+            &[(0, true), (1, true), (4, true), (5, false), (7, false)],
+        ];
+        const T_CB0_1: &[&[(usize, bool)]] = &[
+            &[(0, false), (5, true)],
+            &[(0, false), (6, true)],
+            &[(2, true), (7, false)],
+            &[(3, true), (6, true)],
+            &[(4, false), (8, true)],
+            &[(5, true), (8, true)],
+            &[(0, true), (1, true), (5, false), (7, true)],
+            &[(1, false), (2, true), (4, false), (5, true)],
+            &[(1, true), (2, false), (4, false), (6, true)],
+            &[(1, true), (3, false), (4, false), (5, true)],
+            &[(2, true), (4, true), (5, false), (6, false)],
+            &[(0, true), (1, true), (2, false), (4, true), (5, false)],
+        ];
+        const T_CB0_2: &[&[(usize, bool)]] = &[
+            &[(0, false), (1, false), (6, true)],
+            &[(0, false), (1, false), (7, false)],
+            &[(0, true), (5, false), (6, false)],
+            &[(2, true), (4, false), (7, true)],
+            &[(3, true), (4, true), (5, true)],
+            &[(0, true), (3, true), (5, false), (8, true)],
+            &[(1, false), (2, true), (4, false), (5, true)],
+            &[(1, false), (4, true), (6, true), (8, true)],
+            &[(1, true), (2, false), (4, true), (7, true)],
+            &[(1, true), (3, true), (6, true), (8, true)],
+            &[(1, true), (4, false), (6, false), (8, false)],
+            &[(2, true), (3, true), (4, false), (8, false)],
+            &[(0, false), (1, false), (3, false), (5, false), (8, false)],
+            &[(0, false), (1, false), (5, false), (7, false), (8, true)],
+            &[(0, true), (1, false), (5, false), (6, false), (8, false)],
+            &[(1, true), (3, false), (5, true), (6, true), (8, false)],
+            &[(4, false), (5, true), (6, true), (7, false), (8, true)],
+            &[(0, true), (2, false), (4, true), (5, false), (6, false), (8, true)],
+            &[(0, true), (1, true), (2, false), (3, false), (4, true), (5, false), (7, true), (8, false)],
+            &[(1, false), (2, false), (3, false), (4, false), (5, true), (6, true), (7, true), (8, true)],
+        ];
+        const T_CB0_3: &[&[(usize, bool)]] = &[
+            &[(3, true), (4, false)],
+            &[(2, true), (5, false), (7, false)],
+            &[(2, true), (7, true), (8, true)],
+            &[(0, false), (3, true), (6, true), (8, true)],
+            &[(0, true), (2, true), (5, true), (6, false)],
+            &[(2, false), (3, true), (4, false), (8, true)],
+            &[(2, true), (3, false), (5, false), (8, true)],
+            &[(3, true), (5, false), (6, false), (8, false)],
+            &[(0, true), (1, false), (3, true), (5, false), (8, true)],
+            &[(0, true), (1, true), (2, true), (4, true), (6, true)],
+            &[(1, false), (2, false), (3, false), (7, true), (8, true)],
+            &[(1, true), (2, true), (4, false), (5, true), (8, false)],
+            &[(1, true), (3, true), (4, true), (5, true), (8, false)],
+            &[(2, true), (4, true), (5, false), (6, true), (8, false)],
+            &[(1, false), (2, false), (4, false), (5, false), (6, false), (8, true)],
+            &[(1, true), (3, false), (4, false), (5, true), (6, true), (8, true)],
+            &[(0, false), (1, true), (2, false), (5, true), (6, true), (7, true), (8, false)],
+            &[(0, true), (1, true), (2, false), (3, false), (4, true), (5, false), (7, true), (8, false)],
+        ];
+        const T_CB1_0: &[&[(usize, bool)]] = &[
+            &[],
+            &[(0, false), (1, true)],
+            &[(0, false), (6, false)],
+            &[(1, true), (4, true), (8, true)],
+            &[(0, false), (1, true), (3, true), (5, false)],
+            &[(0, false), (2, false), (6, false), (8, true)],
+            &[(0, false), (5, true), (6, true), (8, true)],
+            &[(1, false), (2, true), (6, false), (8, true)],
+            &[(1, true), (2, true), (4, false), (6, true)],
+            &[(1, true), (4, true), (5, true), (6, true)],
+            &[(2, false), (5, false), (6, false), (8, false)],
+            &[(2, true), (3, true), (4, false), (8, true)],
+            &[(0, true), (1, false), (2, true), (5, true), (6, false)],
+            &[(3, false), (4, false), (6, true), (7, true), (8, false)],
+            &[(3, true), (4, false), (5, true), (6, true), (8, true)],
+            &[(0, true), (2, false), (3, false), (4, true), (5, false), (7, true), (8, false)],
+            &[(0, true), (1, true), (2, false), (3, false), (4, true), (5, false), (7, true), (8, true)],
+        ];
+        const T_CB1_1: &[&[(usize, bool)]] = &[
+            &[(0, true), (2, true), (8, true)],
+            &[(1, false), (3, false), (8, false)],
+            &[(1, true), (3, true), (4, false)],
+            &[(2, true), (7, false), (8, false)],
+            &[(0, false), (1, false), (5, true), (8, true)],
+            &[(0, true), (1, true), (4, true), (8, false)],
+            &[(0, true), (2, false), (3, true), (6, true)],
+            &[(1, true), (2, false), (4, false), (6, false)],
+            &[(1, true), (2, true), (6, false), (8, true)],
+            &[(2, true), (4, false), (5, true), (8, true)],
+            &[(0, false), (1, true), (3, false), (6, true), (8, false)],
+            &[(0, false), (2, true), (5, true), (6, false), (8, true)],
+            &[(0, true), (3, false), (4, true), (5, false), (8, false)],
+            &[(1, false), (2, false), (5, false), (6, true), (8, false)],
+            &[(1, true), (4, false), (5, true), (6, false), (8, true)],
+            &[(2, true), (3, false), (5, true), (7, true), (8, true)],
+            &[(0, true), (1, true), (4, true), (5, false), (7, false), (8, true)],
+            &[(1, false), (2, true), (4, false), (5, false), (6, true), (8, true)],
+        ];
+        const T_CB1_2: &[&[(usize, bool)]] = &[
+            &[(3, true), (5, false)],
+            &[(0, false), (1, false), (2, false), (5, true)],
+            &[(1, false), (3, true), (4, true), (8, true)],
+            &[(1, true), (4, false), (6, true), (7, true)],
+            &[(2, false), (4, true), (7, true), (8, false)],
+            &[(2, true), (3, true), (5, false), (8, false)],
+            &[(0, true), (1, true), (2, false), (4, true), (6, false)],
+            &[(2, true), (4, false), (5, false), (6, true), (8, true)],
+            &[(3, true), (4, true), (5, true), (6, false), (8, false)],
+            &[(0, false), (1, false), (2, false), (5, false), (6, true), (8, true)],
+            &[(0, true), (1, true), (4, true), (5, false), (6, false), (8, true)],
+            &[(0, false), (1, false), (2, true), (5, true), (6, true), (7, true), (8, true)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, false)],
+        ];
+        const T_CB2_0: &[&[(usize, bool)]] = &[
+            &[],
+            &[(4, false), (8, true)],
+            &[(1, true), (2, true), (4, false)],
+            &[(1, false), (2, true), (6, false), (8, true)],
+            &[(2, true), (4, false), (6, false), (8, false)],
+            &[(1, false), (2, true), (4, true), (5, false), (8, true)],
+            &[(2, false), (3, true), (4, false), (5, true), (6, true)],
+            &[(0, false), (1, false), (2, false), (5, false), (6, true), (8, false)],
+            &[(0, true), (1, true), (2, true), (4, true), (5, true), (6, false), (8, false)],
+        ];
+        const T_CB2_1: &[&[(usize, bool)]] = &[
+            &[(1, false), (2, false), (6, false)],
+            &[(1, false), (4, false), (8, false)],
+            &[(2, false), (6, false), (8, true)],
+            &[(0, false), (1, false), (2, false), (5, false)],
+            &[(1, false), (3, false), (7, true), (8, true)],
+            &[(1, false), (5, false), (6, false), (8, true)],
+            &[(2, true), (4, false), (6, true), (8, false)],
+            &[(0, true), (2, false), (3, true), (5, true), (8, false)],
+            &[(2, false), (3, true), (4, false), (5, true), (8, false)],
+            &[(0, true), (1, false), (2, true), (4, true), (5, false), (6, true), (8, false)],
+            &[(0, true), (1, true), (2, true), (4, true), (5, true), (6, false), (8, false)],
+        ];
+        const T_CB2_2: &[&[(usize, bool)]] = &[
+            &[(1, true), (3, true), (4, false), (5, true)],
+            &[(1, true), (2, false), (4, false), (5, true), (8, true)],
+        ];
+        const T_CB3_1: &[&[(usize, bool)]] = &[
+            &[(0, false), (1, false), (5, false)],
+            &[(4, true), (5, false), (8, false)],
+        ];
+
+        let run_p2 = |b: &mut B, lp: &[QubitId]| {
+            let mut p2_e0 = Vec::with_capacity(lp.len() + 13);
+            p2_e0.extend_from_slice(lp);
+            p2_e0.extend_from_slice(&e1);
+            p2_e0.extend_from_slice(&e2);
+            p2_e0.extend_from_slice(&e3);
+            p2_e0.extend_from_slice(&e4);
+            p2_e0.push(e5);
+            let mut p2_q0 = Vec::with_capacity(lp.len() + 10);
+            p2_q0.extend_from_slice(lp);
+            p2_q0.push(ok_cur);
+            p2_q0.extend_from_slice(&e2);
+            p2_q0.extend_from_slice(&e3);
+            p2_q0.extend_from_slice(&e4);
+            p2_q0.push(e5);
+            let mut p2_e1 = Vec::with_capacity(lp.len() + 9);
+            p2_e1.extend_from_slice(lp);
+            p2_e1.extend_from_slice(&e2);
+            p2_e1.extend_from_slice(&e3);
+            p2_e1.extend_from_slice(&e4);
+            p2_e1.push(e5);
+            let mut p2_q1 = Vec::with_capacity(lp.len() + 6);
+            p2_q1.extend_from_slice(lp);
+            p2_q1.push(ok_cur);
+            p2_q1.push(e3[1]);
+            p2_q1.push(e3[2]);
+            p2_q1.extend_from_slice(&e4);
+            p2_q1.push(e5);
+            let mut p2_e2 = Vec::with_capacity(lp.len() + 6);
+            p2_e2.extend_from_slice(lp);
+            p2_e2.extend_from_slice(&e3);
+            p2_e2.extend_from_slice(&e4);
+            p2_e2.push(e5);
+            let mut p2_q2 = Vec::with_capacity(lp.len() + 4);
+            p2_q2.extend_from_slice(lp);
+            p2_q2.push(ok_cur);
+            p2_q2.extend_from_slice(&e4);
+            p2_q2.push(e5);
+            let mut p2_e3 = Vec::with_capacity(lp.len() + 3);
+            p2_e3.extend_from_slice(lp);
+            p2_e3.extend_from_slice(&e4);
+            p2_e3.push(e5);
+            let mut p2_q3 = Vec::with_capacity(lp.len() + 2);
+            p2_q3.extend_from_slice(lp);
+            p2_q3.push(ok_cur);
+            p2_q3.push(e5);
+            let mut p2_e4 = Vec::with_capacity(lp.len() + 1);
+            p2_e4.extend_from_slice(lp);
+            p2_e4.push(e5);
+
+            // Step 0: e0 = dw // v (gated ok0), then v1 = u - q0 * v (reusing idle e1[0..4]!)
+            nz_probe_pool(b, a_col, ok_cur, None, &p2_e0, p_reg);
+            div_rem_nr(b, dw_reg, &v_reg, &e0, Some(ok_cur), c0, h, &p2_e0, p_reg);
+            nz_probe_pool(b, a_col, ok_cur, None, &p2_e0, p_reg);
+            xor_esop(b, e1[0], T_Q0_0, &p2_q0);
+            xor_esop(b, e1[1], T_Q0_1, &p2_q0);
+            xor_esop(b, e1[2], T_Q0_2, &p2_q0);
+            xor_esop(b, e1[3], T_Q0_3, &p2_q0);
+            add_prod_signed(b, &u_reg, &v_reg, &e1, true, c0, h, &p2_q0, p_reg);
+            xor_esop(b, e1[3], T_Q0_3, &p2_q0);
+            xor_esop(b, e1[2], T_Q0_2, &p2_q0);
+            xor_esop(b, e1[1], T_Q0_1, &p2_q0);
+            xor_esop(b, e1[0], T_Q0_0, &p2_q0);
+
+            // Step 1: e1 = dw // v1 (gated ok1), then v2 = v - q1 * v1 (reusing idle [e2[0..3], e3[0]]!)
+            nz_probe_pool(b, a_col, ok_cur, None, &p2_e1, p_reg);
+            xor_esop(b, ok_cur, &[&[(0, true), (1, false), (2, false), (3, false), (8, false)]], &p2_e1);
+            div_rem_nr(b, dw_reg, &u_reg, &e1, Some(ok_cur), c0, h, &p2_e1, p_reg);
+            xor_esop(b, ok_cur, &[&[(0, true), (1, false), (2, false), (3, false), (8, false)]], &p2_e1);
+            nz_probe_pool(b, a_col, ok_cur, None, &p2_e1, p_reg);
+            let q1_buf = [e2[0], e2[1], e2[2], e3[0]];
+            xor_esop(b, q1_buf[0], T_Q1_0, &p2_q1);
+            xor_esop(b, q1_buf[1], T_Q1_1, &p2_q1);
+            xor_esop(b, q1_buf[2], T_Q1_2, &p2_q1);
+            xor_esop(b, q1_buf[3], T_Q1_3, &p2_q1);
+            add_prod_signed(b, &v_reg, &u_reg, &q1_buf, true, c0, h, &p2_q1, p_reg);
+            xor_esop(b, q1_buf[3], T_Q1_3, &p2_q1);
+            xor_esop(b, q1_buf[2], T_Q1_2, &p2_q1);
+            xor_esop(b, q1_buf[1], T_Q1_1, &p2_q1);
+            xor_esop(b, q1_buf[0], T_Q1_0, &p2_q1);
+
+            // Step 2: e2 = dw // v2 (gated ok2), then v3 = v1 - q2 * v2 (reusing idle e3[0..3]!)
+            xor_esop(b, ok_cur, T_OK2, &p2_e2);
+            div_rem_nr(b, dw_reg, &v_reg, &e2, Some(ok_cur), c0, h, &p2_e2, p_reg);
+            xor_esop(b, ok_cur, T_OK2, &p2_e2);
+            xor_esop(b, e3[0], T_Q2_0, &p2_q2);
+            xor_esop(b, e3[1], T_Q2_1, &p2_q2);
+            xor_esop(b, e3[2], T_Q2_2, &p2_q2);
+            add_prod_signed(b, &u_reg, &v_reg, &e3, true, c0, h, &p2_q2, p_reg);
+            xor_esop(b, e3[2], T_Q2_2, &p2_q2);
+            xor_esop(b, e3[1], T_Q2_1, &p2_q2);
+            xor_esop(b, e3[0], T_Q2_0, &p2_q2);
+
+            // Step 3: e3 = dw // v3 (gated ok3), then v4 = v2 - q3 * v3 (q3 in {1,2,3} when ok4==1; reuse idle e4[0..2]!)
+            xor_esop(b, ok_cur, T_OK3, &p2_e3);
+            div_rem_nr(b, dw_reg, &u_reg, &e3, Some(ok_cur), c0, h, &p2_e3, p_reg);
+            xor_esop(b, ok_cur, T_OK3, &p2_e3);
+            xor_esop(b, e4[0], T_Q3_0, &p2_q3);
+            xor_esop(b, e4[1], T_Q3_1, &p2_q3);
+            add_prod_signed(b, &v_reg, &u_reg, &e4, true, c0, h, &p2_q3, p_reg);
+            xor_esop(b, e4[1], T_Q3_1, &p2_q3);
+            xor_esop(b, e4[0], T_Q3_0, &p2_q3);
+
+            // Step 4: e4 = dw // v4 (gated ok4), then v5 = v3 - v4 (since q4 == 1 whenever ok5 == 1!)
+            xor_esop(b, ok_cur, T_OK4, &p2_e4);
+            div_rem_nr(b, dw_reg, &v_reg, &e4, Some(ok_cur), c0, h, &p2_e4, p_reg);
+            xor_esop(b, ok_cur, T_OK4, &p2_e4);
+            xor_esop(b, ok_cur, T_OK5, &p2_e4);
+            csub_fast(b, ok_cur, &u_reg, &v_reg, w, c0, h, &p2_e4, p_reg);
+
+            // Step 5 (m==6 only, ok_cur == ok5): e5 = [dw >= v5] (1-bit!); leave ok_cur == ok5 for cA_4!
+            ge_probe_pool(b, dw_reg, &u_reg, e5, Some(ok_cur), c0, lp, p_reg);
+        };
+
+        b.begin();
+        run_p2(b, pool);
+        let part2 = b.end();
+        b.play(&part2, false);
+
+        // Accumulate b_pl_col = (cA0*e0 + cA1*e1 + cA2*e2 + ok4*e3 + ok5*e4) mod 16
+        cadd_fast(b, ok_cur, &b_pl_col, &e4, 4, c0, h, pool, p_reg);
+        {
+            let bit_q = pool[0];
+            let p_rem = &pool[1..];
+            xor_esop(b, bit_q, T_OK4, p_rem);
+            cadd_fast(b, bit_q, &b_pl_col, &e3, 4, c0, h, p_rem, p_reg);
+            xor_esop(b, bit_q, T_OK4, p_rem);
+
+            for (k, terms) in [T_CA2_0, T_CA2_1].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &b_pl_col[k..], &e2[..3.min(4 - k)], 4 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+            for (k, terms) in [T_CA1_0, T_CA1_1, T_CA1_2].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &b_pl_col[k..], &e1[..4 - k], 4 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+            for (k, terms) in [T_CA0_0, T_CA0_1, T_CA0_2, T_CA0_3].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &b_pl_col[k..], &e0[..4 - k], 4 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+        }
+
+        // Accumulate a_pl_col = (cB0*e0 + cB1*e1 + cB2*e2 + cB3*e3 + e4 + e5) mod 16
+        add_const_1_pool(b, &a_pl_col, Some(e5), false, pool, p_reg);
+        add_uncontrolled_tail(b, false, &a_pl_col[..2], &e4, &a_pl_col[2..4], c0, h, pool, p_reg);
+        {
+            let bit_q = pool[0];
+            let p_rem = &pool[1..];
+            // cB3 in {1, 2}: bit_q = [cB3 == 2], !bit_q = [cB3 == 1]
+            xor_esop(b, bit_q, T_CB3_1, p_rem);
+            cadd_fast(b, bit_q, &a_pl_col[1..], &e3[..3], 3, c0, h, p_rem, p_reg);
+            b.x(bit_q);
+            cadd_fast(b, bit_q, &a_pl_col, &e3, 4, c0, h, p_rem, p_reg);
+            b.x(bit_q);
+            xor_esop(b, bit_q, T_CB3_1, p_rem);
+
+            for (k, terms) in [T_CB2_0, T_CB2_1, T_CB2_2].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &a_pl_col[k..], &e2[..3.min(4 - k)], 4 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+            for (k, terms) in [T_CB1_0, T_CB1_1, T_CB1_2].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &a_pl_col[k..], &e1[..4 - k], 4 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+            for (k, terms) in [T_CB0_0, T_CB0_1, T_CB0_2, T_CB0_3].iter().enumerate() {
+                xor_esop(b, bit_q, terms, p_rem);
+                cadd_fast(b, bit_q, &a_pl_col[k..], &e0[..4 - k], 4 - k, c0, h, p_rem, p_reg);
+                xor_esop(b, bit_q, terms, p_rem);
+            }
+        }
+
+        b.play(&part2, true);
+
+        b.free_n(&p2_extra);
+        b.free(e5);
+        b.free_n(&e4);
+        b.free_n(&e3);
+        b.free_n(&e2);
+        b.free_n(&e1);
+        b.free_n(&e0);
+        b.free(ok_cur);
+
+        dw_prep(b, &dw_ext, true);
+        b.free_n(&dw_ext);
+    } else if borrow_q_p2 {
+        // Zero-q_tmp, zero-tmp generic Pass 2 for B >= 5: borrows future e_hist/ok as q_sl (-B-1 Q!) + zero-div final step!
+        let dw_ext = b.alloc_n(w + guard);
+        dw_prep(b, &dw_ext, false);
+        let dw_reg = &dw_ext[guard..];
+
+        let b_p = b.alloc_n(b_step);
+        let d_p = b.alloc_n(b_step);
+        let a_pl = b.alloc_n(b_step);
+        let b_pl = b.alloc_n(b_step);
+        let ok = b.alloc_n(m_lim);
+        let e_hist: Vec<Vec<QubitId>> = (0..m_lim).map(|s| b.alloc_n(fib_e_bits(b_step, s))).collect();
+
+        let p2_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+        let mut p2_pool = pool.to_vec();
+        p2_pool.extend_from_slice(&p2_extra);
+
+        let run_p2 = |b: &mut B, base_p2_pool: &[QubitId]| {
+            b.cx(step0_ok, d_p[0]);
+
+            for s in 0..m_lim {
+                let qs_w = fib_e_bits(b_step, s);
+                let mut fut_all: Vec<QubitId> = Vec::with_capacity(e_fib + m_lim);
+                for future_e in &e_hist[s + 1..] {
+                    fut_all.extend_from_slice(future_e);
+                }
+                fut_all.extend_from_slice(&ok[s + 1..]);
+
+                let mut e_pool = Vec::with_capacity(base_p2_pool.len() + fut_all.len());
+                e_pool.extend_from_slice(base_p2_pool);
+                e_pool.extend_from_slice(&fut_all);
+
+                let prev_ok = if s == 0 { step0_ok } else { ok[s - 1] };
+                // ok[s] = prev_ok & !([b_p == a_col] & [d_p == c_col])
+                for i in 0..b_step {
+                    b.cx(a_col[i], b_p[i]);
+                    b.cx(c_col[i], d_p[i]);
+                }
+                b.cx(prev_ok, ok[s]);
+                let mut eq_ctrls = Vec::with_capacity(1 + 2 * b_step);
+                eq_ctrls.push(prev_ok);
+                for &q in &b_p { b.x(q); eq_ctrls.push(q); }
+                for &q in &d_p { b.x(q); eq_ctrls.push(q); }
+                mcx_pool(b, &eq_ctrls, ok[s], &e_pool, p_reg);
+                for &q in &d_p { b.x(q); }
+                for &q in &b_p { b.x(q); }
+                for i in 0..b_step {
+                    b.cx(a_col[i], b_p[i]);
+                    b.cx(c_col[i], d_p[i]);
+                }
+
+                if s + 1 == m_lim {
+                    // Final step (qs_w == 1): exact q_s == ok[s] -> ZERO u//v division, ZERO b_p/d_p update!
+                    ge_probe_pool(b, &dw_reg, &v_reg, e_hist[s][0], Some(ok[s]), c0, &e_pool, p_reg);
+                    cadd_fast(b, ok[s], &b_pl, &a_pl, b_step, c0, h, &e_pool, p_reg);
+                    add_const_1_pool(b, &b_pl, Some(e_hist[s][0]), false, &e_pool, p_reg);
+                    cswap_regs(b, ok[s], &a_pl, &b_pl);
+                    continue;
+                }
+
+                // Borrow q_sl from fut_all[..qs_w]; lend e_hist[s] + fut_all[qs_w..] as u_pad during u//v & q_sl erase!
+                let q_sl = &fut_all[..qs_w];
+                let rem_fut = &fut_all[qs_w..];
+                let mut u_pad: Vec<QubitId> = Vec::with_capacity(e_hist[s].len() + rem_fut.len());
+                u_pad.extend_from_slice(&e_hist[s]);
+                u_pad.extend_from_slice(rem_fut);
+                let mut u_pool = Vec::with_capacity(base_p2_pool.len() + u_pad.len());
+                u_pool.extend_from_slice(base_p2_pool);
+                u_pool.extend_from_slice(&u_pad);
+
+                div_rem_nr_with_pad(b, &u_reg, &v_reg, q_sl, Some(ok[s]), c0, h, base_p2_pool, p_reg, &u_pad);
+                if s >= 1 {
+                    add_prod_signed(b, &b_pl, &a_pl, q_sl, false, c0, h, &u_pool, p_reg);
+                }
+
+                // Update (b_p, d_p) and erase q_sl -> |0> BEFORE dividing dw // v!
+                if s == 0 {
+                    cswap_regs(b, ok[0], &b_p, q_sl);
+                } else if s == 1 {
+                    let tmp_s1 = rem_fut[0];
+                    let mut pad_s1: Vec<QubitId> = Vec::with_capacity(e_hist[1].len() + rem_fut.len() - 1);
+                    pad_s1.extend_from_slice(&e_hist[1]);
+                    pad_s1.extend_from_slice(&rem_fut[1..]);
+                    let mut pool_s1 = Vec::with_capacity(base_p2_pool.len() + pad_s1.len());
+                    pool_s1.extend_from_slice(base_p2_pool);
+                    pool_s1.extend_from_slice(&pad_s1);
+                    let mut d_ctrls = Vec::with_capacity(b_step);
+                    d_ctrls.push(ok[1]);
+                    for &q in &d_p[1..] { b.x(q); d_ctrls.push(q); }
+                    mcx_pool(b, &d_ctrls, tmp_s1, &pool_s1, p_reg);
+                    for &q in &d_p[1..] { b.x(q); }
+                    b.cx(tmp_s1, b_p[0]);
+                    div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[1]), c0, h, base_p2_pool, p_reg, &pad_s1);
+                    add_const_1_pool(b, &b_p, Some(tmp_s1), false, &pool_s1, p_reg);
+                    let mut d_ctrls2 = Vec::with_capacity(b_step);
+                    d_ctrls2.push(ok[1]);
+                    for &q in &d_p[1..] { b.x(q); d_ctrls2.push(q); }
+                    mcx_pool(b, &d_ctrls2, tmp_s1, &pool_s1, p_reg);
+                    for &q in &d_p[1..] { b.x(q); }
+                } else {
+                    div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[s]), c0, h, base_p2_pool, p_reg, &u_pad);
+                }
+
+                // Now q_sl is back to |0> -> full fut_all available for dw // v!
+                div_rem_nr_with_pad(b, &dw_reg, &v_reg, &e_hist[s], Some(ok[s]), c0, h, base_p2_pool, p_reg, &fut_all);
+                let eh = &e_hist[s];
+                if s == 0 {
+                    for i in 0..eh.len() { b.cx(eh[i], b_pl[i]); }
+                } else {
+                    add_uncontrolled_tail(b, false, &b_pl[..eh.len()], eh, &b_pl[eh.len()..], c0, h, &e_pool, p_reg);
+                }
+
+                cswap_regs(b, ok[s], &u_reg, &v_reg);
+                cswap_regs(b, ok[s], &b_p, &d_p);
+                cswap_regs(b, ok[s], &a_pl, &b_pl);
+            }
+        };
+
+        b.begin();
+        run_p2(b, &p2_pool);
+        let part2 = b.end();
+        b.play(&part2, false);
+        for i in 0..b_step {
+            b.cx(a_pl[i], a_pl_col[i]);
+            b.cx(b_pl[i], b_pl_col[i]);
+        }
+        b.play(&part2, true);
+
+        b.free_n(&p2_extra);
+        for eh in e_hist.iter().rev() { b.free_n(eh); }
+        b.free_n(&ok);
+        b.free_n(&b_pl);
+        b.free_n(&a_pl);
+        b.free_n(&d_p);
+        b.free_n(&b_p);
+
+        dw_prep(b, &dw_ext, true);
+        b.free_n(&dw_ext);
+    } else {
+        let dw_ext = b.alloc_n(w + guard);
+        dw_prep(b, &dw_ext, false);
+        let dw_reg = &dw_ext[guard..];
+
+        let b_p = b.alloc_n(b_step);
+        let d_p = b.alloc_n(b_step);
+        let a_pl = b.alloc_n(b_step);
+        let b_pl = b.alloc_n(b_step);
+        let ok = b.alloc_n(m_lim);
+        let q_tmp = b.alloc_n(b_step);
+        let e_hist: Vec<Vec<QubitId>> = (0..m_lim).map(|s| b.alloc_n(fib_e_bits(b_step, s))).collect();
+        let tmp = b.alloc();
+
+        let p2_extra = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(pf_min_qt));
+        let mut p2_pool = pool.to_vec();
+        p2_pool.extend_from_slice(&p2_extra);
+        let base_p2_pool = &p2_pool;
+
+        b.begin();
+        b.cx(step0_ok, d_p[0]);
+
+        for s in 0..m_lim {
+            let qs_w = fib_e_bits(b_step, s);
+            let q_sl = &q_tmp[..qs_w];
+            let mut free_pad: Vec<QubitId> = Vec::with_capacity((b_step - qs_w) + e_fib + m_lim);
+            free_pad.extend_from_slice(&q_tmp[qs_w..]);
+            for future_e in &e_hist[s + 1..] {
+                free_pad.extend_from_slice(future_e);
+            }
+            free_pad.extend_from_slice(&ok[s + 1..]);
+            let mut s_pool = Vec::with_capacity(base_p2_pool.len() + free_pad.len());
+            s_pool.extend_from_slice(base_p2_pool);
+            s_pool.extend_from_slice(&free_pad);
+            let pool = &s_pool;
+            let prev_ok = if s == 0 { step0_ok } else { ok[s - 1] };
+            // ok[s] = prev_ok & !([b_p == a_col] & [d_p == c_col])
+            for i in 0..b_step {
+                b.cx(a_col[i], b_p[i]);
+                b.cx(c_col[i], d_p[i]);
+            }
+            b.cx(prev_ok, ok[s]);
+            let mut eq_ctrls = Vec::with_capacity(1 + 2 * b_step);
+            eq_ctrls.push(prev_ok);
+            for &q in &b_p { b.x(q); eq_ctrls.push(q); }
+            for &q in &d_p { b.x(q); eq_ctrls.push(q); }
+            mcx_pool(b, &eq_ctrls, ok[s], pool, p_reg);
+            for &q in &d_p { b.x(q); }
+            for &q in &b_p { b.x(q); }
+            for i in 0..b_step {
+                b.cx(a_col[i], b_p[i]);
+                b.cx(c_col[i], d_p[i]);
+            }
+
+            // Divide u // v and dw // v gated directly on ok[s] (no rejected steps to undo!)
+            div_rem_nr_with_pad(b, &u_reg, &v_reg, q_sl, Some(ok[s]), c0, h, base_p2_pool, p_reg, &free_pad);
+            if s + 1 == m_lim && e_hist[s].len() == 1 {
+                ge_probe_pool(b, &dw_reg, &v_reg, e_hist[s][0], Some(ok[s]), c0, pool, p_reg);
+            } else {
+                div_rem_nr_with_pad(b, &dw_reg, &v_reg, &e_hist[s], Some(ok[s]), c0, h, base_p2_pool, p_reg, &free_pad);
+            }
+
+            let eh = &e_hist[s];
+            if s == 0 {
+                for i in 0..eh.len() { b.cx(eh[i], b_pl[i]); }
+            } else {
+                add_prod_signed(b, &b_pl, &a_pl, q_sl, false, c0, h, pool, p_reg);
+                add_uncontrolled_tail(b, false, &b_pl[..eh.len()], eh, &b_pl[eh.len()..], c0, h, pool, p_reg);
+            }
+
+            // Update (b_p, d_p) and erase q_sl -> |0>
+            if s == 0 {
+                cswap_regs(b, ok[0], &b_p, q_sl);
+            } else if s == 1 {
+                let mut d_ctrls = Vec::with_capacity(b_step);
+                d_ctrls.push(ok[1]);
+                for &q in &d_p[1..] { b.x(q); d_ctrls.push(q); }
+                mcx_pool(b, &d_ctrls, tmp, pool, p_reg);
+                for &q in &d_p[1..] { b.x(q); }
+                b.cx(tmp, b_p[0]);
+                div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[1]), c0, h, base_p2_pool, p_reg, &free_pad);
+                add_const_1_pool(b, &b_p, Some(tmp), false, pool, p_reg);
+                let mut d_ctrls2 = Vec::with_capacity(b_step);
+                d_ctrls2.push(ok[1]);
+                for &q in &d_p[1..] { b.x(q); d_ctrls2.push(q); }
+                mcx_pool(b, &d_ctrls2, tmp, pool, p_reg);
+                for &q in &d_p[1..] { b.x(q); }
+            } else {
+                div_rem_nr_inv_zero_q_with_pad(b, &b_p, &d_p, q_sl, Some(ok[s]), c0, h, base_p2_pool, p_reg, &free_pad);
+            }
+
+            cswap_regs(b, ok[s], &u_reg, &v_reg);
+            cswap_regs(b, ok[s], &b_p, &d_p);
+            cswap_regs(b, ok[s], &a_pl, &b_pl);
+        }
+
+        let part2 = b.end();
+        b.play(&part2, false);
+        for i in 0..b_step {
+            b.cx(a_pl[i], a_pl_col[i]);
+            b.cx(b_pl[i], b_pl_col[i]);
+        }
+        b.play(&part2, true);
+
+        b.free_n(&p2_extra);
+        b.free(tmp);
+        for eh in e_hist.iter().rev() { b.free_n(eh); }
+        b.free_n(&q_tmp);
+        b.free_n(&ok);
+        b.free_n(&b_pl);
+        b.free_n(&a_pl);
+        b.free_n(&d_p);
+        b.free_n(&b_p);
+
+        dw_prep(b, &dw_ext, true);
+        b.free_n(&dw_ext);
+    }
+
+    if use_direct_v {
+        prep_all(b, &v_storage, &u_ext, None, true);
+        b.free_n(&u_ext);
+        b.free_n(&v_storage);
+    } else {
+        u_prep(b, &u_ext, true);
+        b.free_n(&u_ext);
+        do_v(b, &v_storage);
+        b.free_n(&v_storage);
+    }
+    (a_pl_col, b_pl_col, false)
+}
+
+/// Stage 5 of `h_col_pl`: exact in-place reverse Euclid on `(q_sl = t_{jp}, y_sl = t_{jp-1})`
+/// AND simultaneous `L`-only unwind on `(l_work, l_sign)` stopping at `y_sl < Tprev`
+/// -> erases `(a_col, c_col, m_par_col, a_pl_col, b_pl_col)` to `|0>`, then restores `(q_sl, y_sl, l_work, l_sign)`!
+pub fn stage5_reverse_euclid_uncompute_pl(
+    b: &mut B,
+    q_reg: &[QubitId],    // len ti, holds t_{jp}
+    y_reg: &[QubitId],    // len ti, holds t_{jp-1}
+    l_work: &[QubitId],   // len ti + 2, holds |L_{jp-1}|
+    l_sign: QubitId,      // sign bit of L_{jp-1}
+    sign_lane: QubitId,   // holds (jp - 1) & 1
+    tprev: usize,
+    ti: usize,
+    b_step: usize,
+    m_lim: usize,
+    a_col: &[QubitId],
+    c_col: &[QubitId],
+    c_p_col: Option<&[QubitId]>,
+    m_par_col: QubitId,
+    a_pl_col: &[QubitId],
+    b_pl_col: &[QubitId],
+    tie_mode: TieMode,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty_l: &[QubitId], // len >= ti + 5, disjoint from q_reg, y_reg, l_work, l_sign, pool, c0, h
+) {
+    stage5_reverse_euclid_uncompute_pl_inner(
+        b, q_reg, y_reg, l_work, l_sign, sign_lane,
+        tprev, ti, b_step, m_lim, a_col, c_col, c_p_col, m_par_col, a_pl_col, b_pl_col,
+        tie_mode, false, c0, h, pool, dirty_l,
+    );
+}
+
+fn stage5_reverse_euclid_uncompute_pl_inner(
+    b: &mut B,
+    q_reg: &[QubitId],
+    y_reg: &[QubitId],
+    l_work: &[QubitId],
+    l_sign: QubitId,
+    sign_lane: QubitId,
+    tprev: usize,
+    ti: usize,
+    b_step: usize,
+    m_lim: usize,
+    a_col: &[QubitId],
+    c_col: &[QubitId],
+    c_p_col: Option<&[QubitId]>,
+    m_par_col: QubitId,
+    a_pl_col: &[QubitId],
+    b_pl_col: &[QubitId],
+    tie_mode: TieMode,
+    l_already_twos_comp: bool,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty_l: &[QubitId],
+) {
+    let tprev_cut = if tprev > 0 { tprev } else { 1 };
+    let mut l_ext: Vec<QubitId> = Vec::with_capacity(ti + 3);
+    l_ext.extend_from_slice(l_work);
+    l_ext.push(l_sign);
+
+    // Hoist k_odd_q probe BEFORE allocating ra..rd/e_hist to save 24+ Q!
+    let k_odd_q = if tie_mode == TieMode::ExactFromLowProbe { Some(b.alloc()) } else { None };
+    if let Some(kq) = k_odd_q {
+        let p_lp = b.alloc_n(extra_pool(b, lehmer_q_cap(), 6 * q_reg.len() + 38, 32).max(1));
+        low_euclid_parity_probe(b, q_reg, y_reg, kq, c0, h, &p_lp, dirty_l);
+        b.free_n(&p_lp);
+    }
+    let cap = lehmer_q_cap();
+    let hist_sum: usize = (0..m_lim).map(|s| fib_e_bits(b_step, s)).sum();
+    let mut s5_min_qh = 1usize;
+    let mut s5_min_qt = 1usize;
+    for s in 0..m_lim {
+        let qs_w = fib_e_bits(b_step, s);
+        let future_e: usize = (s + 1..m_lim).map(|k| fib_e_bits(b_step, k)).sum();
+        let fut_ok = m_lim - 1 - s;
+        s5_min_qh = s5_min_qh.max((qs_w + 1).saturating_sub(2 * future_e + fut_ok));
+        s5_min_qt = s5_min_qt.max((qs_w + 1).saturating_sub((b_step - qs_w) + future_e + fut_ok));
+    }
+    // Deleted a_rec + b_rec (-2*b_step Q!): subtract directly from a_pl_col/b_pl_col ONCE on forward pass!
+    let body_qh = 4 * b_step + m_lim + 2 * hist_sum + 3;
+    let avail_qh = cap.saturating_sub(b.live as usize + body_qh) + pool.len();
+    let use_q_hist = (b.live as usize + body_qh + s5_min_qh) <= cap && (avail_qh + 4 >= ti || b_step <= 2);
+
+    let ra = b.alloc_n(b_step);
+    let rb = b.alloc_n(b_step);
+    let rc = b.alloc_n(b_step);
+    let rd = b.alloc_n(b_step);
+    let m_par_s5 = b.alloc();
+    let s_cur_neg = b.alloc();
+    let ok = b.alloc_n(m_lim);
+    let q_hist: Vec<Vec<QubitId>> = if use_q_hist {
+        (0..m_lim).map(|s| b.alloc_n(fib_e_bits(b_step, s))).collect()
+    } else {
+        vec![]
+    };
+    let q_tmp = if use_q_hist { vec![] } else { b.alloc_n(b_step) };
+    let e_hist: Vec<Vec<QubitId>> = (0..m_lim).map(|s| b.alloc_n(fib_e_bits(b_step, s))).collect();
+    let g_tmp = b.alloc(); // disjoint from q_ge (reused after forward pass -> -1 Q!)
+    let q_ge = g_tmp;
+    let s5_min = if use_q_hist { s5_min_qh } else { s5_min_qt };
+    let s5_extra = b.alloc_n(extra_pool(b, cap, 0, 256).max(s5_min));
+    let mut s5_pool = pool.to_vec();
+    s5_pool.extend_from_slice(&s5_extra);
+    let base_s5_pool = &s5_pool;
+
+    let sub_q_with_tie = |b: &mut B, tp: &[QubitId]| match tie_mode {
+        TieMode::ExactFromParity => {
+            b.x(c0);
+            b.cx(s_cur_neg, c0);
+            add_uncontrolled_tail(b, true, &l_ext[..ti], q_reg, &l_ext[ti..], c0, h, tp, dirty_l);
+            b.cx(s_cur_neg, c0);
+            b.x(c0);
+        }
+        TieMode::ExternalParity(kp) => {
+            b.cx(kp, c0);
+            add_uncontrolled_tail(b, true, &l_ext[..ti], q_reg, &l_ext[ti..], c0, h, tp, dirty_l);
+            b.cx(kp, c0);
+        }
+        TieMode::ExactFromLowProbe => {
+            let kq = k_odd_q.unwrap();
+            b.cx(kq, c0);
+            add_uncontrolled_tail(b, true, &l_ext[..ti], q_reg, &l_ext[ti..], c0, h, tp, dirty_l);
+            b.cx(kq, c0);
+        }
+        TieMode::Zero | TieMode::Step0LowProbeOnly | TieMode::Step0ExternalAndUncompute(_) => {
+            add_uncontrolled_tail(b, true, &l_ext[..ti], q_reg, &l_ext[ti..], c0, h, tp, dirty_l);
+        }
+    };
+    let neg_with_tie = |b: &mut B, tp: &[QubitId]| match tie_mode {
+        TieMode::ExactFromParity => {
+            for &q in &l_ext { b.x(q); }
+            add_const_1_pool(b, &l_ext, Some(s_cur_neg), false, tp, dirty_l);
+        }
+        TieMode::ExternalParity(kp) => {
+            for &q in &l_ext { b.x(q); }
+            b.x(kp);
+            add_const_1_pool(b, &l_ext, Some(kp), false, tp, dirty_l);
+            b.x(kp);
+        }
+        TieMode::ExactFromLowProbe => {
+            let kq = k_odd_q.unwrap();
+            for &q in &l_ext { b.x(q); }
+            b.x(kq);
+            add_const_1_pool(b, &l_ext, Some(kq), false, tp, dirty_l);
+            b.x(kq);
+        }
+        TieMode::Zero | TieMode::Step0LowProbeOnly | TieMode::Step0ExternalAndUncompute(_) => {
+            neg_mod2k_pool(b, &l_ext, None, tp, dirty_l);
+        }
+    };
+
+    let do_init = |b: &mut B, bp: &[QubitId]| {
+        b.cx(sign_lane, s_cur_neg);
+        b.x(s_cur_neg);
+        if !l_already_twos_comp {
+            neg_mod2k_pool(b, l_work, Some(l_sign), bp, dirty_l);
+            neg_mod2k_pool(b, &l_ext, Some(s_cur_neg), bp, dirty_l);
+        }
+        add_uncontrolled_tail(b, false, &l_ext[..ti], y_reg, &l_ext[ti..], c0, h, bp, dirty_l);
+        b.x(ra[0]);
+        b.x(rd[0]);
+    };
+
+    const FIB_S5: [usize; 18] = [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597];
+    let run_step = |b: &mut B, s: usize, erase_pl: bool, bp: &[QubitId]| {
+        let qs_w = fib_e_bits(b_step, s);
+        let q_sl: &[QubitId] = if use_q_hist { &q_hist[s] } else { &q_tmp[..qs_w] };
+        let f_sh = (usize::BITS - 1 - FIB_S5[(s + 2).min(17)].leading_zeros()) as usize;
+        let y_w_s = ti.saturating_sub(f_sh).max(tprev_cut).min(ti);
+        let y_zeros = &y_reg[y_w_s..ti];
+        let mut free_pad: Vec<QubitId> = Vec::with_capacity(2 * hist_sum + m_lim + y_zeros.len());
+        if use_q_hist {
+            for qh in &q_hist[s + 1..] { free_pad.extend_from_slice(qh); }
+        } else {
+            free_pad.extend_from_slice(&q_tmp[qs_w..]);
+        }
+        for future_e in &e_hist[s + 1..] {
+            free_pad.extend_from_slice(future_e);
+        }
+        free_pad.extend_from_slice(&ok[s + 1..]);
+        free_pad.extend_from_slice(y_zeros);
+
+        let mut u_pad: Vec<QubitId> = Vec::with_capacity(free_pad.len() + e_hist[s].len());
+        u_pad.extend_from_slice(&free_pad);
+        u_pad.extend_from_slice(&e_hist[s]);
+        let mut u_pool = Vec::with_capacity(bp.len() + u_pad.len());
+        u_pool.extend_from_slice(bp);
+        u_pool.extend_from_slice(&u_pad);
+
+        let mut s_pool = Vec::with_capacity(bp.len() + free_pad.len());
+        s_pool.extend_from_slice(bp);
+        s_pool.extend_from_slice(&free_pad);
+        let pool = &s_pool;
+
+        if tprev_cut < y_w_s {
+            nz_probe_pool(b, &y_reg[tprev_cut..y_w_s], ok[s], None, &u_pool, dirty_l);
+        }
+        if s + 1 == m_lim && qs_w == 1 && s >= 2 {
+            sub_q_with_tie(b, &u_pool);
+            add_uncontrolled_tail(b, false, &l_ext[..y_w_s], &y_reg[..y_w_s], &l_ext[y_w_s..], c0, h, &u_pool, dirty_l);
+            b.x(l_ext[ti + 2]);
+            b.and_c(ok[s], l_ext[ti + 2], g_tmp);
+            ge_probe_pool(b, &l_ext[..ti + 2], &y_reg[..y_w_s], e_hist[s][0], Some(g_tmp), c0, pool, dirty_l);
+            b.and_u(ok[s], l_ext[ti + 2], g_tmp);
+            b.x(l_ext[ti + 2]);
+            if erase_pl {
+                csub_fast(b, e_hist[s][0], a_pl_col, &ra, b_step, c0, h, pool, dirty_l);
+                csub_fast(b, e_hist[s][0], b_pl_col, &rc, b_step, c0, h, pool, dirty_l);
+            }
+            cadd_fast(b, ok[s], &rb, &ra, b_step, c0, h, pool, dirty_l);
+            cadd_fast(b, ok[s], &rd, &rc, b_step, c0, h, pool, dirty_l);
+            cswap_regs(b, ok[s], &ra, &rb);
+            cswap_regs(b, ok[s], &rc, &rd);
+            b.cx(ok[s], m_par_s5);
+            b.cx(ok[s], s_cur_neg);
+            if let Some(kq) = k_odd_q { b.cx(ok[s], kq); }
+            if let TieMode::ExternalParity(kp) = tie_mode { b.cx(ok[s], kp); }
+            return;
+        }
+        div_rem_nr_with_pad(b, q_reg, &y_reg[..y_w_s], q_sl, Some(ok[s]), c0, h, bp, dirty_l, &u_pad);
+
+        // UNGATED Telescoped W = Z_s - t_{k-1} - tie_bit (tie_bit folded into c0 for 0 extra T!)
+        sub_q_with_tie(b, &u_pool);
+
+        b.x(l_ext[ti + 2]);
+        b.and_c(ok[s], l_ext[ti + 2], g_tmp);
+        div_rem_nr_with_pad(b, &l_ext[..ti + 2], &y_reg[..y_w_s], &e_hist[s], Some(g_tmp), c0, h, bp, dirty_l, &free_pad);
+        b.and_u(ok[s], l_ext[ti + 2], g_tmp);
+        b.x(l_ext[ti + 2]);
+
+        // Advance Z_s -> Z_{s+1} = -(W + tie_bit - y_reg) = ~((W - y_reg)) + (1 - tie_bit) (0 extra T for tie!)
+        if s + 1 < m_lim {
+            add_uncontrolled_tail(b, true, &l_ext[..y_w_s], &y_reg[..y_w_s], &l_ext[y_w_s..], c0, h, pool, dirty_l);
+            neg_with_tie(b, pool);
+        }
+
+        // Directly erase a_pl_col -= e_hist[s] * ra, b_pl_col -= e_hist[s] * rc ONCE on forward pass (0 a_rec/b_rec!)
+        if erase_pl {
+            if s == 0 {
+                add_uncontrolled_tail(b, true, a_pl_col, &e_hist[0], &[], c0, h, pool, dirty_l);
+            } else if s == 1 {
+                add_prod_signed(b, a_pl_col, &ra, &e_hist[1], true, c0, h, pool, dirty_l);
+                add_uncontrolled_tail(b, true, &b_pl_col[..e_hist[1].len()], &e_hist[1], &b_pl_col[e_hist[1].len()..], c0, h, pool, dirty_l);
+            } else {
+                add_prod_signed(b, a_pl_col, &ra, &e_hist[s], true, c0, h, pool, dirty_l);
+                add_prod_signed(b, b_pl_col, &rc, &e_hist[s], true, c0, h, pool, dirty_l);
+            }
+        }
+
+        cswap_regs(b, ok[s], &q_reg[..y_w_s], &y_reg[..y_w_s]);
+        if use_q_hist {
+            if s == 0 {
+                for i in 0..q_sl.len().min(b_step) { b.cx(q_sl[i], rb[i]); }
+            } else if s == 1 {
+                add_prod_signed(b, &rb, &ra, q_sl, false, c0, h, pool, dirty_l);
+                for i in 0..q_sl.len().min(b_step) { b.cx(q_sl[i], rd[i]); }
+            } else {
+                add_prod_signed(b, &rb, &ra, q_sl, false, c0, h, pool, dirty_l);
+                add_prod_signed(b, &rd, &rc, q_sl, false, c0, h, pool, dirty_l);
+            }
+        } else if s == 0 {
+            cswap_regs(b, ok[0], &rb, q_sl);
+        } else if s == 1 {
+            add_prod_signed(b, &rb, &ra, q_sl, false, c0, h, pool, dirty_l);
+            cswap_regs(b, ok[1], &rd[..qs_w], q_sl);
+        } else {
+            add_prod_signed(b, &rd, &rc, q_sl, false, c0, h, pool, dirty_l);
+            div_rem_nr_inv_zero_q_with_pad(b, &rb, &ra, q_sl, Some(ok[s]), c0, h, bp, dirty_l, &free_pad);
+        }
+        cswap_regs(b, ok[s], &ra, &rb);
+        cswap_regs(b, ok[s], &rc, &rd);
+        b.cx(ok[s], m_par_s5);
+        b.cx(ok[s], s_cur_neg);
+        if let Some(kq) = k_odd_q { b.cx(ok[s], kq); }
+        if let TieMode::ExternalParity(kp) = tie_mode { b.cx(ok[s], kp); }
+    };
+
+    // Forward pass (simultaneously zeroes a_pl_col & b_pl_col -> |0>!)
+    // Keep Stage 5 pools strictly disjoint from output cols (a_col, c_col, c_p_col, m_par_col, a_pl_col, b_pl_col)
+    // so any rare S1.0/S1.1 mismatch residual can never be silently reset by Hmr(and_u) into a cl=0 phase-only failure!
+    b.begin();
+    do_init(b, base_s5_pool);
+    let init_rec = b.end();
+    b.play(&init_rec, false);
+    for s in 0..m_lim {
+        run_step(b, s, true, base_s5_pool);
+    }
+
+    // Erase (a_col, c_col, c_p_col, m_par_col) -> |0>!
+    nz_probe_pool(b, &q_reg[tprev_cut..], q_ge, None, base_s5_pool, dirty_l);
+    for i in 0..b_step {
+        b.ccx(q_ge, rc[i], a_col[i]);
+        b.ccx(q_ge, ra[i], c_col[i]);
+    }
+    if let Some(cp) = c_p_col {
+        for i in 0..b_step {
+            b.ccx(q_ge, rb[i], cp[i]);
+        }
+    }
+    b.cx(q_ge, m_par_col);
+    b.ccx(q_ge, m_par_s5, m_par_col);
+    nz_probe_pool(b, &q_reg[tprev_cut..], q_ge, None, base_s5_pool, dirty_l);
+
+    // Reverse pass (exact mirror of forward pass minus erase_pl, using strictly disjoint base_s5_pool!)
+    for s in (0..m_lim).rev() {
+        b.begin();
+        run_step(b, s, false, base_s5_pool);
+        let step_rec = b.end();
+        b.play(&step_rec, true);
+    }
+    b.play(&init_rec, true);
+
+    b.free_n(&s5_extra);
+    b.free(g_tmp);
+    for eh in e_hist.iter().rev() { b.free_n(eh); }
+    b.free_n(&q_tmp);
+    for qh in q_hist.iter().rev() { b.free_n(qh); }
+    b.free_n(&ok);
+    b.free(s_cur_neg);
+    b.free(m_par_s5);
+    b.free_n(&rd);
+    b.free_n(&rc);
+    b.free_n(&rb);
+    b.free_n(&ra);
+    if let Some(kq) = k_odd_q {
+        let p_lp = b.alloc_n(extra_pool(b, lehmer_q_cap(), 6 * q_reg.len() + 38, 32).max(1));
+        low_euclid_parity_probe(b, q_reg, y_reg, kq, c0, h, &p_lp, dirty_l);
+        b.free_n(&p_lp);
+        b.free(kq);
+    }
+}
+
+/// Complete Macro-Block Payload Column `h_col_pl` (default `ExactFromParity`, no extra parity lane).
+pub fn h_col_pl(
+    b: &mut B,
+    ring: &[QubitId],  // exact len 256!
+    q_reg: &[QubitId], // len >= ti
+    p_reg: &[QubitId], // exact len 259!
+    cs: &ColSpec,
+    sign_lane: QubitId,
+) {
+    h_col_pl_mode(b, ring, q_reg, p_reg, cs, sign_lane, None, TieMode::ExactFromParity);
+}
+
+/// Parameterized Macro-Block Payload Column `h_col_pl_mode`:
+///   - `s_parity`: parity lane controlling `s_k` sign of `L` (flipped by `m_par_col`)
+///   - `extra_par`: optional second parity lane also flipped by `m_par_col` (tracks `s_y` during `T1`'s `H_pl^{-1}`)
+///   - `tie_mode`: `ExactFromParity`, `Zero`, or `ExactFromLowProbe`
+pub fn h_col_pl_mode(
+    b: &mut B,
+    ring: &[QubitId],  // exact len 256!
+    q_reg: &[QubitId], // len >= ti
+    p_reg: &[QubitId], // exact len 259!
+    cs: &ColSpec,
+    sign_lane: QubitId,
+    extra_par: Option<QubitId>,
+    tie_mode: TieMode,
+) {
+    assert_eq!(ring.len(), 256);
+    assert_eq!(p_reg.len(), 259);
+    let (tprev, ti, b_step, w, q0_bits, m_lim, emax, tail) =
+        (cs.tprev, cs.ti, cs.b_step, cs.w, cs.q0_bits, cs.m_lim, cs.emax, cs.tail);
+    let a_len = 256 - tprev;
+    let r_sl: Vec<QubitId> = ring[0..a_len].to_vec();
+    let y_base: Vec<QubitId> = (0..tprev).map(|k| ring[255 - k]).collect();
+    let q_sl: Vec<QubitId> = q_reg[0..ti].to_vec();
+    let d_base: &[QubitId] = &p_reg[0..a_len];
+    let l_sign = p_reg[258];
+
+    let c0 = b.alloc();
+    let h = b.alloc();
+    let step0_ok = b.alloc();
+
+    // dirty_l: disjoint from l_work, l_sign, y_sl, q_sl, pool, c0, h (uses r_sl + d_base -> >= 256 wires!)
+    let mut dirty_l: Vec<QubitId> = Vec::with_capacity(2 * a_len);
+    dirty_l.extend_from_slice(&r_sl);
+    dirty_l.extend_from_slice(d_base);
+
+    let t0 = b.tof;
+    // Allocate y_ovf BEFORE Step 1.0 at tprev == 0 (since t_1 = 1 lands in y_ovf[0]!);
+    // for B >= 3, ONLY the low (b_step - 2) bits of l_pad survive Step 0 -> defer top 2 bits until AFTER S1.1 (-2 Q at S1.1 peak!).
+    let mut y_ovf = if tprev == 0 { b.alloc_n(b_step) } else { vec![] };
+    let mut l_pad = if b_step >= 3 { b.alloc_n(b_step - 2) } else { vec![] };
+
+    // --- Stage 1.0: Step 0 on (r, t) + Step 0 (k = j) on (d, L) ---
+    let w0 = if tprev >= 126 { 20usize } else if tprev >= 123 { 21usize } else if tprev >= 121 { 22usize } else if tprev >= 118 { 23usize } else if tprev >= 111 { 24usize } else if tprev >= 104 { 25usize } else if tprev >= 97 { 26usize } else if tprev >= 45 { 27usize } else { 28usize };
+    let w0 = w0.max(26);
+
+    step0_predict_and_advance_pl(
+        b, &r_sl, &y_base,
+        if tprev == 0 { Some(&y_ovf) } else { None },
+        &q_sl, p_reg,
+        if b_step >= 3 { Some(&l_pad) } else { None },
+        tprev, ti, w0, q0_bits, step0_ok, sign_lane, tie_mode, c0, h, &dirty_l,
+    );
+    let t1 = b.tof; let p1 = b.peak;
+
+    // For B == 1, allocate l_pad now; for B >= 2, defer remaining l_pad (top 2 bits!) AND y_ovf until AFTER S1.1 (-2 Q at S1.1 peak!)
+    if b_step == 1 {
+        l_pad = b.alloc_n(1);
+    }
+
+    // l_work for B == 1 only (rebuilt for B >= 2 after S1.1 allocates remaining l_pad!)
+    let mut l_work: Vec<QubitId> = Vec::with_capacity(ti + 2);
+    for k in 0..(tprev + 2) { l_work.push(p_reg[257 - k]); }
+    l_work.extend_from_slice(&l_pad);
+
+    // === ULTRA-LEAN B == 1 FAST PATH (ZERO Lehmer loop, ZERO Stage 5 reverse Euclid!) ===
+    if b_step == 1 {
+        if tprev >= 1 { y_ovf = b.alloc_n(1); }
+        let mut y_sl: Vec<QubitId> = Vec::with_capacity(ti);
+        y_sl.extend_from_slice(&y_base);
+        y_sl.extend_from_slice(&y_ovf);
+        let mut dirty_d: Vec<QubitId> = Vec::with_capacity(2 * ti + tprev + b_step + 3);
+        dirty_d.extend_from_slice(&y_sl);
+        dirty_d.extend_from_slice(&q_sl);
+        dirty_d.extend_from_slice(&p_reg[a_len..]);
+        dirty_d.extend_from_slice(&l_pad);
+        let m_p = b.alloc();
+        // 1. Compute m_p = step0_ok & [y_sl + q_sl < 2^{ti}] & [bit 257 of r_sl * (2*q_sl + y_sl) == 0]
+        {
+            let sum_ovf = b.alloc();
+            let sum_fits = b.alloc();
+            let acc = b.alloc_n(40);
+            let p_b1 = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            let mut y_ext = Vec::with_capacity(ti + 1);
+            y_ext.extend_from_slice(&y_sl);
+            y_ext.push(sum_ovf);
+
+            b.begin();
+            cadd_fast(b, step0_ok, &y_ext, &q_sl, ti + 1, c0, h, &p_b1, p_reg);
+            b.x(sum_ovf);
+            b.and_c(step0_ok, sum_ovf, sum_fits);
+            b.x(sum_ovf);
+            // When sum_fits == 1: y_ext = y_sl + q_sl < 2^{ti} (sum_ovf == 0), so y_ext + q_sl = 2*q_sl + y_sl < 2^{ti+1}!
+            cadd_fast(b, sum_fits, &y_ext, &q_sl, ti + 1, c0, h, &p_b1, p_reg);
+            top_prod_acc_signed_zero_out(b, &acc, &r_sl, &y_ext, 258 - 40, false, c0, h, &p_b1, p_reg);
+            let b1_rec = b.end();
+
+            b.play(&b1_rec, false);
+            b.x(acc[39]);
+            b.ccx(sum_fits, acc[39], m_p);
+            b.x(acc[39]);
+            b.play(&b1_rec, true);
+
+            b.free_n(&p_b1);
+            b.free_n(&acc);
+            b.free(sum_fits);
+            b.free(sum_ovf);
+        }
+
+        // 2. Compute e_bit = m_p & [d_j * t_j + r_j * t_{j+1} >= p] (Corollary 1c: exact 1-bit payload criterion without r_{j+1}!)
+        let e_bit = b.alloc();
+        {
+            let w_e = 40usize; // 40-bit signed -> < 2^{-39} even under large q0!
+            let u_ext = b.alloc_n(w_e + 1); // u_ext[w_e] is overflow bit >= 2^{256}
+            let p_e = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            let mut dirty_e1: Vec<QubitId> = Vec::with_capacity(ti + tprev + 10);
+            dirty_e1.extend_from_slice(&q_sl);
+            dirty_e1.extend_from_slice(&p_reg[a_len..]);
+            dirty_e1.extend_from_slice(&l_pad);
+            let mut dirty_e2: Vec<QubitId> = Vec::with_capacity(a_len + tprev + 10);
+            dirty_e2.extend_from_slice(d_base);
+            dirty_e2.extend_from_slice(&p_reg[a_len..]);
+            dirty_e2.extend_from_slice(&l_pad);
+
+            b.begin();
+            top_prod_acc_signed_zero_out(b, &u_ext, &y_sl, d_base, 256 - w_e, false, c0, h, &p_e, &dirty_e1);
+            top_prod_acc_signed(b, &u_ext, &r_sl, &q_sl, 256 - w_e, false, c0, h, &p_e, &dirty_e2);
+            let e_rec = b.end();
+
+            b.play(&e_rec, false);
+            b.ccx(m_p, u_ext[w_e], e_bit);
+            b.play(&e_rec, true);
+
+            b.free_n(&p_e);
+            b.free_n(&u_ext);
+        }
+
+        let ez = b.alloc_n(5);
+        let tmp = b.alloc();
+        let g_and = b.alloc();
+        let d_sgn = b.alloc();
+        let z_pad = b.alloc_n(emax);
+        let full_pool = b.alloc_n(extra_pool(b, lehmer_q_cap(), 1, 256));
+        let mut z_ext = Vec::with_capacity(a_len + emax);
+        z_ext.extend_from_slice(&r_sl);
+        z_ext.extend_from_slice(&z_pad);
+        let mut d_ext = Vec::with_capacity(a_len + 1);
+        d_ext.extend_from_slice(d_base);
+        d_ext.push(d_sgn);
+        let mut map_dirty: Vec<QubitId> = p_reg.to_vec();
+        if map_dirty.len() < z_ext.len() + 2 && q_reg.len() > ti {
+            map_dirty.extend_from_slice(&q_reg[ti..]);
+        }
+
+        // 3a. Pre-subtract e_bit * r_j from d_ext (Corollary 1b: d_j - e*r_{j+1} = d_j - e*r_j + e*r_{j+2}!)
+        csub_fast(b, e_bit, &d_ext, &r_sl, a_len + 1, c0, h, &full_pool, &dirty_d);
+
+        // 3b. Direct t_j-preserving B=1 advance (credit: Lane B d4e1e07):
+        //     q_sl <- t_{j+2} (y_sl stays t_j!), map_cp, then y_sl <- t_{j+1} = q_sl - y_sl!
+        cadd_fast(b, m_p, &q_sl, &y_sl, ti, c0, h, &full_pool, p_reg);
+        b.x(m_p); // m_par = !m_p (1 if m==1 -> r_{j+1}, 0 if m==2 -> r_{j+2}); c=&[] is literal 1!
+        map_cp_fast_g(b, &z_ext, &q_sl, &y_sl, &[], m_p, step0_ok, emax, tail, &ez, tmp, g_and, c0, h, &full_pool, &map_dirty);
+        b.x(m_p);
+        neg_mod2k_pool(b, &y_sl, Some(m_p), &full_pool, p_reg);
+        cadd_fast(b, m_p, &y_sl, &q_sl, ti, c0, h, &full_pool, p_reg);
+
+        // 3c. Post-add e_bit * r_{j+2} to d_ext -> exact d_{j+1}, restoring d_sgn cleanly to |0>!
+        cadd_fast(b, e_bit, &d_ext, &r_sl, a_len + 1, c0, h, &full_pool, &dirty_d);
+
+        // Update sign_lane ^= step0_ok (so sign_lane holds parity for step k = j + 1!)
+        b.cx(step0_ok, sign_lane);
+        if let TieMode::ExternalParity(kp) = tie_mode { b.cx(step0_ok, kp); }
+
+        // 4. Exact 1-bit L update & e_bit erasure (when m_p == 1: y_sl = t_{j+1}, q_sl = t_{j+2} = t_{j+1} + t_j,
+        //    so -t_j + t_{j+1} = 2*y_sl - q_sl, and L += s_{j+1} * e_bit * y_sl!)
+        {
+            let mut l_ext: Vec<QubitId> = Vec::with_capacity(ti + 3);
+            l_ext.extend_from_slice(&l_work);
+            l_ext.push(l_sign);
+
+            b.begin();
+            // Ungated w1_prep (exact identity when m_p == 0 since e_bit == 0 & g_and == 0!)
+            neg_mod2k_pool(b, &l_work, Some(l_sign), &full_pool, &dirty_l);
+            neg_mod2k_pool(b, &l_ext, Some(sign_lane), &full_pool, &dirty_l);
+
+            // l_ext += 2 * y_sl - q_sl - tie_bit (tie_bit folded into c0 for 0 extra T!)
+            match tie_mode {
+                TieMode::ExactFromParity => {
+                    b.x(c0);
+                    b.cx(sign_lane, c0);
+                    add_uncontrolled_tail(b, true, &l_ext[..ti], &q_sl, &l_ext[ti..], c0, h, &full_pool, &dirty_l);
+                    b.cx(sign_lane, c0);
+                    b.x(c0);
+                }
+                TieMode::ExternalParity(kp) => {
+                    b.x(c0);
+                    b.cx(kp, c0);
+                    add_uncontrolled_tail(b, true, &l_ext[..ti], &q_sl, &l_ext[ti..], c0, h, &full_pool, &dirty_l);
+                    b.cx(kp, c0);
+                    b.x(c0);
+                }
+                _ => {
+                    add_uncontrolled_tail(b, true, &l_ext[..ti], &q_sl, &l_ext[ti..], c0, h, &full_pool, &dirty_l);
+                }
+            }
+            add_uncontrolled_tail(b, false, &l_ext[1..1 + ti], &y_sl, &l_ext[1 + ti..], c0, h, &full_pool, &dirty_l);
+            let w1_prep = b.end();
+
+            b.play(&w1_prep, false);
+            cadd_fast(b, e_bit, &l_ext[..ti + 2], &y_sl, ti + 2, c0, h, &full_pool, &dirty_l);
+            // Uncompute e_bit = m_p & !l_ext[msb] & [l_ext[..ti+2] >= y_sl]!
+            b.x(l_ext[ti + 2]);
+            b.and_c(m_p, l_ext[ti + 2], g_and);
+            ge_probe_pool(b, &l_ext[..ti + 2], &y_sl, e_bit, Some(g_and), c0, &full_pool, &dirty_l);
+            b.and_u(m_p, l_ext[ti + 2], g_and);
+            b.x(l_ext[ti + 2]);
+            b.play(&w1_prep, true);
+        }
+
+        // Final parity update
+        b.cx(m_p, sign_lane);
+        if let TieMode::ExternalParity(kp) = tie_mode { b.cx(m_p, kp); }
+        if let Some(ep) = extra_par {
+            b.cx(step0_ok, ep);
+            b.cx(m_p, ep);
+        }
+
+        b.free_n(&full_pool);
+        b.free_n(&z_pad);
+        b.free(d_sgn);
+        b.free(g_and);
+        b.free(tmp);
+        b.free_n(&ez);
+        b.free(e_bit);
+
+        // 5. ZERO-HISTORY UNCOMPUTE IN 2 CNOTs!
+        b.cx(y_sl[tprev], m_p);
+        b.cx(q_sl[tprev], step0_ok);
+        b.free(m_p);
+        b.free(step0_ok);
+
+        if std::env::var("LEHMER_PROF").is_ok() {
+            eprintln!("    [PL B=1 PROF tprev={}->{}] S1.0={}T(pk={}) | TOTAL={}T(pk={})", tprev, ti, t1 - t0, p1, b.tof - t0, b.peak);
+        }
+
+        b.swap(y_ovf[0], ring[255 - tprev]);
+        b.free_n(&l_pad);
+        b.free_n(&y_ovf);
+        b.free(h);
+        b.free(c0);
+        return;
+    }
+
+    let a_col = b.alloc_n(b_step);
+    let c_col = b.alloc_n(b_step);
+    let m_par_col = b.alloc();
+
+    // --- Stage 1.1: Read-only prediction of (a_col, c_col, [c_p_pre], m_par_col, A_col, B_col) ---
+    let pre_cp = if b_step >= 5 {
+        let cap = lehmer_q_cap();
+        let b_len_s = tprev.max(1);
+        let lzt_s = (if tprev < 64 { 22usize } else { 19usize })
+            .min(b_len_s.saturating_sub(1));
+        let e_fib_s: usize = (0..m_lim).map(|s| fib_e_bits(b_step, s)).sum();
+        let y_ovf_s = if tprev == 0 { 0 } else { b_step };
+        let body_qh = ((w + 2) + 7 * b_step + y_ovf_s + m_lim + 2 * e_fib_s + 7)
+            .max((w + 2) + 2 * b_step + 11);
+        let direct_uv = (w + lzt_s + 2) + (w + 2);
+        let sep_uv = w + (w + 2);
+        let live0 = b.live as usize;
+        if (live0 + direct_uv + body_qh) <= cap {
+            (live0 + direct_uv + body_qh + 3 * b_step) <= cap
+        } else if b_step >= 4 && (live0 + w + (w + lzt_s + 2) + 11) <= cap && (live0 + sep_uv + body_qh) <= cap {
+            (live0 + w + (w + lzt_s + 2) + 11 + b_step) <= cap && (live0 + sep_uv + body_qh + 3 * b_step) <= cap
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let c_p_pre = if pre_cp { b.alloc_n(b_step) } else { vec![] };
+    let (a_pl_col, b_pl_col, cp_ready) = substep11_predict_only_pl_cp(
+        b, &r_sl, &y_base, if tprev == 0 { Some(&y_ovf) } else { None },
+        &q_sl, d_base, p_reg,
+        tprev, ti, b_step, w, m_lim, step0_ok,
+        &a_col, &c_col, if pre_cp { Some(&c_p_pre) } else { None }, m_par_col, c0, h, &[],
+    );
+    let t2 = b.tof; let p2 = b.peak;
+
+    // Allocate remaining top 2 bits of l_pad AFTER S1.1 peak; defer y_ovf (for tprev >= 1) until Step C (+B clean andc lanes in Step A & B)!
+    {
+        let l_pad_hi = b.alloc_n(b_step - l_pad.len());
+        l_pad.extend_from_slice(&l_pad_hi);
+        l_work.extend_from_slice(&l_pad_hi);
+    }
+    let y_short: &[QubitId] = if tprev == 0 { &y_ovf[0..1] } else { &y_base };
+    let mut dirty_d: Vec<QubitId> = Vec::with_capacity(2 * ti + tprev + b_step + 3);
+    dirty_d.extend_from_slice(&y_base);
+    if tprev == 0 { dirty_d.extend_from_slice(&y_ovf); }
+    dirty_d.extend_from_slice(&q_sl);
+    dirty_d.extend_from_slice(&p_reg[a_len..]);
+    dirty_d.extend_from_slice(&l_pad);
+
+    // --- Stage 2-4: Direct t_j-Preserving Transport (ZERO qy_to_tj_fast_g forward/inverse, ZERO has_m2, 1.0-T/bit add_prod_signed!) ---
+    let mut c_p_kept: Vec<QubitId> = vec![];
+    let mut y_sl: Vec<QubitId> = Vec::with_capacity(ti);
+    let s24_res = {
+        let need_dd = (q0_bits + 4).max(36);
+        let d_extra = if dirty_d.len() < need_dd { b.alloc_n(need_dd - dirty_d.len()) } else { vec![] };
+        let mut dirty_d_s2 = dirty_d.clone();
+        dirty_d_s2.extend_from_slice(&d_extra);
+        let dirty_d = &dirty_d_s2;
+
+        let ec_lim = b_step - 1;
+        let mut d_mul_dirty: Vec<QubitId> = dirty_d.clone();
+        d_mul_dirty.extend_from_slice(&r_sl);
+
+        // Step A: q_sl <- c_col * t_{j+1} + c_p_out * t_j (= t_{jp} < 2^{ti}, exact NO-OP when step0_ok==0 or m==0!)
+        // Skips compute_c_from_bd completely when S1.1 emitted c_p_pre AND Step B / Stage 5 stay saturated!
+        {
+            let cap = lehmer_q_cap();
+            let c_p_out = if c_p_pre.is_empty() { b.alloc_n(b_step) } else { c_p_pre };
+            let ac_hist: usize = (0..m_lim).map(|s| fib_e_bits(b_step, s)).sum();
+            let ac_res_qh = 5 * b_step + m_lim + ac_hist + 9;
+            let ac_res = if (b_step == 2 && m_lim == 3) || (b_step == 3 && m_lim == 4) || (b_step == 4 && m_lim == 6) {
+                0
+            } else if (b.live as usize + ac_res_qh) <= cap {
+                ac_res_qh
+            } else {
+                7 * b_step + m_lim + 7
+            };
+            let free_b2_cp = cap.saturating_sub(b.live as usize + b_step + 1);
+            let use_exact_b2 = should_use_map_cp_exact(a_len, ti, y_short.len(), emax, tail, free_b2_cp, p_reg.len());
+            let map_sat_cp = if use_exact_b2 {
+                free_b2_cp.saturating_sub(ti) >= ti.max(32 + b_step)
+            } else {
+                free_b2_cp.saturating_sub(emax + 6) >= ti + tail
+            };
+            let keep_cp = b_step >= 4
+                && (b.live as usize + 4 * b_step + m_lim + 2 * ac_hist + 12 + if b_step == 4 { ti } else { 0 }) <= cap
+                && map_sat_cp;
+            if !cp_ready {
+                b.cx(step0_ok, m_par_col); // m_par_col temporarily holds m_par_p = m_par_col ^ step0_ok!
+                let p_ac = b.alloc_n(extra_pool(b, cap, ac_res, 64));
+                compute_c_from_bd(b, &c_p_out, &a_col, &c_col, m_par_col, step0_ok, m_lim, c0, h, &p_ac, p_reg);
+                b.free_n(&p_ac);
+                b.cx(step0_ok, m_par_col);
+            }
+            {
+                if (b.live as usize + b_step + 1) <= cap {
+                    let q_pad = b.alloc_n(b_step);
+                    let p_a = b.alloc_n(extra_pool(b, cap, 0, 256).max(1));
+                    let mut q_ext: Vec<QubitId> = Vec::with_capacity(ti + b_step);
+                    q_ext.extend_from_slice(&q_pad);
+                    q_ext.extend_from_slice(&q_sl);
+                    b.x(step0_ok);
+                    b.cx(step0_ok, c_col[0]);
+                    b.x(step0_ok);
+                    mul_exact_inplace(b, &q_ext, &c_col, ti, c0, h, &p_a, p_reg);
+                    swap_rotate_left(b, &q_ext, ti);
+                    b.x(step0_ok);
+                    b.cx(step0_ok, c_col[0]);
+                    b.x(step0_ok);
+                    let mut p_add: Vec<QubitId> = Vec::with_capacity(p_a.len() + q_pad.len());
+                    p_add.extend_from_slice(&p_a);
+                    p_add.extend_from_slice(&q_pad);
+                    if tprev == 0 {
+                        cadd_fast(b, y_ovf[0], &q_sl, &c_p_out, ti, c0, h, &p_add, p_reg);
+                    } else {
+                        add_prod_signed(b, &q_sl, &y_base, &c_p_out, false, c0, h, &p_add, p_reg);
+                    }
+                    b.free_n(&p_a);
+                    b.free_n(&q_pad);
+                } else {
+                    let ez_a = b.alloc_n(4);
+                    let tmp_a = b.alloc();
+                    let g_and_a = b.alloc();
+                    let p_a = b.alloc_n(extra_pool(b, cap, 0, 256));
+                    b.begin();
+                    v2_probe_pool(b, &c_col, &ez_a, ec_lim, Some(step0_ok), tmp_a, &p_a, &d_mul_dirty);
+                    let pc_a = b.end();
+                    b.play(&pc_a, false);
+                    barrel_rot(b, &c_col, &ez_a, true);
+                    barrel_rot(b, &q_sl, &ez_a, false);
+                    mul_odd_small_exact(b, &q_sl, &c_col, None, g_and_a, c0, h, &p_a, p_reg);
+                    barrel_rot(b, &c_col, &ez_a, false);
+                    b.play(&pc_a, true);
+                    if tprev == 0 {
+                        cadd_fast(b, y_ovf[0], &q_sl, &c_p_out, ti, c0, h, &p_a, p_reg);
+                    } else {
+                        add_prod_signed(b, &q_sl, &y_base, &c_p_out, false, c0, h, &p_a, p_reg);
+                    }
+                    b.free_n(&p_a);
+                    b.free(g_and_a);
+                    b.free(tmp_a);
+                    b.free_n(&ez_a);
+                }
+            }
+            if !keep_cp {
+                b.cx(step0_ok, m_par_col);
+                let p_ac = b.alloc_n(extra_pool(b, cap, ac_res, 64));
+                compute_c_from_bd(b, &c_p_out, &a_col, &c_col, m_par_col, step0_ok, m_lim, c0, h, &p_ac, p_reg);
+                b.free_n(&p_ac);
+                b.cx(step0_ok, m_par_col);
+                b.free_n(&c_p_out);
+            } else {
+                c_p_kept = c_p_out;
+            }
+        }
+
+        let g_and = b.alloc();
+
+        // Update global parity
+        b.cx(m_par_col, sign_lane);
+        if let Some(ep) = extra_par { b.cx(m_par_col, ep); }
+        if let TieMode::ExternalParity(kp) = tie_mode { b.cx(m_par_col, kp); }
+
+        // Step B: Theorem 1 payload d transport + direct map_cp (exact-integer or 2-adic auto-selected!)
+        {
+            let cap = lehmer_q_cap();
+            let d_pad = b.alloc_n(b_step);
+            // Layout [d_pad, d_base]: mul_exact_inplace(B1) and div_exact_inplace(B3) work with ZERO swaps!
+            let mut d_ext = Vec::with_capacity(a_len + b_step);
+            d_ext.extend_from_slice(&d_pad);
+            d_ext.extend_from_slice(d_base);
+
+            // 1. Pre-transform d_ext <- c_col * d_j - A_col * r_j (1.0*a_len*B exact, ZERO v2_probe/barrel_rot!)
+            {
+                let p_d1 = b.alloc_n(extra_pool(b, cap, 0, 256).max(1));
+                b.x(step0_ok);
+                b.cx(step0_ok, c_col[0]);
+                b.x(step0_ok);
+                mul_exact_inplace(b, &d_ext, &c_col, a_len, c0, h, &p_d1, &d_mul_dirty);
+                b.x(step0_ok);
+                b.cx(step0_ok, c_col[0]);
+                b.x(step0_ok);
+                add_prod_signed(b, &d_ext, &r_sl, &a_pl_col, true, c0, h, &p_d1, &dirty_d);
+                b.free_n(&p_d1);
+            }
+
+            // 2. ONE SINGLE map_cp directly with (q_sl = t_{jp}, y_short = t_j) — exact-integer when cheaper!
+            {
+                let mut map_dirty: Vec<QubitId> = p_reg.to_vec();
+                if map_dirty.len() < a_len + ti.max(emax) + 2 && q_reg.len() > ti {
+                    map_dirty.extend_from_slice(&q_reg[ti..]);
+                }
+                let free_b2 = cap.saturating_sub(b.live as usize);
+                if should_use_map_cp_exact(a_len, ti, y_short.len(), emax, tail, free_b2, map_dirty.len()) {
+                    let z_pad = b.alloc_n(ti);
+                    let p_map = b.alloc_n(extra_pool(b, cap, 0, 256).max(1));
+                    map_cp_exact_g(b, &r_sl, &z_pad, &q_sl, y_short, &c_col, m_par_col, step0_ok, g_and, c0, h, &p_map, &map_dirty);
+                    b.free_n(&p_map);
+                    b.free_n(&z_pad);
+                } else {
+                    let ez = b.alloc_n(5);
+                    let tmp = b.alloc();
+                    let z_pad = b.alloc_n(emax);
+                    let mut z_ext = Vec::with_capacity(a_len + emax);
+                    z_ext.extend_from_slice(&r_sl);
+                    z_ext.extend_from_slice(&z_pad);
+                    let p_map = b.alloc_n(extra_pool(b, cap, 0, 256));
+                    map_cp_fast_g(b, &z_ext, &q_sl, y_short, &c_col, m_par_col, step0_ok, emax, tail, &ez, tmp, g_and, c0, h, &p_map, &map_dirty);
+                    b.free_n(&p_map);
+                    b.free_n(&z_pad);
+                    b.free(tmp);
+                    b.free_n(&ez);
+                }
+            }
+
+            // 3. Post-transform d_ext <- (d_ext + (A_col * a_col - B_col * c_col) * r_{jp}) / c_col = d_{jp}!
+            //    Proven exact bound: -c_{m-1} <= A_col * a_col - B_col * c_col <= c_m < 2^B => kw = b_step!
+            {
+                let kw = b_step;
+                let k_reg = b.alloc_n(kw + 1);
+                let k_sgn = k_reg[kw];
+                let p_d2 = b.alloc_n(extra_pool(b, cap, 0, 256));
+                b.begin();
+                add_prod_signed(b, &k_reg, &a_pl_col, &a_col, false, c0, h, &p_d2, &dirty_d);
+                add_prod_signed(b, &k_reg, &b_pl_col, &c_col, true, c0, h, &p_d2, &dirty_d);
+                neg_mod2k_pool(b, &k_reg[..kw], Some(k_sgn), &p_d2, &dirty_d);
+                let k_rec = b.end();
+
+                b.play(&k_rec, false);
+                for &q in &d_ext { b.cx(k_sgn, q); }
+                add_prod_signed(b, &d_ext, &r_sl, &k_reg[..kw], false, c0, h, &p_d2, &dirty_d);
+                for &q in &d_ext { b.cx(k_sgn, q); }
+                b.play(&k_rec, true);
+                b.free_n(&p_d2);
+                b.free_n(&k_reg);
+            }
+            {
+                let p_d3 = b.alloc_n(extra_pool(b, cap, 0, 256).max(1));
+                b.x(step0_ok);
+                b.cx(step0_ok, c_col[0]);
+                b.x(step0_ok);
+                div_exact_inplace(b, &d_ext, &c_col, a_len, c0, h, &p_d3, &d_mul_dirty);
+                b.x(step0_ok);
+                b.cx(step0_ok, c_col[0]);
+                b.x(step0_ok);
+                b.free_n(&p_d3);
+            }
+            b.free_n(&d_pad);
+        }
+
+        // Allocate y_ovf NOW (at Step C) and build full ti-bit y_sl!
+        if tprev >= 1 {
+            y_ovf = b.alloc_n(b_step);
+        }
+        y_sl.extend_from_slice(&y_base);
+        y_sl.extend_from_slice(&y_ovf);
+
+        // Step C: Transform y_sl: t_j -> t_{jp-1} = ((-1)^{m_par_p} * t_j + a_col * t_{jp}) / c_col!
+        {
+            let y_pad = b.alloc_n(b_step);
+            let mut y_ext = Vec::with_capacity(ti + b_step);
+            y_ext.extend_from_slice(&y_sl);
+            y_ext.extend_from_slice(&y_pad);
+            let p_c = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+
+            b.cx(step0_ok, m_par_col);
+            neg_mod2k_pool(b, &y_ext, Some(m_par_col), &p_c, p_reg);
+            b.cx(step0_ok, m_par_col);
+
+            add_prod_signed(b, &y_ext, &q_sl, &a_col, false, c0, h, &p_c, p_reg);
+
+            b.x(step0_ok);
+            b.cx(step0_ok, c_col[0]);
+            b.x(step0_ok);
+            div_exact_inplace(b, &y_ext, &c_col, ti, c0, h, &p_c, p_reg);
+            swap_rotate_left(b, &y_ext, b_step);
+            b.x(step0_ok);
+            b.cx(step0_ok, c_col[0]);
+            b.x(step0_ok);
+
+            b.free_n(&p_c);
+            b.free_n(&y_pad);
+        }
+
+        b.free(g_and);
+        b.free_n(&d_extra);
+
+        // Uncompute step0_ok = [c_col != 0] BEFORE Step D + Stage 5 (+1 clean Q and keeps p_reg untouched during two's-comp l_ext!)
+        {
+            let p_nz = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, b_step));
+            nz_probe_pool(b, &c_col, step0_ok, None, &p_nz, p_reg);
+            b.free_n(&p_nz);
+        }
+        b.free(step0_ok);
+
+        // Step D + Stage 5 fused l_prep: convert (l_work, l_sign) -> two's-complement M ONCE (with +43 extra clean pool Q!),
+        // apply Step D update, run Stage 5 directly on two's-comp M, then play l_prep back ONCE (deletes 2x 130-bit neg_mod2k_pool/col!)
+        let mut l_ext: Vec<QubitId> = Vec::with_capacity(ti + 3);
+        l_ext.extend_from_slice(&l_work);
+        l_ext.push(l_sign);
+        {
+            let p_l = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            neg_mod2k_pool(b, &l_work, Some(l_sign), &p_l, &dirty_l);
+            b.x(sign_lane);
+            neg_mod2k_pool(b, &l_ext, Some(sign_lane), &p_l, &dirty_l);
+            b.x(sign_lane);
+            add_prod_signed(b, &l_ext, &y_sl, &a_pl_col, false, c0, h, &p_l, &dirty_l);
+            add_prod_signed(b, &l_ext, &q_sl, &b_pl_col, true, c0, h, &p_l, &dirty_l);
+            b.free_n(&p_l);
+        }
+        let t3_loc = b.tof;
+        let p3_loc = b.peak;
+
+        // --- Stage 5: Exact reverse Euclid + L-only unwind directly on two's-comp M ---
+        stage5_reverse_euclid_uncompute_pl_inner(
+            b, &q_sl, &y_sl, &l_work, l_sign, sign_lane,
+            tprev, ti, b_step, m_lim, &a_col, &c_col,
+            if c_p_kept.is_empty() { None } else { Some(&c_p_kept) },
+            m_par_col, &a_pl_col, &b_pl_col,
+            tie_mode, true, c0, h, &[], &dirty_l,
+        );
+        // Play l_prep back ONCE with full clean pool (re-allocating matching pool wires from b's free list — wait: l_prep captured p_l!)
+        // Replay exact same l_prep using fresh p_l_back (no stale-wire conflict since Stage 5 freed all its locals)!
+        {
+            let p_l2 = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            b.begin();
+            neg_mod2k_pool(b, &l_work, Some(l_sign), &p_l2, &dirty_l);
+            b.x(sign_lane);
+            neg_mod2k_pool(b, &l_ext, Some(sign_lane), &p_l2, &dirty_l);
+            b.x(sign_lane);
+            let rec_back = b.end();
+            b.play(&rec_back, true);
+            b.free_n(&p_l2);
+        }
+        (t3_loc, p3_loc)
+    };
+    let (t3, p3) = s24_res;
+    let t4 = b.tof; let p4 = b.peak;
+
+    if std::env::var("LEHMER_PROF").is_ok() {
+        eprintln!(
+            "    [PL PROF tprev={}->{} B={}] S1.0={}T(pk={}) | S1.1={}T(pk={}) | S2-4={}T(pk={}) | S5={}T(pk={})",
+            tprev, ti, b_step, t1 - t0, p1, t2 - t1, p2, t3 - t2, p3, t4 - t3, p4
+        );
+    }
+
+    b.free_n(&c_p_kept);
+
+    b.free(m_par_col);
+    b.free_n(&b_pl_col);
+    b.free_n(&a_pl_col);
+    b.free_n(&c_col);
+    b.free_n(&a_col);
+
+    // Move y_ovf[0..b_step] into ring[255 - tprev .. 256 - ti] (now |0> because r_{jp} < 2^{256 - ti}!)
+    for k in 0..b_step {
+        b.swap(y_ovf[k], ring[255 - tprev - k]);
+    }
+
+    // Move l_pad[m] (`0 <= m < b_step - 2`) into p_reg[255 - tprev - m] controlled on `tprev + 2 + m < bl(t_{jp})`!
+    // Thresholds are strictly `1..=n_move`, so `clz` only needs `lzt_max = n_move` (~6 T via clz_probe_pool vs ~740 T)!
+    let n_move = b_step.saturating_sub(2);
+    if n_move > 0 {
+        let lzt_max = n_move.min(ti.saturating_sub(1));
+        let lzt_new = b.alloc_n(4);
+        let cmp = b.alloc();
+        let ge_chain = b.alloc_n(4);
+        let p_post_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, lzt_max.saturating_sub(4)));
+        let mut p_post = Vec::with_capacity(4 + p_post_ex.len());
+        p_post.extend_from_slice(&ge_chain);
+        p_post.extend_from_slice(&p_post_ex);
+
+        b.begin();
+        clz_probe_pool(b, &q_sl, &lzt_new, lzt_max, None, cmp, &p_post, &dirty_l);
+        let clz_rec = b.end();
+        b.play(&clz_rec, false);
+
+        // tprev + 2 + m < ti - lzt_new  <=>  lzt_new < b_step - 2 - m  <=>  !(lzt_new >= b_step - 2 - m)
+        for m in 0..n_move {
+            let thresh = (b_step - 2 - m) as isize;
+            ge_const(b, &lzt_new, thresh, cmp, &ge_chain);
+            b.x(cmp); // cmp = [lzt_new < thresh]
+            cswap_bit(b, cmp, l_pad[m], p_reg[255 - tprev - m]);
+            b.x(cmp);
+            ge_const(b, &lzt_new, thresh, cmp, &ge_chain);
+        }
+
+        b.play(&clz_rec, true);
+        b.free_n(&p_post_ex);
+        b.free_n(&ge_chain);
+        b.free(cmp);
+        b.free_n(&lzt_new);
+    }
+
+    b.free_n(&l_pad);
+    b.free_n(&y_ovf);
+    b.free(h);
+    b.free(c0);
+    LAST_PL_STAGE_PROF.with(|c| {
+        c.set(PlStageProf {
+            s10_t: t1 - t0,
+            s11_t: t2 - t1,
+            s24_t: t3 - t2,
+            s5_t: t4 - t3,
+            post_t: b.tof - t4,
+            p1,
+            p2,
+            p3,
+            p4,
+            p_end: b.peak,
+        });
+    });
+}
+
+/// Exact midpoint involution `SWITCH_pl` at `t_j < 2^{128} <= t_{j+1}` with known `s_y_in = (N - 2) & 1`:
+///   - Entry: `ring[0..128] = r_j`, `ring[255..128] = t_{j-1}`, `q_reg[0..128] = t_j`,
+///            `p_reg[0..259]` holds `(d_{j-1}, L_{j-1})`, `sign_lane = (j - 1) & 1`.
+///   - Exit:  `ring[0..128] = ry[ky]`, `ring[255..128] = ty[ky-1]`, `q_reg[0..128] = ty[ky]`,
+///            `p_reg[0..259]` holds exact canonical `(d_{ky-1}^y, L_{ky-1}^y)` for `(s_mid * lam) % p`,
+///            `sign_lane = (ky - 1) & 1`, `m_bit_out ^= (j - 1 + delta) & 1` (`[s_mid == -1]`)!
+pub fn switch_midpoint_pl(
+    b: &mut B,
+    ring: &[QubitId],  // len 256
+    q_reg: &[QubitId], // len 128
+    p_reg: &[QubitId], // len 259
+    sign_lane: QubitId,
+    s_y_in: Option<QubitId>,
+    m_bit_out: Option<QubitId>,
+    q0_bits: usize,
+    emax: usize,
+    tail: usize,
+) {
+    assert_eq!(ring.len(), 256);
+    assert_eq!(q_reg.len(), 128);
+    assert_eq!(p_reg.len(), 259);
+    let r_sl: Vec<QubitId> = ring[0..128].to_vec();
+    let y_sl: Vec<QubitId> = (0..128).map(|k| ring[255 - k]).collect();
+    let q_sl: Vec<QubitId> = q_reg[0..128].to_vec();
+    let l_sign = p_reg[258];
+
+    let c0 = b.alloc();
+    let h = b.alloc();
+    let b_sw = b.alloc();
+
+    let mut dirty_d: Vec<QubitId> = Vec::with_capacity(256);
+    dirty_d.extend_from_slice(&y_sl);
+    dirty_d.extend_from_slice(&q_sl);
+
+    let mut dirty_l: Vec<QubitId> = Vec::with_capacity(256);
+    dirty_l.extend_from_slice(&r_sl);
+    dirty_l.extend_from_slice(&p_reg[0..128]);
+
+    // 1. Compute b_sw = delta = [p - y_sl * r_sl < q_sl << 128] WITHOUT modifying y_sl!
+    {
+        let w_ck = 30usize;
+        let guard = 3usize;
+        let u_ck = b.alloc_n(w_ck + guard);
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        b.begin();
+        top_prod_acc_signed_zero_out(b, &u_ck, &y_sl, &r_sl, 256 - w_ck - guard, false, c0, h, &p_sw, p_reg);
+        for &q in &u_ck { b.x(q); }
+        let u_rec = b.end();
+        b.play(&u_rec, false);
+        b.x(b_sw);
+        ge_probe_pool(b, &u_ck[guard..], &q_sl[128 - w_ck..128], b_sw, None, c0, &p_sw, p_reg);
+        b.play(&u_rec, true);
+        b.free_n(&p_sw);
+        b.free_n(&u_ck);
+    }
+
+    // Output m_bit_out ^= (j - 1 + delta) & 1 = sign_lane ^ b_sw (when caller does not derive it via s_rel_lane)!
+    if let Some(mb) = m_bit_out {
+        b.cx(sign_lane, mb);
+        b.cx(b_sw, mb);
+    }
+
+    // 2. If b_sw == 0 (delta == 0): execute single Step 0 payload k = j -> (d_j, L_j),
+    //    then TUCK l_sw_pad into p_reg[127 - m] (`lzr >= m + 2`) and FREE l_sw_pad BEFORE Step 3 (-20 Q!!)!
+    {
+        let l_sw_pad = b.alloc_n(q0_bits + 2);
+        b.x(b_sw); // b_sw == 1 now means delta == 0!
+        {
+            let lzt_max = q0_bits.min(30);
+            let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), (q0_bits + lzt_max + 2).max(lzt_max + 9), 256).max(4));
+            step0_payload_advance(
+                b, &r_sl, &y_sl, &q_sl, p_reg, &l_sw_pad,
+                128, 128 + q0_bits + 2, q0_bits, b_sw, sign_lane, TieMode::ExactFromParity, c0, h, &p_sw, &dirty_d, &dirty_l,
+            );
+            b.free_n(&p_sw);
+        }
+
+        // Tuck l_sw_pad[m] (0 <= m < q0_bits) into p_reg[127 - m] controlled on b_sw (delta==0) & [lzr >= m + 2]!
+        let lzr_max = (q0_bits + 2).min(30);
+        let lzr_w = if lzr_max <= 15 { 4usize } else { 5usize };
+        let lzr = b.alloc_n(lzr_w);
+        let cmp = b.alloc();
+        let do_sw = b.alloc();
+        let ge_chain = b.alloc_n(4);
+        let p_clz_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, lzr_max.saturating_sub(4)));
+        let mut p_clz = Vec::with_capacity(4 + p_clz_ex.len());
+        p_clz.extend_from_slice(&ge_chain);
+        p_clz.extend_from_slice(&p_clz_ex);
+        b.begin();
+        clz_probe_pool(b, &r_sl, &lzr, lzr_max, None, cmp, &p_clz, &dirty_d);
+        let clz_rec = b.end();
+        b.play(&clz_rec, false);
+        for m in 0..q0_bits {
+            ge_const(b, &lzr, (m + 2) as isize, cmp, &ge_chain);
+            b.and_c(b_sw, cmp, do_sw);
+            cswap_bit(b, do_sw, l_sw_pad[m], p_reg[127 - m]);
+            b.and_u(b_sw, cmp, do_sw);
+            ge_const(b, &lzr, (m + 2) as isize, cmp, &ge_chain);
+        }
+        b.play(&clz_rec, true);
+        b.free_n(&p_clz_ex);
+        b.free_n(&ge_chain);
+        b.free(do_sw);
+        b.free(cmp);
+        b.free_n(&lzr);
+
+        b.x(b_sw); // restore b_sw == delta!
+        b.free_n(&l_sw_pad);
+    }
+
+    // 3. Run standard midpoint SWITCH on (r_sl, y_sl, q_sl) + sign_lane ^= b_sw!
+    //    Allocate ez/tmp/g_and/one ONLY around map_cp calls (free before Step 3.2 step0_predict_q0 -> -8 Q!)
+    {
+        let y_pad = b.alloc_n(q0_bits);
+        // 3.1 y_ext <- r_{j-1} = (p - t_{j-1} * r_j) / t_j (c=&[], m_par==one_act -> literal 1, -1 Q!)
+        {
+            let ez = b.alloc_n(5);
+            let tmp = b.alloc();
+            let g_and = b.alloc();
+            let one_act = b.alloc();
+            let y_v2 = b.alloc_n(emax);
+            let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            let mut y_ext = Vec::with_capacity(128 + q0_bits + emax);
+            y_ext.extend_from_slice(&y_sl);
+            y_ext.extend_from_slice(&y_pad);
+            y_ext.extend_from_slice(&y_v2);
+            b.x(one_act);
+            map_cp_fast_g(b, &y_ext, &r_sl, &q_sl, &[], one_act, one_act, emax, tail, &ez, tmp, g_and, c0, h, &p_sw, p_reg);
+            b.x(one_act);
+            b.free_n(&p_sw);
+            b.free_n(&y_v2);
+            b.free(one_act);
+            b.free(g_and);
+            b.free(tmp);
+            b.free_n(&ez);
+        }
+
+        b.cx(b_sw, sign_lane);
+
+        // 3.2 If b_sw == 0 (delta == 0): y_div -> r_{j+1}, swap(r_sl, q_sl), exact q_sw erasure!
+        {
+            let q_sw = b.alloc_n(q0_bits);
+            let mut y_div = Vec::with_capacity(128 + q0_bits);
+            y_div.extend_from_slice(&y_sl);
+            y_div.extend_from_slice(&y_pad);
+            b.x(b_sw);
+            {
+                let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(2));
+                div_rem_nr(b, &y_div, &r_sl, &q_sw, Some(b_sw), c0, h, &p_sw, p_reg);
+                b.free_n(&p_sw);
+            }
+            cswap_regs(b, b_sw, &r_sl, &q_sl);
+            // Fast q_sw erasure: y_pad is unconditionally |0> after div_rem_nr on BOTH b_sw==0 and b_sw==1!
+            // Since r_j*t_{j+1} + r_{j+1}*t_j = p, q_sw = floor(t_{j+1}/t_j) = floor((p - t_j*r_{j+1})/(t_j*r_j)),
+            // which step0_predict_q0(r_sl=t_j, y_sl=r_{j+1}, q_sl=r_j, w_sw=28..36) computes in ~5k T vs ~105k T (2x map_cp)
+            // with 32x-8000x HIGHER precision than emax=21 map_cp_fast_g!
+            let cap_sw = lehmer_q_cap();
+            let free_after_ypad = cap_sw.saturating_sub((b.live as usize).saturating_sub(y_pad.len()));
+            let w_sw = ((free_after_ypad.saturating_sub(15)) / 2).saturating_sub(2).min(36);
+            if w_sw >= 28 {
+                b.free_n(&y_pad);
+                let p_sw = b.alloc_n(extra_pool(b, cap_sw, 2 * (w_sw + 2) + 11, 256).max(2));
+                step0_predict_q0(b, &r_sl, &y_sl, &q_sl, w_sw, &q_sw, Some(b_sw), true, c0, h, &p_sw, p_reg);
+                b.free_n(&p_sw);
+            } else {
+                let y_v2 = b.alloc_n(emax);
+                let ez = b.alloc_n(5);
+                let tmp = b.alloc();
+                let g_and = b.alloc();
+                let p_sw = b.alloc_n(extra_pool(b, cap_sw, 0, 256).max(1));
+                let mut y_ext = Vec::with_capacity(128 + q0_bits + emax);
+                y_ext.extend_from_slice(&y_div);
+                y_ext.extend_from_slice(&y_v2);
+
+                b.begin();
+                map_cp_fast_g(b, &y_ext, &r_sl, &q_sl, &[], b_sw, b_sw, emax, tail, &ez, tmp, g_and, c0, h, &p_sw, p_reg);
+                let mcp_rec = b.end();
+
+                b.play(&mcp_rec, false);
+                let mut sub_pool = p_sw.clone();
+                sub_pool.extend_from_slice(&y_v2);
+                add_prod_signed(b, &y_div, &r_sl, &q_sw, true, c0, h, &sub_pool, p_reg);
+                div_rem_nr_inv_zero_q_with_pad(b, &y_div, &r_sl, &q_sw, Some(b_sw), c0, h, &p_sw, p_reg, &y_v2);
+                b.play(&mcp_rec, true);
+
+                b.free_n(&p_sw);
+                b.free(g_and);
+                b.free(tmp);
+                b.free_n(&ez);
+                b.free_n(&y_v2);
+                b.free_n(&y_pad);
+            }
+            b.x(b_sw);
+            b.free_n(&q_sw);
+        }
+
+        // 3.3 If b_sw == 1 (delta == 1): q_sl -> t_{j-1}, permute (r_j, r_{j-1}, t_{j-1}) -> (t_{j-1}, r_j, r_{j-1})!
+        {
+            let ez = b.alloc_n(5);
+            let tmp = b.alloc();
+            let g_and = b.alloc();
+            let q_v2 = b.alloc_n(emax);
+            let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            let mut q_ext = Vec::with_capacity(128 + emax);
+            q_ext.extend_from_slice(&q_sl);
+            q_ext.extend_from_slice(&q_v2);
+            map_cp_fast_g(b, &q_ext, &y_sl, &r_sl, &[], b_sw, b_sw, emax, tail, &ez, tmp, g_and, c0, h, &p_sw, p_reg);
+            b.free_n(&p_sw);
+            b.free_n(&q_v2);
+            b.free(g_and);
+            b.free(tmp);
+            b.free_n(&ez);
+            cswap_regs(b, b_sw, &r_sl, &q_sl);
+            cswap_regs(b, b_sw, &y_sl, &q_sl);
+        }
+    }
+
+    // 3.5 Re-allocate l_sw_pad and UNTUCK from p_reg[127 - m] using clz(q_sl) (q_sl == r_j when delta == 0!)
+    let l_sw_pad = b.alloc_n(q0_bits + 2);
+    {
+        b.x(b_sw); // b_sw == 1 means delta == 0!
+        let lzr_max = (q0_bits + 2).min(30);
+        let lzr_w = if lzr_max <= 15 { 4usize } else { 5usize };
+        let lzr = b.alloc_n(lzr_w);
+        let cmp = b.alloc();
+        let do_sw = b.alloc();
+        let ge_chain = b.alloc_n(4);
+        let p_clz_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, lzr_max.saturating_sub(4)));
+        let mut p_clz = Vec::with_capacity(4 + p_clz_ex.len());
+        p_clz.extend_from_slice(&ge_chain);
+        p_clz.extend_from_slice(&p_clz_ex);
+        b.begin();
+        clz_probe_pool(b, &q_sl, &lzr, lzr_max, None, cmp, &p_clz, &dirty_l);
+        let clz_rec = b.end();
+        b.play(&clz_rec, false);
+        for m in 0..q0_bits {
+            ge_const(b, &lzr, (m + 2) as isize, cmp, &ge_chain);
+            b.and_c(b_sw, cmp, do_sw);
+            cswap_bit(b, do_sw, l_sw_pad[m], p_reg[127 - m]);
+            b.and_u(b_sw, cmp, do_sw);
+            ge_const(b, &lzr, (m + 2) as isize, cmp, &ge_chain);
+        }
+        b.play(&clz_rec, true);
+        b.free_n(&p_clz_ex);
+        b.free_n(&ge_chain);
+        b.free(do_sw);
+        b.free(cmp);
+        b.free_n(&lzr);
+        b.x(b_sw);
+    }
+
+    // 4. Uncompute b_sw = [p - r_sl * y_sl < q_sl << 128] NOW (frees b_sw before payload swap!)
+    {
+        let w_ck = 30usize;
+        let guard = 3usize;
+        let u_ck = b.alloc_n(w_ck + guard);
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        b.begin();
+        top_prod_acc_signed_zero_out(b, &u_ck, &y_sl, &r_sl, 256 - w_ck - guard, false, c0, h, &p_sw, p_reg);
+        for &q in &u_ck { b.x(q); }
+        let u_rec = b.end();
+        b.play(&u_rec, false);
+        b.x(b_sw);
+        ge_probe_pool(b, &u_ck[guard..], &q_sl[128 - w_ck..128], b_sw, None, c0, &p_sw, p_reg);
+        b.play(&u_rec, true);
+        b.free_n(&p_sw);
+        b.free_n(&u_ck);
+    }
+    b.free(b_sw);
+
+    // 5. UNIFIED 1-LINE SWITCH_pl PAYLOAD SWAP!
+    let l_sw_len = 130 + q0_bits + 2;
+    let mut l_sw: Vec<QubitId> = Vec::with_capacity(l_sw_len);
+    for k in 0..130 { l_sw.push(p_reg[257 - k]); }
+    l_sw.extend_from_slice(&l_sw_pad);
+    let mut l_sw_ext: Vec<QubitId> = Vec::with_capacity(l_sw_len + 1);
+    l_sw_ext.extend_from_slice(&l_sw);
+    l_sw_ext.push(l_sign);
+
+    // 5a. Compute d0_pos = s_mid * L_old + ry[ky] >= 0 in l_sw_ext (l_sign returns |0>!)
+    {
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        neg_mod2k_pool(b, &l_sw, Some(l_sign), &p_sw, &dirty_l);
+        neg_mod2k_pool(b, &l_sw_ext, Some(sign_lane), &p_sw, &dirty_l);
+        add_uncontrolled_tail(b, false, &l_sw_ext[..128], &r_sl, &l_sw_ext[128..], c0, h, &p_sw, &dirty_l);
+        b.free_n(&p_sw);
+    }
+
+    // 5b-5d. Divide d0_pos by ry[ky] into e_plus1, swap d_old <-> d_sw, L_pos = d_old + e_plus1 * ty[ky]!
+    {
+        let e_plus1 = b.alloc_n(q0_bits + 1);
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+        if p_sw.len() >= 2 {
+            div_rem_nr(b, &l_sw, &r_sl, &e_plus1, None, c0, h, &p_sw, &dirty_l);
+        } else {
+            div_rem_fixed(b, &l_sw, &r_sl, &e_plus1, None, c0, h, &p_sw, &dirty_l);
+        }
+        for k in 0..128 {
+            b.swap(p_reg[k], l_sw[k]);
+        }
+        if p_sw.len() >= 2 {
+            div_rem_nr_inv(b, &l_sw, &q_sl, &e_plus1, None, c0, h, &p_sw, &dirty_l);
+        } else {
+            div_rem_inv(b, &l_sw, &q_sl, &e_plus1, None, c0, h, &p_sw, &dirty_l);
+        }
+        b.free_n(&p_sw);
+        b.free_n(&e_plus1);
+    }
+
+    // 5e. L_rel = L_pos - ty[ky] in l_sw_ext (two's comp), flip sign_lane ^= s_y_in -> (ky - 1) & 1,
+    //     and multiply by s_ky -> l_sw_ext holds L_sw = s_ky * L_rel in two's complement!
+    {
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        add_uncontrolled_tail(b, true, &l_sw_ext[..128], &q_sl, &l_sw_ext[128..], c0, h, &p_sw, &dirty_l);
+        if let Some(sy) = s_y_in {
+            b.cx(sy, sign_lane); // sign_lane now holds (ky - 1) & 1!
+            neg_mod2k_pool(b, &l_sw_ext, Some(sign_lane), &p_sw, &dirty_l);
+        }
+        neg_mod2k_pool(b, &l_sw, Some(l_sign), &p_sw, &dirty_l);
+        b.free_n(&p_sw);
+    }
+
+    // 6. UNWIND step k = ky (EXACT inverse of step0_payload_advance at tprev = 128)!
+    {
+        let e_ky = b.alloc_n(q0_bits);
+        {
+            let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+            b.begin();
+            neg_mod2k_pool(b, &l_sw, Some(l_sign), &p_sw, &dirty_l);
+            if s_y_in.is_some() {
+                neg_mod2k_pool(b, &l_sw_ext, Some(sign_lane), &p_sw, &dirty_l);
+            }
+            add_uncontrolled_tail(b, true, &l_sw_ext[..128], &y_sl, &l_sw_ext[128..], c0, h, &p_sw, &dirty_l);
+            add_uncontrolled_tail(b, false, &l_sw_ext[..128], &q_sl, &l_sw_ext[128..], c0, h, &p_sw, &dirty_l);
+            if s_y_in.is_some() {
+                b.x(sign_lane);
+                add_const_1_pool(b, &l_sw_ext, Some(sign_lane), true, &p_sw, &dirty_l);
+                b.x(sign_lane);
+            }
+            let w_prep = b.end();
+
+            b.play(&w_prep, false);
+            b.x(l_sw_ext[l_sw_len]);
+            if p_sw.len() >= 2 {
+                div_rem_nr(b, &l_sw, &q_sl, &e_ky, Some(l_sw_ext[l_sw_len]), c0, h, &p_sw, &dirty_l);
+            } else {
+                div_rem_fixed(b, &l_sw, &q_sl, &e_ky, Some(l_sw_ext[l_sw_len]), c0, h, &p_sw, &dirty_l);
+            }
+            b.x(l_sw_ext[l_sw_len]);
+            b.play(&w_prep, true);
+            b.free_n(&p_sw);
+        }
+
+        // 6b. Add e_ky * ry[ky] into [p[0..128], d_hi] AND erase e_ky -> |0> in ONE div_rem_nr_inv!
+        let lzt_max = q0_bits.min(30);
+        let lzt_w = if lzt_max <= 15 { 4usize } else { 5usize };
+        let d_hi = b.alloc_n(lzt_max + 1);
+
+        let mut d_full: Vec<QubitId> = Vec::with_capacity(128 + d_hi.len());
+        d_full.extend_from_slice(&p_reg[0..128]);
+        d_full.extend_from_slice(&d_hi);
+        {
+            let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            if p_sw.len() >= 2 {
+                div_rem_nr_inv(b, &d_full, &r_sl, &e_ky, None, c0, h, &p_sw, &dirty_d);
+            } else {
+                div_rem_inv(b, &d_full, &r_sl, &e_ky, None, c0, h, &p_sw, &dirty_d);
+            }
+            b.free_n(&p_sw);
+        }
+        b.free_n(&e_ky);
+
+        let lzt = b.alloc_n(lzt_w);
+        let cmp = b.alloc();
+        let ge_chain = b.alloc_n(4);
+        let p_clz_ex = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, lzt_max.saturating_sub(4)));
+        let mut p_clz = Vec::with_capacity(4 + p_clz_ex.len());
+        p_clz.extend_from_slice(&ge_chain);
+        p_clz.extend_from_slice(&p_clz_ex);
+        b.begin();
+        clz_probe_pool(b, &q_sl, &lzt, lzt_max, None, cmp, &p_clz, &dirty_l);
+        let clz_rec = b.end();
+        b.play(&clz_rec, false);
+        for k in 0..=lzt_max {
+            if 128 + k >= 258 { break; }
+            ge_const(b, &lzt, k as isize, cmp, &ge_chain);
+            cswap_bit(b, cmp, p_reg[128 + k], d_hi[k]);
+            ge_const(b, &lzt, k as isize, cmp, &ge_chain);
+        }
+        b.play(&clz_rec, true);
+        b.free_n(&p_clz_ex);
+        b.free_n(&ge_chain);
+        b.free(cmp);
+        b.free_n(&lzt);
+        b.free_n(&d_hi);
+    }
+
+    b.free_n(&l_sw_pad);
+    b.free(h);
+    b.free(c0);
+}
+
+/// Complete Self-Dual Macro-Block Payload Inverter (with known `s_y_in = (N - 2) & 1`, e.g. `T4`):
+///   `F_pl = H_pl^{-1} o SWITCH_pl o H_pl`
+///   - Entry: `ring[0..256] = x` (`0 < x <= p/2`), `p_reg[0..256] = dy`, `p_reg[256..259] = 0`,
+///            `sign_lane = 0`, `s_y_in = (N - 2) & 1`, `m_bit_out = 0`.
+///   - Exit:  `ring[0..256] = y` (`x * y === (-1)^{s_y_in} mod p`),
+///            `p_reg[0..256] = ((-1)^{m_bit_out} * dy / x) mod p`, `p_reg[256..259] = 0`,
+///            `sign_lane = 0`, `m_bit_out = (j_mid - 1 + delta) & 1`!
+pub fn f_self_dual_pl_known_sy(
+    b: &mut B,
+    ring: &[QubitId],  // len 256
+    p_reg: &[QubitId], // len 259
+    s_y_in: QubitId,
+    m_bit_out: QubitId,
+    sched: &[ColSpec],
+) {
+    let sign_lane = b.alloc();
+    let mut q_reg: Vec<QubitId> = Vec::with_capacity(128);
+    let mut col_recs: Vec<(usize, Vec<super::builder::G>)> = Vec::with_capacity(sched.len());
+
+    let prev_allow = b.allow_rec_free;
+    b.allow_rec_free = true;
+    for (idx, cs) in sched.iter().enumerate() {
+        let grow = cs.ti - q_reg.len();
+        q_reg.extend(b.alloc_n(grow));
+        if idx == 0 { b.x(q_reg[0]); }
+        b.begin();
+        h_col_pl(b, ring, &q_reg, p_reg, cs, sign_lane);
+        let rec = b.end();
+        b.play(&rec, false);
+        col_recs.push((grow, rec));
+    }
+    b.allow_rec_free = prev_allow;
+
+    let last = sched.last().unwrap();
+    switch_midpoint_pl(b, ring, &q_reg, p_reg, sign_lane, Some(s_y_in), Some(m_bit_out), 21, 20, last.tail);
+
+    for (idx, (grow, rec)) in col_recs.into_iter().enumerate().rev() {
+        b.play(&rec, true);
+        if idx == 0 { b.x(q_reg[0]); }
+        let new_len = q_reg.len() - grow;
+        let freed = q_reg.split_off(new_len);
+        b.free_n(&freed);
+    }
+    assert!(q_reg.is_empty());
+    b.free(sign_lane);
+}
+
+/// Complete Self-Dual Macro-Block Payload Division `T1` (NO prior `s_y` required!):
+///   `(|x>, |dy>, |0>, |0>) -> (|y>, |(-1)^{m_bit} * dy / x mod p>, |s_y>, |m_bit>)`
+/// where `x * y === (-1)^{s_y} (mod p)` and `0 < x, y <= p/2`!
+pub fn f_self_dual_pl(
+    b: &mut B,
+    ring: &[QubitId],  // len 256
+    p_reg: &[QubitId], // len 259
+    sign_lane: QubitId,
+    m_bit_out: QubitId,
+    sched: &[ColSpec],
+) {
+    let mut q_reg: Vec<QubitId> = Vec::with_capacity(128);
+    let prev_allow = b.allow_rec_free;
+    b.allow_rec_free = true;
+
+    // 1. Forward half H_pl (exact parity tie-breaker)
+    for (idx, cs) in sched.iter().enumerate() {
+        let grow = cs.ti - q_reg.len();
+        q_reg.extend(b.alloc_n(grow));
+        if idx == 0 { b.x(q_reg[0]); }
+        h_col_pl_mode(b, ring, &q_reg, p_reg, cs, sign_lane, None, TieMode::ExactFromParity);
+    }
+
+    // 2. Midpoint SWITCH_pl (unknown s_y; m_bit_out stays |0> and is reused directly as s_rel_lane -> -1 Q!)
+    let last = sched.last().unwrap();
+    switch_midpoint_pl(b, ring, &q_reg, p_reg, sign_lane, None, None, 21, 20, last.tail);
+
+    // 3. Inverse half H_pl^{-1} using m_bit_out directly as relative sign `s_rel_lane` (0 -> (ky - 1) & 1)!
+    //    Propagate a single `k_par` qubit across t = 0..20 (computed ONCE at the t <= 20 boundary, auto-zero at t = 0!)
+    let mut k_par: Option<QubitId> = None;
+    for (idx, cs) in sched.iter().enumerate().rev() {
+        let tm = if cs.ti <= 20 {
+            let kp = *k_par.get_or_insert_with(|| b.alloc());
+            TieMode::ExternalParity(kp)
+        } else if cs.tprev <= 20 {
+            let kp = *k_par.get_or_insert_with(|| b.alloc());
+            TieMode::Step0ExternalAndUncompute(kp)
+        } else {
+            TieMode::Zero
+        };
+        b.begin();
+        h_col_pl_mode(b, ring, &q_reg, p_reg, cs, m_bit_out, Some(sign_lane), tm);
+        let rec = b.end();
+        b.play(&rec, true);
+        if idx == 0 { b.x(q_reg[0]); }
+        let grow = cs.ti - cs.tprev;
+        let new_len = q_reg.len() - grow;
+        let freed = q_reg.split_off(new_len);
+        b.free_n(&freed);
+    }
+    if let Some(kp) = k_par { b.free(kp); }
+    assert!(q_reg.is_empty());
+
+    // 4. Convert m_bit_out from (ky - 1) & 1 to m_bit = ((ky - 1) ^ s_y) & 1 = (j_mid - 1 + delta) & 1!
+    b.cx(sign_lane, m_bit_out);
+    b.allow_rec_free = prev_allow;
+}
+
+/// Exact gate-for-gate inverse of `f_self_dual_pl` (`T4 = T1^{-1}`):
+///   `(|y>, |(-1)^{m_bit} * lam>, |s_y>, |m_bit>) -> (|x>, |lam * x mod p>, |0>, |0>)`!
+pub fn f_self_dual_pl_inv(
+    b: &mut B,
+    ring: &[QubitId],  // len 256
+    p_reg: &[QubitId], // len 259
+    sign_lane: QubitId,
+    m_bit_out: QubitId,
+    sched: &[ColSpec],
+) {
+    let prev_allow = b.allow_rec_free;
+    b.allow_rec_free = true;
+
+    // Reverse of step 4: convert m_bit_out from m_bit to (ky - 1) & 1 = m_bit ^ sign_lane!
+    b.cx(sign_lane, m_bit_out);
+
+    // Reverse of step 3: forward play of inverse-half columns (uncomputes m_bit_out -> |0>!)
+    let mut q_reg: Vec<QubitId> = Vec::with_capacity(128);
+    let mut k_par: Option<QubitId> = None;
+    for (idx, cs) in sched.iter().enumerate() {
+        let grow = cs.ti - q_reg.len();
+        q_reg.extend(b.alloc_n(grow));
+        if idx == 0 { b.x(q_reg[0]); }
+        let tm = if cs.ti <= 20 {
+            let kp = *k_par.get_or_insert_with(|| b.alloc());
+            TieMode::ExternalParity(kp)
+        } else if cs.tprev <= 20 {
+            let kp = *k_par.get_or_insert_with(|| b.alloc());
+            TieMode::Step0ExternalAndUncompute(kp)
+        } else {
+            TieMode::Zero
+        };
+        h_col_pl_mode(b, ring, &q_reg, p_reg, cs, m_bit_out, Some(sign_lane), tm);
+        if cs.tprev <= 20 && cs.ti > 20 {
+            if let Some(kp) = k_par.take() { b.free(kp); }
+        }
+    }
+    if let Some(kp) = k_par { b.free(kp); }
+
+    // Reverse of step 2: exact inverse of switch_midpoint_pl
+    let last = sched.last().unwrap();
+    b.begin();
+    switch_midpoint_pl(b, ring, &q_reg, p_reg, sign_lane, None, None, 21, 20, last.tail);
+    let sw_rec = b.end();
+    b.play(&sw_rec, true);
+
+    // Reverse of step 1: exact inverse of forward-half H_pl columns
+    for (idx, cs) in sched.iter().enumerate().rev() {
+        b.begin();
+        h_col_pl_mode(b, ring, &q_reg, p_reg, cs, sign_lane, None, TieMode::ExactFromParity);
+        let rec = b.end();
+        b.play(&rec, true);
+        if idx == 0 { b.x(q_reg[0]); }
+        let grow = cs.ti - cs.tprev;
+        let new_len = q_reg.len() - grow;
+        let freed = q_reg.split_off(new_len);
+        b.free_n(&freed);
+    }
+    assert!(q_reg.is_empty());
+    b.allow_rec_free = prev_allow;
+}
+
+/// Zero-ring-overhead no-payload column `h_col_256` (`ring.len() == 256`, temp `y_ovf` of `b_step` Q).
+pub fn h_col_256(
+    b: &mut B,
+    ring: &[QubitId],  // exact len 256
+    q_reg: &[QubitId], // len >= ti
+    cs: &ColSpec,
+    sign_lane: QubitId,
+    dirty: &[QubitId], // len >= 259
+) {
+    use super::lehmer_inv::stage5_reverse_euclid_uncompute_cp;
+    let (tprev, ti, b_step, w, q0_bits, m_lim, emax, tail) =
+        (cs.tprev, cs.ti, cs.b_step, cs.w, cs.q0_bits, cs.m_lim, cs.emax, cs.tail);
+    let a_len = 256 - tprev;
+    let r_sl: Vec<QubitId> = ring[0..a_len].to_vec();
+    let y_base: Vec<QubitId> = (0..tprev).map(|k| ring[255 - k]).collect();
+    let q_sl: Vec<QubitId> = q_reg[0..ti].to_vec();
+
+    let c0 = b.alloc();
+    let h = b.alloc();
+    let step0_ok = b.alloc();
+
+    let w0 = if tprev >= 126 { 21usize } else if tprev >= 124 { 22usize } else if tprev >= 122 { 23usize } else if tprev >= 116 { 24usize } else if tprev >= 108 { 25usize } else if tprev >= 99 { 26usize } else if tprev >= 45 { 27usize } else { 28usize };
+    let w0 = w0.max(26);
+
+    let g0 = 2usize;
+    let mut y_ovf = if tprev == 0 { b.alloc_n(b_step) } else { vec![] };
+    {
+        let b_len = tprev.max(1);
+        let q0 = b.alloc_n(q0_bits);
+        let cap = lehmer_q_cap();
+        let barrel_res = 2 * (w0 + g0) + 7;
+        let barrel_ok = q0_bits >= 4 && (w0 + g0 + q0_bits) >= 32 && (b.live as usize + barrel_res + q0_bits + 16) <= cap;
+        let fused_res = if barrel_ok { barrel_res } else { 2 * (w0 + g0) + 11 };
+        let use_fused = (b.live as usize + fused_res) <= cap;
+        let nr_res = if use_fused { 11usize } else { 9usize };
+        let y_step0_ref: &[QubitId] = if tprev == 0 { &y_ovf } else { &q_sl[tprev..ti] };
+        if use_fused {
+            let p_q0 = b.alloc_n(extra_pool(b, cap, fused_res, 256));
+            step0_predict_q0_fused(
+                b, &r_sl, &y_base, y_step0_ref, &q_sl[..b_len], ti, w0, &q0, step0_ok, c0, h, &p_q0, dirty,
+            );
+            b.free_n(&p_q0);
+            let y_loc = if tprev >= 1 { b.alloc_n(b_step) } else { vec![] };
+            let y_ref: &[QubitId] = if tprev == 0 { &y_ovf } else { &y_loc };
+            let mut y_full: Vec<QubitId> = Vec::with_capacity(ti);
+            y_full.extend_from_slice(&y_base);
+            y_full.extend_from_slice(y_ref);
+            let p_adv = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+            // Exact theorem: 0 <= t_{j-1} < t_j ALWAYS holds for xr in (0, p/2], and q0 == 0 when step0_ok == 0 -> gate = None!
+            div_rem_nr_inv_zero_q(b, &y_full, &q_sl[..b_len], &q0, None, c0, h, &p_adv, dirty);
+            cswap_regs(b, step0_ok, &y_full, &q_sl);
+            b.free_n(&p_adv);
+            b.free_n(&y_loc);
+        } else {
+            {
+                let p_q0 = b.alloc_n(extra_pool(b, lehmer_q_cap(), nr_res + 2 * (w0 + g0), 256));
+                step0_predict_q0(b, &r_sl, &y_base, &q_sl[..b_len], w0, &q0, None, false, c0, h, &p_q0, dirty);
+                b.free_n(&p_q0);
+            }
+            {
+                let p_ck = b.alloc_n(extra_pool(b, lehmer_q_cap(), 5, 256));
+                check_t_next0_fits_inplace(b, &y_base, y_step0_ref, &q_sl[..b_len], &q0, ti, step0_ok, c0, h, &p_ck, dirty);
+                b.free_n(&p_ck);
+                let y_loc = if tprev >= 1 { b.alloc_n(b_step) } else { vec![] };
+                let y_ref: &[QubitId] = if tprev == 0 { &y_ovf } else { &y_loc };
+                let mut y_full: Vec<QubitId> = Vec::with_capacity(ti);
+                y_full.extend_from_slice(&y_base);
+                y_full.extend_from_slice(y_ref);
+                let p_adv = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+                div_rem_nr_inv(b, &y_full, &q_sl[..b_len], &q0, Some(step0_ok), c0, h, &p_adv, dirty);
+                cswap_regs(b, step0_ok, &y_full, &q_sl);
+                b.free_n(&p_adv);
+                b.free_n(&y_loc);
+            }
+            {
+                let p_q0 = b.alloc_n(extra_pool(b, lehmer_q_cap(), nr_res + 2 * (w0 + g0), 256));
+                b.x(step0_ok);
+                step0_predict_q0(b, &r_sl, &y_base, &q_sl[..b_len], w0, &q0, Some(step0_ok), true, c0, h, &p_q0, dirty);
+                b.x(step0_ok);
+                b.free_n(&p_q0);
+            }
+        }
+        b.free_n(&q0);
+    }
+    // === ULTRA-LEAN B == 1 FAST PATH FOR NO-PAYLOAD h_col_256 (1 single map_cp, ZERO Lehmer, ZERO Stage 5!) ===
+    if b_step == 1 {
+        if tprev >= 1 {
+            y_ovf = b.alloc_n(1);
+        }
+        let mut y_sl: Vec<QubitId> = Vec::with_capacity(ti);
+        y_sl.extend_from_slice(&y_base);
+        y_sl.extend_from_slice(&y_ovf);
+        let m_p = b.alloc();
+        {
+            let sum_ovf = b.alloc();
+            let sum_fits = b.alloc();
+            let acc = b.alloc_n(40);
+            let p_b1 = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            let mut y_ext = Vec::with_capacity(ti + 1);
+            y_ext.extend_from_slice(&y_sl);
+            y_ext.push(sum_ovf);
+
+            b.begin();
+            cadd_fast(b, step0_ok, &y_ext, &q_sl, ti + 1, c0, h, &p_b1, dirty);
+            b.x(sum_ovf);
+            b.and_c(step0_ok, sum_ovf, sum_fits);
+            b.x(sum_ovf);
+            cadd_fast(b, sum_fits, &y_ext, &q_sl, ti + 1, c0, h, &p_b1, dirty);
+            top_prod_acc_signed_zero_out(b, &acc, &r_sl, &y_ext, 258 - 40, false, c0, h, &p_b1, dirty);
+            let b1_rec = b.end();
+
+            b.play(&b1_rec, false);
+            b.x(acc[39]);
+            b.ccx(sum_fits, acc[39], m_p);
+            b.x(acc[39]);
+            b.play(&b1_rec, true);
+
+            b.free_n(&p_b1);
+            b.free_n(&acc);
+            b.free(sum_fits);
+            b.free(sum_ovf);
+        }
+
+        // Advance (y_sl, q_sl) -> (t_{jp-1}, t_{jp}) controlled on m_p, then ONE single map_cp(c=1, m_par=!m_p)!
+        {
+            let ez = b.alloc_n(5);
+            let tmp = b.alloc();
+            let g_and = b.alloc();
+            let z_pad = b.alloc_n(emax);
+            let full_pool = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+            let mut z_ext = Vec::with_capacity(a_len + emax);
+            z_ext.extend_from_slice(&r_sl);
+            z_ext.extend_from_slice(&z_pad);
+            let mut map_dirty: Vec<QubitId> = dirty.to_vec();
+            if map_dirty.len() < z_ext.len() + 2 && q_reg.len() > ti {
+                map_dirty.extend_from_slice(&q_reg[ti..]);
+            }
+
+            // Direct t_j-preserving B=1 advance: q_sl <- t_{j+2} (y_sl stays t_j!), map_cp, then y_sl <- t_{j+1} = q_sl - y_sl!
+            cadd_fast(b, m_p, &q_sl, &y_sl, ti, c0, h, &full_pool, dirty);
+            b.x(m_p); // m_par = !m_p (1 if m==1, 0 if m==2); c=&[] is literal 1!
+            map_cp_fast_g(b, &z_ext, &q_sl, &y_sl, &[], m_p, step0_ok, emax, tail, &ez, tmp, g_and, c0, h, &full_pool, &map_dirty);
+            b.x(m_p);
+            neg_mod2k_pool(b, &y_sl, Some(m_p), &full_pool, dirty);
+            cadd_fast(b, m_p, &y_sl, &q_sl, ti, c0, h, &full_pool, dirty);
+
+            b.free_n(&full_pool);
+            b.free_n(&z_pad);
+            b.free(g_and);
+            b.free(tmp);
+            b.free_n(&ez);
+        }
+
+        b.cx(step0_ok, sign_lane);
+        b.cx(m_p, sign_lane);
+        b.cx(y_sl[tprev], m_p);
+        b.cx(q_sl[tprev], step0_ok);
+        b.free(m_p);
+        b.free(step0_ok);
+        b.swap(y_ovf[0], ring[255 - tprev]);
+        b.free_n(&y_ovf);
+        b.free(h);
+        b.free(c0);
+        return;
+    }
+
+    let a_col = b.alloc_n(b_step);
+    let c_col = b.alloc_n(b_step);
+    let m_par_col = b.alloc();
+    let pre_cp = if b_step >= 5 {
+        let cap = lehmer_q_cap();
+        let b_len_s = tprev.max(1);
+        let lzt_s = (if tprev < 64 { 22usize } else { 19usize }).min(b_len_s.saturating_sub(1));
+        let hist_s: usize = (0..m_lim).map(|s| fib_e_bits(b_step, s)).sum();
+        let y_ovf_s = if tprev >= 1 { b_step } else { 0 };
+        let qh_body = (3 * b_step + m_lim + hist_s + 7).max(11);
+        let qt_body = (4 * b_step + m_lim + 7).max(11);
+        let direct_uv = (w + lzt_s + 2) + (w + 2);
+        let sep_uv = w + (w + 2);
+        let live0 = b.live as usize + y_ovf_s;
+        if (live0 + direct_uv + qh_body) <= cap {
+            (live0 + direct_uv + qh_body + 3 * b_step) <= cap
+        } else if b_step >= 4 && (live0 + w + (w + lzt_s + 2) + 11) <= cap && (live0 + sep_uv + qh_body) <= cap {
+            (live0 + w + (w + lzt_s + 2) + 11 + b_step) <= cap && (live0 + sep_uv + qh_body + 3 * b_step) <= cap
+        } else if (live0 + direct_uv + qt_body) <= cap {
+            false
+        } else {
+            (live0 + w + (w + lzt_s + 2) + 11 + b_step) <= cap && (live0 + sep_uv + qh_body + 3 * b_step) <= cap
+        }
+    } else {
+        false
+    };
+    let c_p_pre = if pre_cp { b.alloc_n(b_step) } else { vec![] };
+    let cp_ready = {
+        let y_ovf_s11 = if tprev >= 1 { b.alloc_n(b_step) } else { vec![] };
+        let y_ovf_ref: &[QubitId] = if tprev == 0 { &y_ovf } else { &y_ovf_s11 };
+        let mut y_s11: Vec<QubitId> = Vec::with_capacity(ti);
+        y_s11.extend_from_slice(&y_base);
+        y_s11.extend_from_slice(y_ovf_ref);
+        let emitted = substep11_predict_only_256_cp(
+            b, &r_sl, &y_s11, &q_sl, tprev, ti, b_step, w, m_lim,
+            step0_ok, &a_col, &c_col, if pre_cp { Some(&c_p_pre) } else { None }, m_par_col, c0, h, &[], dirty,
+        );
+        b.free_n(&y_ovf_s11);
+        emitted
+    };
+    b.cx(m_par_col, sign_lane);
+
+    // Direct t_j-preserving Stage 2-4 (ZERO qy_to_tj_fast_g forward/inverse, y_ovf deferred to Step C -> +B clean andc lanes!)
+    let y_short: &[QubitId] = if tprev == 0 { &y_ovf[0..1] } else { &y_base };
+    let mut c_p_kept: Vec<QubitId> = vec![];
+    let mut y_sl: Vec<QubitId> = Vec::with_capacity(ti);
+    {
+        let ec_lim = b_step - 1;
+
+        // Step A: q_sl: t_{j+1} -> t_{jp} = c_col * t_{j+1} + c_p_out * t_j (y_short stays t_j!)
+        {
+            let cap = lehmer_q_cap();
+            let c_p_out = if c_p_pre.is_empty() { b.alloc_n(b_step) } else { c_p_pre };
+            let ac_hist: usize = (0..m_lim).map(|s| fib_e_bits(b_step, s)).sum();
+            let ac_res_qh = 5 * b_step + m_lim + ac_hist + 9;
+            let ac_res = if (b_step == 2 && m_lim == 3) || (b_step == 3 && m_lim == 4) || (b_step == 4 && m_lim == 6) {
+                0
+            } else if (b.live as usize + ac_res_qh) <= cap {
+                ac_res_qh
+            } else {
+                7 * b_step + m_lim + 7
+            };
+            let free_b_cp = cap.saturating_sub(b.live as usize + 1);
+            let use_exact_b = should_use_map_cp_exact(a_len, ti, y_short.len(), emax, tail, free_b_cp, dirty.len());
+            let map_sat_cp = if use_exact_b {
+                free_b_cp.saturating_sub(ti) >= ti.max(32 + b_step)
+            } else {
+                free_b_cp.saturating_sub(emax + 6) >= ti + tail
+            };
+            let keep_cp = b_step >= 4
+                && (b.live as usize + 5 * b_step + m_lim + ac_hist + 10 + if b_step == 4 { ti } else { 0 }) <= cap
+                && map_sat_cp;
+            if !cp_ready {
+                b.cx(step0_ok, m_par_col);
+                let p_ac = b.alloc_n(extra_pool(b, cap, ac_res, 64));
+                compute_c_from_bd(b, &c_p_out, &a_col, &c_col, m_par_col, step0_ok, m_lim, c0, h, &p_ac, dirty);
+                b.free_n(&p_ac);
+                b.cx(step0_ok, m_par_col);
+            }
+            {
+                if (b.live as usize + b_step + 1) <= cap {
+                    let q_pad = b.alloc_n(b_step);
+                    let p_a = b.alloc_n(extra_pool(b, cap, 0, 256).max(1));
+                    let mut q_ext: Vec<QubitId> = Vec::with_capacity(ti + b_step);
+                    q_ext.extend_from_slice(&q_pad);
+                    q_ext.extend_from_slice(&q_sl);
+                    b.x(step0_ok);
+                    b.cx(step0_ok, c_col[0]);
+                    b.x(step0_ok);
+                    mul_exact_inplace(b, &q_ext, &c_col, ti, c0, h, &p_a, dirty);
+                    swap_rotate_left(b, &q_ext, ti);
+                    b.x(step0_ok);
+                    b.cx(step0_ok, c_col[0]);
+                    b.x(step0_ok);
+                    let mut p_add: Vec<QubitId> = Vec::with_capacity(p_a.len() + q_pad.len());
+                    p_add.extend_from_slice(&p_a);
+                    p_add.extend_from_slice(&q_pad);
+                    if tprev == 0 {
+                        cadd_fast(b, y_ovf[0], &q_sl, &c_p_out, ti, c0, h, &p_add, dirty);
+                    } else {
+                        add_prod_signed(b, &q_sl, &y_base, &c_p_out, false, c0, h, &p_add, dirty);
+                    }
+                    b.free_n(&p_a);
+                    b.free_n(&q_pad);
+                } else {
+                    let ez_a = b.alloc_n(4);
+                    let tmp_a = b.alloc();
+                    let g_and_a = b.alloc();
+                    let p_a = b.alloc_n(extra_pool(b, cap, 0, 256));
+                    b.begin();
+                    v2_probe_pool(b, &c_col, &ez_a, ec_lim, Some(step0_ok), tmp_a, &p_a, dirty);
+                    let pc_a = b.end();
+                    b.play(&pc_a, false);
+                    barrel_rot(b, &c_col, &ez_a, true);
+                    barrel_rot(b, &q_sl, &ez_a, false);
+                    mul_odd_small_exact(b, &q_sl, &c_col, None, g_and_a, c0, h, &p_a, dirty);
+                    barrel_rot(b, &c_col, &ez_a, false);
+                    b.play(&pc_a, true);
+                    if tprev == 0 {
+                        cadd_fast(b, y_ovf[0], &q_sl, &c_p_out, ti, c0, h, &p_a, dirty);
+                    } else {
+                        add_prod_signed(b, &q_sl, &y_base, &c_p_out, false, c0, h, &p_a, dirty);
+                    }
+                    b.free_n(&p_a);
+                    b.free(g_and_a);
+                    b.free(tmp_a);
+                    b.free_n(&ez_a);
+                }
+            }
+            if !keep_cp {
+                b.cx(step0_ok, m_par_col);
+                let p_ac = b.alloc_n(extra_pool(b, cap, ac_res, 64));
+                compute_c_from_bd(b, &c_p_out, &a_col, &c_col, m_par_col, step0_ok, m_lim, c0, h, &p_ac, dirty);
+                b.free_n(&p_ac);
+                b.cx(step0_ok, m_par_col);
+                b.free_n(&c_p_out);
+            } else {
+                c_p_kept = c_p_out;
+            }
+        }
+
+        let g_and = b.alloc();
+
+        // Step B: ONE direct map_cp with (q_sl = t_{jp}, y_short = t_j) — exact-integer when cheaper!
+        {
+            let cap = lehmer_q_cap();
+            let mut map_dirty: Vec<QubitId> = dirty.to_vec();
+            if map_dirty.len() < a_len + ti.max(emax) + 2 && q_reg.len() > ti {
+                map_dirty.extend_from_slice(&q_reg[ti..]);
+            }
+            let free_b = cap.saturating_sub(b.live as usize);
+            if should_use_map_cp_exact(a_len, ti, y_short.len(), emax, tail, free_b, map_dirty.len()) {
+                let z_pad = b.alloc_n(ti);
+                let p_map = b.alloc_n(extra_pool(b, cap, 0, 256).max(1));
+                map_cp_exact_g(b, &r_sl, &z_pad, &q_sl, y_short, &c_col, m_par_col, step0_ok, g_and, c0, h, &p_map, &map_dirty);
+                b.free_n(&p_map);
+                b.free_n(&z_pad);
+            } else {
+                let ez = b.alloc_n(5);
+                let tmp = b.alloc();
+                let z_pad = b.alloc_n(emax);
+                let mut z_ext = Vec::with_capacity(a_len + emax);
+                z_ext.extend_from_slice(&r_sl);
+                z_ext.extend_from_slice(&z_pad);
+                let p_map = b.alloc_n(extra_pool(b, cap, 0, 256));
+                map_cp_fast_g(b, &z_ext, &q_sl, y_short, &c_col, m_par_col, step0_ok, emax, tail, &ez, tmp, g_and, c0, h, &p_map, &map_dirty);
+                b.free_n(&p_map);
+                b.free_n(&z_pad);
+                b.free(tmp);
+                b.free_n(&ez);
+            }
+        }
+
+        if tprev >= 1 {
+            y_ovf = b.alloc_n(b_step);
+        }
+        y_sl.extend_from_slice(&y_base);
+        y_sl.extend_from_slice(&y_ovf);
+
+        // Step C: y_ext: t_j -> t_{jp-1} = ((-1)^{m_par_p} * t_j + a_col * t_{jp}) / c_col
+        {
+            let y_pad = b.alloc_n(b_step);
+            let mut y_ext = Vec::with_capacity(ti + b_step);
+            y_ext.extend_from_slice(&y_sl);
+            y_ext.extend_from_slice(&y_pad);
+            let p_c = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(1));
+
+            b.cx(step0_ok, m_par_col);
+            neg_mod2k_pool(b, &y_ext, Some(m_par_col), &p_c, dirty);
+            b.cx(step0_ok, m_par_col);
+
+            add_prod_signed(b, &y_ext, &q_sl, &a_col, false, c0, h, &p_c, dirty);
+
+            b.x(step0_ok);
+            b.cx(step0_ok, c_col[0]);
+            b.x(step0_ok);
+            div_exact_inplace(b, &y_ext, &c_col, ti, c0, h, &p_c, dirty);
+            swap_rotate_left(b, &y_ext, b_step);
+            b.x(step0_ok);
+            b.cx(step0_ok, c_col[0]);
+            b.x(step0_ok);
+
+            b.free_n(&p_c);
+            b.free_n(&y_pad);
+        }
+
+        b.free(g_and);
+    }
+
+    {
+        let p_nz = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, b_step));
+        nz_probe_pool(b, &c_col, step0_ok, None, &p_nz, dirty);
+        b.free_n(&p_nz);
+    }
+    b.free(step0_ok);
+    {
+        stage5_reverse_euclid_uncompute_cp(
+            b, &q_sl, &y_sl, tprev, b_step, m_lim, &a_col, &c_col,
+            if c_p_kept.is_empty() { None } else { Some(&c_p_kept) },
+            m_par_col, c0, h, &[], dirty,
+        );
+    }
+
+    b.free_n(&c_p_kept);
+
+    b.free(m_par_col);
+    b.free_n(&c_col);
+    b.free_n(&a_col);
+    for k in 0..b_step { b.swap(y_ovf[k], ring[255 - tprev - k]); }
+    b.free_n(&y_ovf);
+    b.free(h);
+    b.free(c0);
+}
+
+/// Zero-ring-overhead midpoint SWITCH (no payload) that ALSO outputs `m_bit_out ^= (j_mid - 1 + delta) & 1`!
+pub fn switch_midpoint_256(
+    b: &mut B,
+    ring: &[QubitId],  // exact len 256
+    q_reg: &[QubitId], // exact len 128
+    q0_bits: usize,
+    emax: usize,
+    tail: usize,
+    sign_lane: QubitId,
+    m_bit_out: QubitId,
+    dirty: &[QubitId],
+) {
+    let r_sl: Vec<QubitId> = ring[0..128].to_vec();
+    let y_sl: Vec<QubitId> = (0..128).map(|k| ring[255 - k]).collect();
+    let q_sl: Vec<QubitId> = q_reg[0..128].to_vec();
+
+    let c0 = b.alloc();
+    let h = b.alloc();
+    let b_sw = b.alloc();
+
+    let y_pad = b.alloc_n(q0_bits);
+    {
+        let ez = b.alloc_n(5);
+        let tmp = b.alloc();
+        let g_and = b.alloc();
+        let one_act = b.alloc();
+        let y_v2 = b.alloc_n(emax);
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        let mut y_ext = Vec::with_capacity(128 + q0_bits + emax);
+        y_ext.extend_from_slice(&y_sl);
+        y_ext.extend_from_slice(&y_pad);
+        y_ext.extend_from_slice(&y_v2);
+
+        b.x(one_act);
+        map_cp_fast_g(b, &y_ext, &r_sl, &q_sl, &[], one_act, one_act, emax, tail, &ez, tmp, g_and, c0, h, &p_sw, dirty);
+        b.x(one_act);
+        b.free_n(&p_sw);
+        b.free_n(&y_v2);
+        b.free(one_act);
+        b.free(g_and);
+        b.free(tmp);
+        b.free_n(&ez);
+    }
+
+    {
+        let p_mcx = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, q0_bits));
+        let mut ctrls = Vec::with_capacity(q0_bits);
+        for &q in &y_pad { b.x(q); ctrls.push(q); }
+        mcx_pool(b, &ctrls, b_sw, &p_mcx, dirty);
+        for &q in &y_pad { b.x(q); }
+        b.free_n(&p_mcx);
+    }
+    b.cx(b_sw, sign_lane);
+    b.cx(sign_lane, m_bit_out);
+
+    {
+        let q_sw = b.alloc_n(q0_bits);
+        let mut y_div = Vec::with_capacity(128 + q0_bits);
+        y_div.extend_from_slice(&y_sl);
+        y_div.extend_from_slice(&y_pad);
+        b.x(b_sw);
+        {
+            let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256).max(2));
+            div_rem_nr(b, &y_div, &r_sl, &q_sw, Some(b_sw), c0, h, &p_sw, dirty);
+            b.free_n(&p_sw);
+        }
+        cswap_regs(b, b_sw, &r_sl, &q_sl);
+        let cap_sw = lehmer_q_cap();
+        let free_after_ypad = cap_sw.saturating_sub((b.live as usize).saturating_sub(y_pad.len()));
+        let w_sw = ((free_after_ypad.saturating_sub(15)) / 2).saturating_sub(2).min(36);
+        if w_sw >= 28 {
+            b.free_n(&y_pad);
+            let p_sw = b.alloc_n(extra_pool(b, cap_sw, 2 * (w_sw + 2) + 11, 256).max(2));
+            step0_predict_q0(b, &r_sl, &y_sl, &q_sl, w_sw, &q_sw, Some(b_sw), true, c0, h, &p_sw, dirty);
+            b.free_n(&p_sw);
+        } else {
+            let y_v2 = b.alloc_n(emax);
+            let ez = b.alloc_n(5);
+            let tmp = b.alloc();
+            let g_and = b.alloc();
+            let p_sw = b.alloc_n(extra_pool(b, cap_sw, 0, 256).max(1));
+            let mut y_ext = Vec::with_capacity(128 + q0_bits + emax);
+            y_ext.extend_from_slice(&y_div);
+            y_ext.extend_from_slice(&y_v2);
+
+            b.begin();
+            map_cp_fast_g(b, &y_ext, &r_sl, &q_sl, &[], b_sw, b_sw, emax, tail, &ez, tmp, g_and, c0, h, &p_sw, dirty);
+            let mcp_rec = b.end();
+
+            b.play(&mcp_rec, false);
+            let mut sub_pool = p_sw.clone();
+            sub_pool.extend_from_slice(&y_v2);
+            add_prod_signed(b, &y_div, &r_sl, &q_sw, true, c0, h, &sub_pool, dirty);
+            div_rem_nr_inv_zero_q_with_pad(b, &y_div, &r_sl, &q_sw, Some(b_sw), c0, h, &p_sw, dirty, &y_v2);
+            b.play(&mcp_rec, true);
+
+            b.free_n(&p_sw);
+            b.free(g_and);
+            b.free(tmp);
+            b.free_n(&ez);
+            b.free_n(&y_v2);
+            b.free_n(&y_pad);
+        }
+        b.x(b_sw);
+        b.free_n(&q_sw);
+    }
+
+    {
+        let ez = b.alloc_n(5);
+        let tmp = b.alloc();
+        let g_and = b.alloc();
+        let q_v2 = b.alloc_n(emax);
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        let mut q_ext = Vec::with_capacity(128 + emax);
+        q_ext.extend_from_slice(&q_sl);
+        q_ext.extend_from_slice(&q_v2);
+        map_cp_fast_g(b, &q_ext, &y_sl, &r_sl, &[], b_sw, b_sw, emax, tail, &ez, tmp, g_and, c0, h, &p_sw, dirty);
+        b.free_n(&p_sw);
+        b.free_n(&q_v2);
+        b.free(g_and);
+        b.free(tmp);
+        b.free_n(&ez);
+        cswap_regs(b, b_sw, &r_sl, &q_sl);
+        cswap_regs(b, b_sw, &y_sl, &q_sl);
+    }
+
+    {
+        let w_ck = 30usize;
+        let guard = 3usize;
+        let u_ck = b.alloc_n(w_ck + guard);
+        let p_sw = b.alloc_n(extra_pool(b, lehmer_q_cap(), 0, 256));
+        b.begin();
+        top_prod_acc_signed_zero_out(b, &u_ck, &y_sl, &r_sl, 256 - w_ck - guard, false, c0, h, &p_sw, dirty);
+        for &q in &u_ck { b.x(q); }
+        let u_rec = b.end();
+        b.play(&u_rec, false);
+        b.x(b_sw);
+        ge_probe_pool(b, &u_ck[guard..], &q_sl[128 - w_ck..128], b_sw, None, c0, &p_sw, dirty);
+        b.play(&u_rec, true);
+        b.free_n(&p_sw);
+        b.free_n(&u_ck);
+    }
+
+    b.free(b_sw);
+    b.free(h);
+    b.free(c0);
+}
+
+/// Ultra-low-qubit tapered payload schedule (`Q <= 715`, 54 cols!) with `B = 6 -> 5 -> 4 -> 3 -> 2 -> 1`,
+/// hitting `ti = 16` cleanly for `ExactFromLowProbe`!
+pub fn tapered_schedule_q725() -> Vec<ColSpec> {
+    pl_sched_q715()
+}
+
+pub fn pl_sched_q715() -> Vec<ColSpec> {
+    vec![
+        ColSpec { tprev: 0, ti: 3, b_step: 3, w: 26, q0_bits: 23, m_lim: 4, emax: 22, tail: 31 },
+        ColSpec { tprev: 3, ti: 7, b_step: 4, w: 27, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 7, ti: 11, b_step: 4, w: 27, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 11, ti: 15, b_step: 4, w: 28, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 15, ti: 20, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 20, ti: 23, b_step: 3, w: 25, q0_bits: 23, m_lim: 4, emax: 22, tail: 31 },
+        ColSpec { tprev: 23, ti: 28, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 28, ti: 33, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 33, ti: 38, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 38, ti: 43, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 43, ti: 48, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 48, ti: 53, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 53, ti: 58, b_step: 5, w: 27, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 58, ti: 62, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 62, ti: 66, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 66, ti: 70, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 70, ti: 74, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 74, ti: 78, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 78, ti: 82, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 82, ti: 86, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 86, ti: 90, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 90, ti: 94, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 94, ti: 98, b_step: 4, w: 26, q0_bits: 23, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 98, ti: 101, b_step: 3, w: 25, q0_bits: 23, m_lim: 4, emax: 22, tail: 31 },
+        ColSpec { tprev: 101, ti: 104, b_step: 3, w: 25, q0_bits: 23, m_lim: 4, emax: 22, tail: 31 },
+        ColSpec { tprev: 104, ti: 107, b_step: 3, w: 25, q0_bits: 23, m_lim: 4, emax: 22, tail: 31 },
+        ColSpec { tprev: 107, ti: 110, b_step: 3, w: 25, q0_bits: 23, m_lim: 4, emax: 22, tail: 31 },
+        ColSpec { tprev: 110, ti: 112, b_step: 2, w: 24, q0_bits: 21, m_lim: 3, emax: 22, tail: 31 },
+        ColSpec { tprev: 112, ti: 114, b_step: 2, w: 24, q0_bits: 22, m_lim: 3, emax: 22, tail: 31 },
+        ColSpec { tprev: 114, ti: 116, b_step: 2, w: 24, q0_bits: 20, m_lim: 3, emax: 22, tail: 31 },
+        ColSpec { tprev: 116, ti: 118, b_step: 2, w: 24, q0_bits: 20, m_lim: 3, emax: 22, tail: 31 },
+        ColSpec { tprev: 118, ti: 120, b_step: 2, w: 24, q0_bits: 20, m_lim: 3, emax: 22, tail: 31 },
+        ColSpec { tprev: 120, ti: 122, b_step: 2, w: 24, q0_bits: 20, m_lim: 3, emax: 22, tail: 31 },
+        ColSpec { tprev: 122, ti: 123, b_step: 1, w: 16, q0_bits: 19, m_lim: 1, emax: 22, tail: 31 },
+        ColSpec { tprev: 123, ti: 124, b_step: 1, w: 16, q0_bits: 19, m_lim: 1, emax: 22, tail: 31 },
+        ColSpec { tprev: 124, ti: 125, b_step: 1, w: 16, q0_bits: 19, m_lim: 1, emax: 22, tail: 31 },
+        ColSpec { tprev: 125, ti: 126, b_step: 1, w: 16, q0_bits: 19, m_lim: 1, emax: 22, tail: 31 },
+        ColSpec { tprev: 126, ti: 127, b_step: 1, w: 16, q0_bits: 18, m_lim: 1, emax: 22, tail: 31 },
+        ColSpec { tprev: 127, ti: 128, b_step: 1, w: 16, q0_bits: 19, m_lim: 1, emax: 22, tail: 31 },
+    ]
+}
+
+/// Dedicated aggressive NO-PAYLOAD schedule for `T2` and `T3` (STRICT `Q <= 720`, 39 cols!)
+pub fn inv_sched_q715() -> Vec<ColSpec> {
+    vec![
+        ColSpec { tprev: 0, ti: 5, b_step: 5, w: 28, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 5, ti: 11, b_step: 6, w: 29, q0_bits: 23, m_lim: 9, emax: 22, tail: 31 },
+        ColSpec { tprev: 11, ti: 17, b_step: 6, w: 29, q0_bits: 23, m_lim: 9, emax: 22, tail: 31 },
+        ColSpec { tprev: 17, ti: 24, b_step: 7, w: 30, q0_bits: 23, m_lim: 10, emax: 22, tail: 31 },
+        ColSpec { tprev: 24, ti: 29, b_step: 5, w: 29, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 29, ti: 35, b_step: 6, w: 30, q0_bits: 23, m_lim: 9, emax: 22, tail: 31 },
+        ColSpec { tprev: 35, ti: 41, b_step: 6, w: 30, q0_bits: 23, m_lim: 9, emax: 22, tail: 31 },
+        ColSpec { tprev: 41, ti: 47, b_step: 6, w: 29, q0_bits: 23, m_lim: 9, emax: 22, tail: 31 },
+        ColSpec { tprev: 47, ti: 54, b_step: 7, w: 30, q0_bits: 23, m_lim: 10, emax: 22, tail: 31 },
+        ColSpec { tprev: 54, ti: 59, b_step: 5, w: 28, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 59, ti: 64, b_step: 5, w: 28, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 64, ti: 69, b_step: 5, w: 28, q0_bits: 23, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 69, ti: 74, b_step: 5, w: 28, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 74, ti: 79, b_step: 5, w: 29, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 79, ti: 84, b_step: 5, w: 28, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 84, ti: 89, b_step: 5, w: 28, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 89, ti: 94, b_step: 5, w: 28, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 94, ti: 99, b_step: 5, w: 28, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 99, ti: 104, b_step: 5, w: 28, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 104, ti: 109, b_step: 5, w: 28, q0_bits: 24, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 109, ti: 114, b_step: 5, w: 28, q0_bits: 22, m_lim: 7, emax: 22, tail: 31 },
+        ColSpec { tprev: 114, ti: 118, b_step: 4, w: 27, q0_bits: 20, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 118, ti: 122, b_step: 4, w: 27, q0_bits: 20, m_lim: 6, emax: 22, tail: 31 },
+        ColSpec { tprev: 122, ti: 125, b_step: 3, w: 26, q0_bits: 19, m_lim: 4, emax: 22, tail: 31 },
+        ColSpec { tprev: 125, ti: 128, b_step: 3, w: 26, q0_bits: 19, m_lim: 4, emax: 22, tail: 31 },
+    ]
+}
+
+/// No-payload Self-Dual Inverter `T3` (`ring.len() == 256`) outputting `(y, sign_lane = s_y, m_bit_out = m_bit)`.
+/// Note: Because `H^{-1} o SWITCH o H` is self-dual, `T2 = T3^{-1}` is exact inverse (uncomputes `s_y` and `m_bit`)!
+pub fn f_self_dual_inv_256(
+    b: &mut B,
+    ring: &[QubitId],
+    sign_lane: QubitId,
+    m_bit_out: QubitId,
+    sched: &[ColSpec],
+    dirty: &[QubitId],
+    invert: bool,
+) {
+    let mut q_reg: Vec<QubitId> = Vec::with_capacity(128);
+    let mut col_recs: Vec<(usize, Vec<super::builder::G>)> = Vec::with_capacity(sched.len());
+    let prev_allow = b.allow_rec_free;
+    b.allow_rec_free = true;
+
+    for (idx, cs) in sched.iter().enumerate() {
+        let grow = cs.ti - q_reg.len();
+        q_reg.extend(b.alloc_n(grow));
+        if idx == 0 { b.x(q_reg[0]); }
+        b.begin();
+        h_col_256(b, ring, &q_reg, cs, sign_lane, dirty);
+        let rec = b.end();
+        b.play(&rec, false);
+        col_recs.push((grow, rec));
+    }
+
+    let last = sched.last().unwrap();
+    if !invert {
+        switch_midpoint_256(b, ring, &q_reg, 22, 21, last.tail, sign_lane, m_bit_out, dirty);
+    } else {
+        b.begin();
+        switch_midpoint_256(b, ring, &q_reg, 22, 21, last.tail, sign_lane, m_bit_out, dirty);
+        let sw_rec = b.end();
+        b.play(&sw_rec, true);
+    }
+
+    for (idx, (grow, rec)) in col_recs.into_iter().enumerate().rev() {
+        b.play(&rec, true);
+        if idx == 0 { b.x(q_reg[0]); }
+        let new_len = q_reg.len() - grow;
+        let freed = q_reg.split_off(new_len);
+        b.free_n(&freed);
+    }
+    assert!(q_reg.is_empty());
+    b.allow_rec_free = prev_allow;
+}
+
+/// Exact 1.0-T/bit addition/subtraction of a 128-bit compile-time constant into `out`,
+/// loading chunks into clean `pool` wires (0 Toffolis to load/clear, 1.0 T/bit add).
+fn add_const_u128_pool(
+    b: &mut B,
+    out: &[QubitId],
+    val: u128,
+    sub: bool,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty: &[QubitId],
+) {
+    if val == 0 || out.is_empty() { return; }
+    let chunk_w = (pool.len() / 2).clamp(1, 32);
+    let mut bit = 0usize;
+    while bit < 128 && bit < out.len() {
+        let w = chunk_w.min(128 - bit).min(out.len() - bit);
+        let slice = (val >> bit) & if w == 128 { u128::MAX } else { (1u128 << w) - 1 };
+        if slice != 0 {
+            let cw = &pool[..w];
+            let p_sub = &pool[w..];
+            for i in 0..w {
+                if ((slice >> i) & 1) == 1 { b.x(cw[i]); }
+            }
+            add_uncontrolled_tail(b, sub, &out[bit..bit + w], cw, &out[bit + w..], c0, h, p_sub, dirty);
+            for i in 0..w {
+                if ((slice >> i) & 1) == 1 { b.x(cw[i]); }
+            }
+        }
+        bit += w;
+    }
+}
+
+/// Exact zero-initialized 64-bit square `out[0..128] <- w^2` (`out` MUST be `|0>` on entry, `out.len() >= 130`):
+/// Uses the exact signed-binary half-triangle identity `w^2 = sum_{j=1}^{63} (2*w_j-1)*2^j*w[0..j] + 2^64*w - Q(w)`
+/// with a 0-Toffoli `+2^{2j}` running bias so every row has `nt == 2` (1 T) and lends `out[2j+2..]` as clean `andc`!
+fn add_sq64_zero_out(
+    b: &mut B,
+    out: &[QubitId],
+    w: &[QubitId],
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty: &[QubitId],
+) {
+    assert_eq!(w.len(), 64);
+    assert!(out.len() >= 130 && pool.len() >= 32);
+    let ol = out.len();
+    for j in 1..64usize {
+        // By induction, S_{j-1} < (2/3)*4^j < 2^{2j}, so out[2j] is guaranteed |0>!
+        b.x(out[2 * j]);
+        let tl = &out[2 * j..2 * j + 2];
+        let mut lp: Vec<QubitId> = Vec::with_capacity(pool.len() + (ol - (2 * j + 2)));
+        lp.extend_from_slice(pool);
+        lp.extend_from_slice(&out[2 * j + 2..ol]);
+        let andc = &lp[..lp.len().min(j)];
+        b.x(w[j]);
+        b.cx(w[j], c0);
+        add_signed_tail(b, w[j], c0, &out[j..2 * j], &w[0..j], tl, h, &[], dirty, andc);
+        b.cx(w[j], c0);
+        b.x(w[j]);
+    }
+    // + 2^{64} * w
+    add_uncontrolled_tail(b, false, &out[64..128], w, &out[128..ol], c0, h, pool, dirty);
+    // - Q(w) = - sum_{j=0}^{63} w_j * 4^j (split into two 63-bit halves using 31 clean |0> wires from pool[..31])
+    let zeros = &pool[..31];
+    let p_q = &pool[31..];
+    let mut q_lo: Vec<QubitId> = Vec::with_capacity(63);
+    for j in 0..32usize {
+        q_lo.push(w[j]);
+        if j < 31 { q_lo.push(zeros[j]); }
+    }
+    add_uncontrolled_tail(b, true, &out[0..63], &q_lo, &out[63..ol], c0, h, p_q, dirty);
+    let mut q_hi: Vec<QubitId> = Vec::with_capacity(63);
+    for j in 0..32usize {
+        q_hi.push(w[32 + j]);
+        if j < 31 { q_hi.push(zeros[j]); }
+    }
+    add_uncontrolled_tail(b, true, &out[64..127], &q_hi, &out[127..ol], c0, h, p_q, dirty);
+    // Remove exact running bias sum_{j=1}^{63} 2^{2j} = (4^64 - 4) / 3 = 0x5555...5554
+    const BIAS_SQ64: u128 = 0x5555_5555_5555_5555_5555_5555_5555_5554u128;
+    add_const_u128_pool(b, out, BIAS_SQ64, true, c0, h, pool, dirty);
+}
+
+/// Exact zero-initialized 64x64 product `out[0..128] <- a * b_reg` (`out` MUST be `|0>` on entry, `out.len() >= 129`):
+/// Uses signed-binary with a 0-Toffoli `+2^{63+k}` running bias so every row has `nt == 2` and lends `out[65+k..]`!
+fn add_mul64_zero_out(
+    b: &mut B,
+    out: &[QubitId],
+    a: &[QubitId],
+    b_reg: &[QubitId],
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty: &[QubitId],
+) {
+    assert_eq!(a.len(), 64);
+    assert_eq!(b_reg.len(), 64);
+    assert!(out.len() >= 129);
+    let ol = out.len();
+    for k in 1..64usize {
+        let sh = k - 1;
+        if k > 1 {
+            b.cx(out[63 + k], out[64 + k]);
+        }
+        b.x(out[63 + k]);
+        let tl = &out[63 + k..65 + k];
+        let mut lp: Vec<QubitId> = Vec::with_capacity(pool.len() + (ol - (65 + k)));
+        lp.extend_from_slice(pool);
+        lp.extend_from_slice(&out[65 + k..ol]);
+        let andc = &lp[..lp.len().min(64)];
+        b.x(b_reg[k]);
+        b.cx(b_reg[k], c0);
+        add_signed_tail(b, b_reg[k], c0, &out[sh..sh + 64], a, tl, h, &[], dirty, andc);
+        b.cx(b_reg[k], c0);
+        b.x(b_reg[k]);
+    }
+    add_uncontrolled_tail(b, false, &out[63..127], a, &out[127..ol], c0, h, pool, dirty);
+    b.x(b_reg[0]);
+    csub_fast(b, b_reg[0], out, a, ol, c0, h, pool, dirty);
+    b.x(b_reg[0]);
+    // Remove bias 2^{127} - 2^{64} -> add +2^{64}, sub 2^{127}
+    add_const_1_pool(b, &out[64..ol], None, false, pool, dirty);
+    add_const_1_pool(b, &out[127..ol], None, true, pool, dirty);
+}
+
+/// Exact reversible modular addition `x <- (x + (v << sh)) mod p` (`x` in `[0, p)`, `0 <= (v << sh) < p`,
+/// i.e. `sh + v.len() <= 255` or `(sh + v.len() == 256 && sh >= 33)`), using `p = 2^{256} - C` (`C = 2^{32} + 977`).
+fn modadd_shifted_p(
+    b: &mut B,
+    x: &[QubitId],
+    v: &[QubitId],
+    sh: usize,
+    sub: bool,
+    cout: QubitId,
+    hi_nz: QubitId,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty: &[QubitId],
+) {
+    assert_eq!(x.len(), 256);
+    let vl = v.len();
+    if vl == 0 { return; }
+    assert!(sh + vl <= 255 || (sh + vl == 256 && sh >= 33));
+    assert!(pool.len() >= 34);
+    const C_BITS: [usize; 7] = [0, 4, 6, 7, 8, 9, 32]; // C = 0x1_0000_03D1 = 2^32 + 977
+
+    let do_add = |b: &mut B| {
+        let mut x_full: Vec<QubitId> = Vec::with_capacity(257);
+        x_full.extend_from_slice(x);
+        x_full.push(cout);
+
+        // 1. x_full <- x + (v << sh)
+        add_uncontrolled_tail(b, false, &x[sh..sh + vl], v, &x_full[sh + vl..257], c0, h, pool, dirty);
+
+        // 2. x_full += C (so cout == 1 iff x + (v << sh) >= p, and x[0..256] already equals x + (v << sh) - p!)
+        let c_reg = &pool[..33];
+        let p_c = &pool[33..];
+        for &bit in &C_BITS { b.x(c_reg[bit]); }
+        add_uncontrolled_tail(b, false, &x[0..33], c_reg, &x_full[33..257], c0, h, p_c, dirty);
+        for &bit in &C_BITS { b.x(c_reg[bit]); }
+
+        // 3. If cout == 0 (no wrap), subtract C back from x[0..256] (uncontrolled 1.0-T/bit via CNOT-loaded c_reg!)
+        b.x(cout);
+        for &bit in &C_BITS { b.cx(cout, c_reg[bit]); }
+        add_uncontrolled_tail(b, true, &x[0..33], c_reg, &x[33..256], c0, h, p_c, dirty);
+        for &bit in &C_BITS { b.cx(cout, c_reg[bit]); }
+        b.x(cout);
+
+        // 4. Uncompute cout = [x_new < (v << sh)] = [x_new[sh..256] < v]
+        if sh + vl < 256 {
+            nz_probe_pool(b, &x[sh + vl..256], hi_nz, None, pool, dirty);
+            b.x(hi_nz);
+            b.cx(hi_nz, cout);
+            ge_probe_pool(b, &x[sh..sh + vl], v, cout, Some(hi_nz), c0, pool, dirty);
+            b.x(hi_nz);
+            nz_probe_pool(b, &x[sh + vl..256], hi_nz, None, pool, dirty);
+        } else {
+            b.x(cout);
+            ge_probe_pool(b, &x[sh..256], v, cout, None, c0, pool, dirty);
+        }
+    };
+
+    if !sub {
+        do_add(b);
+    } else {
+        b.begin();
+        do_add(b);
+        let rec = b.end();
+        b.play(&rec, true);
+    }
+}
+
+/// Exact reversible modular addition `x <- (x +/- (v * 2^s)) mod p` for arbitrary compile-time shift `s`,
+/// recursively folding bits `>= 256` via `2^{256} == C = 2^{32} + 2^{10} - 2^5 - 2^4 + 1 (mod p)`.
+fn modadd_2pow_p(
+    b: &mut B,
+    x: &[QubitId],
+    v: &[QubitId],
+    s: usize,
+    sub: bool,
+    cout: QubitId,
+    hi_nz: QubitId,
+    c0: QubitId,
+    h: QubitId,
+    pool: &[QubitId],
+    dirty: &[QubitId],
+) {
+    if v.is_empty() { return; }
+    if s < 256 {
+        let cap_lo = if s >= 33 { 256 - s } else { 255 - s };
+        let n_lo = v.len().min(cap_lo);
+        if n_lo > 0 {
+            modadd_shifted_p(b, x, &v[..n_lo], s, sub, cout, hi_nz, c0, h, pool, dirty);
+        }
+        if n_lo < v.len() {
+            modadd_2pow_p(b, x, &v[n_lo..], s + n_lo, sub, cout, hi_nz, c0, h, pool, dirty);
+        }
+    } else {
+        let sp = s - 256;
+        // Precompute `chunk * C` (`cw + 33` Q) when pool allows >= 34 Q for modadd_shifted_p and chunking cuts modadd calls!
+        let max_cw = pool.len().saturating_sub(67);
+        if max_cw >= 2 && (v.len() <= max_cw || max_cw * 4 >= v.len()) {
+            let mut pos = 0usize;
+            while pos < v.len() {
+                let mut cw = max_cw.min(v.len() - pos);
+                let cur_sp = sp + pos;
+                // Avoid tiny 1..8-bit spills over 256 when trimming cw avoids a 5-term recursive split!
+                if cur_sp < 256 - 33 && cur_sp + cw + 33 > 256 && cur_sp + cw + 33 <= 256 + 16 {
+                    let trimmed = 256 - 33 - cur_sp;
+                    if trimmed >= 2 { cw = trimmed; }
+                }
+                let vc = &v[pos..pos + cw];
+                let tl_len = cw + 33;
+                let tmp_c = &pool[..tl_len];
+                let p_rem = &pool[tl_len..];
+                b.begin();
+                for i in 0..cw { b.cx(vc[i], tmp_c[i]); }
+                add_uncontrolled_tail(b, false, &tmp_c[32..32 + cw], vc, &tmp_c[32 + cw..tl_len], c0, h, p_rem, dirty);
+                add_uncontrolled_tail(b, false, &tmp_c[10..10 + cw], vc, &tmp_c[10 + cw..tl_len], c0, h, p_rem, dirty);
+                add_uncontrolled_tail(b, true, &tmp_c[5..5 + cw], vc, &tmp_c[5 + cw..tl_len], c0, h, p_rem, dirty);
+                add_uncontrolled_tail(b, true, &tmp_c[4..4 + cw], vc, &tmp_c[4 + cw..tl_len], c0, h, p_rem, dirty);
+                let rec = b.end();
+                b.play(&rec, false);
+                modadd_2pow_p(b, x, tmp_c, cur_sp, sub, cout, hi_nz, c0, h, p_rem, dirty);
+                b.play(&rec, true);
+                pos += cw;
+            }
+            return;
+        }
+        // 2^{256} == 2^{32} + 2^{10} - 2^5 - 2^4 + 1 (mod p)
+        modadd_2pow_p(b, x, v, sp + 32, sub, cout, hi_nz, c0, h, pool, dirty);
+        modadd_2pow_p(b, x, v, sp + 10, sub, cout, hi_nz, c0, h, pool, dirty);
+        modadd_2pow_p(b, x, v, sp + 5, !sub, cout, hi_nz, c0, h, pool, dirty);
+        modadd_2pow_p(b, x, v, sp + 4, !sub, cout, hi_nz, c0, h, pool, dirty);
+        modadd_2pow_p(b, x, v, sp, sub, cout, hi_nz, c0, h, pool, dirty);
+    }
+}
+
+/// Exact 100%-reversible fast secp256k1 modular squarer `x <- (lam^2 - x) mod p` (`lam` untouched, `0 <= x, lam < p`):
+/// Splits `lam` into four 64-bit limbs, computes each shift group into a zero-initialized 131-bit buffer at 1.0 T/bit,
+/// folds mod `p = 2^{256} - (2^{32} + 977)` via `modadd_2pow_p`, and uncomputes the buffer.
+/// Cuts outer EC squaring from 905,920 T (`sq_horner`) down to ~80k T (-825k T exact!) with peak <= `lehmer_q_cap()`.
+pub fn sq_modp_fast(b: &mut B, x: &[QubitId], lam: &[QubitId]) {
+    use super::modp_frogdrop::ctrl_neg_nm;
+    use super::pointadd_frogdrop::sq_horner;
+    assert_eq!(x.len(), 256);
+    assert_eq!(lam.len(), 256);
+
+    let cap = lehmer_q_cap();
+    // Need 131 (buf) + 4 (cout, hi_nz, c0, h) + >= 36 (pool) = 171 clean qubits; falls back cleanly on ultra-narrow Q!
+    if (b.live as usize + 171) > cap {
+        let d_sq = b.alloc();
+        sq_horner(b, x, lam, d_sq);
+        b.free(d_sq);
+        return;
+    }
+
+    // 1. x <- (-x) mod p strictly in [0, p) (0 -> 0, x != 0 -> p - x; ctrl_neg_nm alone maps 0 -> p!)
+    let buf = b.alloc_n(131);
+    let cout = b.alloc();
+    let hi_nz = b.alloc();
+    let c0 = b.alloc();
+    let h = b.alloc();
+    let pool = b.alloc_n(extra_pool(b, cap, 0, 256).max(36));
+
+    {
+        let mut neg_pool: Vec<QubitId> = Vec::with_capacity(buf.len() + pool.len());
+        neg_pool.extend_from_slice(&buf);
+        neg_pool.extend_from_slice(&pool);
+        nz_probe_pool(b, x, hi_nz, None, &neg_pool, lam);
+        ctrl_neg_nm(b, x, Some(hi_nz), lam);
+        nz_probe_pool(b, x, hi_nz, None, &neg_pool, lam);
+    }
+
+    let w0 = &lam[0..64];
+    let w1 = &lam[64..128];
+    let w2 = &lam[128..192];
+    let w3 = &lam[192..256];
+
+    let apply_group = |b: &mut B, len: usize, shift: usize, build_fn: &dyn Fn(&mut B)| {
+        b.begin();
+        build_fn(b);
+        let rec = b.end();
+        b.play(&rec, false);
+        modadd_2pow_p(b, x, &buf[..len], shift, false, cout, hi_nz, c0, h, &pool, lam);
+        b.play(&rec, true);
+    };
+
+    // Group 0 (s = 0): w0^2 (128 bits)
+    apply_group(b, 128, 0, &|b| {
+        add_sq64_zero_out(b, &buf, w0, c0, h, &pool, x);
+    });
+    // Group 1 (s = 65): w0 * w1 (128 bits, * 2^65 = 2 * 2^64)
+    apply_group(b, 128, 65, &|b| {
+        add_mul64_zero_out(b, &buf, w0, w1, c0, h, &pool, x);
+    });
+    // Group 2 (s = 128): w1^2 + 2 * w0 * w2 (<= 3 * 2^128 -> 130 bits)
+    apply_group(b, 130, 128, &|b| {
+        add_sq64_zero_out(b, &buf, w1, c0, h, &pool, x);
+        add_prod_signed(b, &buf[1..131], w0, w2, false, c0, h, &pool, x);
+    });
+    // Group 3 (s = 193): w0 * w3 + w1 * w2 (<= 2 * 2^128 -> 129 bits, * 2^193 = 2 * 2^192)
+    apply_group(b, 129, 193, &|b| {
+        add_mul64_zero_out(b, &buf, w0, w3, c0, h, &pool, x);
+        add_prod_signed(b, &buf[..130], w1, w2, false, c0, h, &pool, x);
+    });
+    // Group 4 (s = 256): w2^2 + 2 * w1 * w3 (130 bits)
+    apply_group(b, 130, 256, &|b| {
+        add_sq64_zero_out(b, &buf, w2, c0, h, &pool, x);
+        add_prod_signed(b, &buf[1..131], w1, w3, false, c0, h, &pool, x);
+    });
+    // Group 5 (s = 321): w2 * w3 (128 bits, * 2^321 = 2 * 2^320)
+    apply_group(b, 128, 321, &|b| {
+        add_mul64_zero_out(b, &buf, w2, w3, c0, h, &pool, x);
+    });
+    // Group 6 (s = 384): w3^2 (128 bits)
+    apply_group(b, 128, 384, &|b| {
+        add_sq64_zero_out(b, &buf, w3, c0, h, &pool, x);
+    });
+
+    b.free_n(&pool);
+    b.free(h);
+    b.free(c0);
+    b.free(hi_nz);
+    b.free(cout);
+    b.free_n(&buf);
+}
+
+/// Complete 256-bit secp256k1 Quantum Affine EC Point Addition `(x, y) += (ox, oy)` using
+/// Self-Dual Bounded-Overshoot Lehmer 3-of-4 Euclid + Macro-Block Payload!
+/// Four traversals: `T1 = F_pl`, `T2 = F^{-1}`, `sq_horner`, `T3 = F`, `T4 = T1^{-1}`!
+pub fn point_add_lehmer(b: &mut B, sched: &[ColSpec]) -> (Vec<QubitId>, Vec<QubitId>) {
+    point_add_lehmer_pair(b, sched, &inv_sched_q715())
+}
+
+pub fn point_add_lehmer_pair(
+    b: &mut B,
+    pl_sched: &[ColSpec],
+    inv_sched: &[ColSpec],
+) -> (Vec<QubitId>, Vec<QubitId>) {
+    use super::modp_frogdrop::ctrl_neg_nm;
+    use super::pointadd_frogdrop::modadd_cl;
+    use crate::circuit::BitId;
+
+    let x = b.alloc_n(256);
+    let y = b.alloc_n(256);
+    b.declare_qubits(0, &x);
+    b.declare_qubits(1, &y);
+    let ox: Vec<BitId> = b.declare_bits(2, 256);
+    let oy: Vec<BitId> = b.declare_bits(3, 256);
+
+    let cl_op = |b: &mut B, z: &[QubitId], c: &[BitId], sub: bool, dirty: &[QubitId]| {
+        let t = b.alloc_n(128);
+        let f = b.alloc_n(3);
+        modadd_cl(b, z, c, sub, &t, f[0], f[1], f[2], dirty);
+        b.free_n(&f);
+        b.free_n(&t);
+    };
+
+    // 1. dx = x - ox, dy = y - oy
+    cl_op(b, &x, &ox, true, &y);
+    cl_op(b, &y, &oy, true, &x);
+
+    let refl_x = b.alloc();
+    let sign_lane = b.alloc();
+    let m_bit = b.alloc();
+
+    // 2. Reflect dx -> xr in (0, p/2]
+    b.cx(x[255], refl_x);
+    ctrl_neg_nm(b, &x, Some(refl_x), &y);
+
+    // 3. T1 = F_pl(xr, dy) -> (inv_xr, (-1)^{m_bit + refl_x} * lambda, s_y, m_bit)
+    let t0 = b.tof;
+    {
+        let p_pad = b.alloc_n(3);
+        let mut p_reg = y.clone();
+        p_reg.extend_from_slice(&p_pad);
+        f_self_dual_pl(b, &x, &p_reg, sign_lane, m_bit, pl_sched);
+        b.free_n(&p_pad);
+    }
+    let t1 = b.tof;
+
+    // 4. Fix lambda sign -> y[0..256] = +lambda
+    ctrl_neg_nm(b, &y, Some(m_bit), &x);
+    ctrl_neg_nm(b, &y, Some(refl_x), &x);
+
+    // 5. T2 = F^{-1}(inv_xr) -> restores xr, uncomputes sign_lane and m_bit! (p_pad freed -> +3 Q!)
+    f_self_dual_inv_256(b, &x, sign_lane, m_bit, inv_sched, &y, true);
+    let t2 = b.tof;
+
+    // Unreflect xr -> dx
+    ctrl_neg_nm(b, &x, Some(refl_x), &y);
+    b.cx(x[255], refl_x);
+
+    // 6. x <- dx' = lambda^2 - dx - 3*ox
+    sq_modp_fast(b, &x, &y);
+    for _ in 0..3 {
+        cl_op(b, &x, &ox, true, &y);
+    }
+
+    // 7. Reflect dx' -> xr' in (0, p/2]
+    b.cx(x[255], refl_x);
+    ctrl_neg_nm(b, &x, Some(refl_x), &y);
+
+    // 8. T3 = F(xr') -> (inv_xr', s_y', m_bit') (p_pad freed -> +3 Q!)
+    let t2b = b.tof;
+    f_self_dual_inv_256(b, &x, sign_lane, m_bit, inv_sched, &y, false);
+    let t3 = b.tof;
+
+    // 9. Pre-sign lambda -> (-1)^{m_bit' + refl_x'} * lambda
+    ctrl_neg_nm(b, &y, Some(m_bit), &x);
+    ctrl_neg_nm(b, &y, Some(refl_x), &x);
+
+    // 10. T4 = T1^{-1}(inv_xr', ...) -> (xr', lambda * dx', |0>, |0>)!
+    {
+        let p_pad = b.alloc_n(3);
+        let mut p_reg = y.clone();
+        p_reg.extend_from_slice(&p_pad);
+        f_self_dual_pl_inv(b, &x, &p_reg, sign_lane, m_bit, pl_sched);
+        b.free_n(&p_pad);
+    }
+    let t4 = b.tof;
+
+    if std::env::var("LEHMER_PROF").is_ok() {
+        eprintln!(
+            "=== BREAKDOWN: T1={} | T2={} | T3={} | T4={} | peak={} ===",
+            t1 - t0, t2 - t1, t3 - t2b, t4 - t3, b.peak
+        );
+    }
+
+    // Unreflect xr' -> dx'
+    ctrl_neg_nm(b, &x, Some(refl_x), &y);
+    b.cx(x[255], refl_x);
+
+    b.free(m_bit);
+    b.free(sign_lane);
+    b.free(refl_x);
+
+    // 11. y3 = -(lambda * dx') - oy, x3 = dx' + ox
+    ctrl_neg_nm(b, &y, None, &x);
+    cl_op(b, &x, &ox, false, &y);
+    cl_op(b, &y, &oy, true, &x);
+
+    b.x_barrier(QubitId(super::NONCE as u64));
+    b.x_barrier(QubitId(super::NONCE as u64));
+    (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::frogdrop_sched::{p, N};
+    use super::super::lehmer_inv::tapered_schedule_24;
+    use super::super::tests_frogdrop::{run, Rng};
+
+    fn put_n(w: &mut [u64], qs: &[QubitId], shot: usize, v: &N) {
+        for (i, &q) in qs.iter().enumerate() {
+            if v.bit(i) { w[q.0 as usize] |= 1 << shot } else { w[q.0 as usize] &= !(1 << shot) }
+        }
+    }
+    fn get_n(w: &mut [u64], qs: &[QubitId], shot: usize) -> N {
+        let mut v = N::ZERO;
+        for (i, &q) in qs.iter().enumerate() {
+            if (w[q.0 as usize] >> shot) & 1 == 1 { v |= N::from(1u64) << i; }
+        }
+        v
+    }
+
+    fn euclid_walk(xr: N, pp: N) -> (Vec<N>, Vec<N>) {
+        let (mut r, mut t) = (vec![pp, xr], vec![N::ZERO, N::from(1u64)]);
+        while !r[r.len() - 1].is_zero() {
+            let n = r.len();
+            let q = r[n - 2] / r[n - 1];
+            let rn = r[n - 2] - q * r[n - 1];
+            let tn = t[n - 2] + q * t[n - 1];
+            r.push(rn);
+            t.push(tn);
+        }
+        (r, t)
+    }
+
+    /// Encode signed-mag (d, L_abs, L_neg) into 259-Q `p_reg`!
+    fn put_pl(w: &mut [u64], p_reg: &[QubitId], shot: usize, d: &N, l_abs: &N, l_neg: bool) {
+        for i in 0..259 { w[p_reg[i].0 as usize] &= !(1 << shot); }
+        for i in 0..256 {
+            if d.bit(i) { w[p_reg[i].0 as usize] |= 1 << shot; }
+        }
+        for k in 0..256 {
+            if l_abs.bit(k) {
+                assert!(257 - k >= d.bit_len(), "overlap d/L in put_pl!");
+                w[p_reg[257 - k].0 as usize] |= 1 << shot;
+            }
+        }
+        if l_neg { w[p_reg[258].0 as usize] |= 1 << shot; }
+    }
+
+    /// Signed (d_{k-1}, |L_{k-1}|, L_neg) after steps 1..k-1
+    fn payload_to(dy: N, r: &[N], t: &[N], j_stop: usize) -> (N, N, bool) {
+        let mut d = dy;
+        let mut l_abs = N::ZERO;
+        let mut l_neg = false;
+        for k in 1..j_stop {
+            let e = d / r[k];
+            d -= e * r[k];
+            let term = e * t[k];
+            let term_neg = k % 2 == 0;
+            if term.is_zero() { continue; }
+            if l_abs.is_zero() {
+                l_abs = term;
+                l_neg = term_neg;
+            } else if l_neg == term_neg {
+                l_abs += term;
+            } else if l_abs >= term {
+                l_abs -= term;
+                if l_abs.is_zero() { l_neg = false; }
+            } else {
+                l_abs = term - l_abs;
+                l_neg = term_neg;
+            }
+        }
+        (d, l_abs, l_neg)
+    }
+
+    /// 64-shot exact quantum gate test of `h_col_pl` across 4 representative columns (col 0, col 8, col 14, col 16)!
+    #[test]
+    fn lehmer_h_col_pl_gate_test() {
+        let pp = p();
+        let mut rng = Rng::new(202699);
+
+        let configs = [
+            ("COL-0  (t=0->8, B=8)",    ColSpec { tprev: 0,   ti: 8,   b_step: 8, w: 26, q0_bits: 18, m_lim: 11, emax: 16, tail: 26 }),
+            ("COL-8  (t=56->64, B=8)",  ColSpec { tprev: 56,  ti: 64,  b_step: 8, w: 26, q0_bits: 18, m_lim: 11, emax: 16, tail: 26 }),
+            ("COL-14 (t=112->116, B=4)",ColSpec { tprev: 112, ti: 116, b_step: 4, w: 20, q0_bits: 16, m_lim: 6,  emax: 16, tail: 26 }),
+            ("COL-16 (t=126->128, B=2)",ColSpec { tprev: 126, ti: 128, b_step: 2, w: 16, q0_bits: 15, m_lim: 3,  emax: 16, tail: 26 }),
+        ];
+
+        for (label, cs) in configs {
+            let tprev_lim = if cs.tprev == 0 { N::from(1u64) } else { N::from(1u64) << cs.tprev };
+            let ti_lim = N::from(1u64) << cs.ti;
+
+            struct Case {
+                rj: N, tm1: N, tj: N, dj: N, lj_abs: N, lj_neg: bool, sl_in: u64,
+                rjp: N, tjp1: N, tjp: N, djp: N, ljp_abs: N, ljp_neg: bool, sl_out: u64,
+            }
+            let mut cases = Vec::new();
+            while cases.len() < 64 {
+                let mut xr = rng.below(256);
+                if xr.is_zero() || xr >= pp { continue; }
+                if xr > (pp >> 1) { xr = pp - xr; }
+                let mut dy = rng.below(256);
+                if dy >= pp { dy -= pp; }
+                let (r, t) = euclid_walk(xr, pp);
+                let nn = r.len() - 1;
+                let mut j = 1usize;
+                while j + 1 < nn && t[j + 1] < tprev_lim { j += 1; }
+                let mut jp = j;
+                while jp + 1 < nn && t[jp + 1] < ti_lim { jp += 1; }
+                // Skip rare huge q0 > 2^{q0_bits}
+                if (r[j - 1] / r[j]).bit_len() > cs.q0_bits { continue; }
+                if t[jp].trailing_zeros() > cs.emax || t[j].trailing_zeros() > cs.emax { continue; }
+                let (dj, lj_abs, lj_neg) = payload_to(dy, &r, &t, j);
+                let (djp, ljp_abs, ljp_neg) = payload_to(dy, &r, &t, jp);
+                cases.push(Case {
+                    rj: r[j], tm1: t[j - 1], tj: t[j], dj, lj_abs, lj_neg, sl_in: ((j - 1) & 1) as u64,
+                    rjp: r[jp], tjp1: t[jp - 1], tjp: t[jp], djp, ljp_abs, ljp_neg, sl_out: ((jp - 1) & 1) as u64,
+                });
+            }
+
+            let mut b = B::new();
+            let ring = b.alloc_n(256);
+            let q_reg = b.alloc_n(cs.ti);
+            let p_reg = b.alloc_n(259);
+            let sign_lane = b.alloc();
+
+            let tof0 = b.tof;
+            h_col_pl(&mut b, &ring, &q_reg, &p_reg, &cs, sign_lane);
+            b.flush_dependency();
+            eprintln!(
+                "=== {} === peak_Q={} | live_end={} | TOTAL={} T | ops={}",
+                label, b.peak, b.live, b.tof - tof0, b.ops.len()
+            );
+
+            let mut sim = run(&b.ops, b.peak as usize, &|w_sim| {
+                for (s, c) in cases.iter().enumerate() {
+                    put_n(w_sim, &ring[0..256 - cs.tprev], s, &c.rj);
+                    for k in 0..cs.tprev {
+                        if c.tm1.bit(k) { w_sim[ring[255 - k].0 as usize] |= 1 << s; }
+                    }
+                    put_n(w_sim, &q_reg[0..cs.tprev.max(1)], s, &c.tj);
+                    put_pl(w_sim, &p_reg, s, &c.dj, &c.lj_abs, c.lj_neg);
+                    if c.sl_in == 1 { w_sim[sign_lane.0 as usize] |= 1 << s; }
+                }
+            });
+
+            assert_eq!(sim.phase, 0, "{label}: PHASE ERROR {:016x}", sim.phase);
+            for (s, c) in cases.iter().enumerate() {
+                let gr = get_n(&mut sim.q, &ring[0..256 - cs.ti], s);
+                let mut gtm1 = N::ZERO;
+                for k in 0..cs.ti {
+                    if (sim.q[ring[255 - k].0 as usize] >> s) & 1 == 1 { gtm1 |= N::from(1u64) << k; }
+                }
+                let gtjp = get_n(&mut sim.q, &q_reg, s);
+                let gsl = (sim.q[sign_lane.0 as usize] >> s) & 1;
+
+                // Expected p_reg bit-for-bit!
+                let mut exp_p = vec![0u64; 259];
+                for i in 0..256 { if c.djp.bit(i) { exp_p[i] = 1; } }
+                for k in 0..256 { if c.ljp_abs.bit(k) { exp_p[257 - k] = 1; } }
+                if c.ljp_neg { exp_p[258] = 1; }
+                let mut got_p = vec![0u64; 259];
+                for i in 0..259 { got_p[i] = (sim.q[p_reg[i].0 as usize] >> s) & 1; }
+
+                assert_eq!(gr, c.rjp, "{label} shot {s}: r_jp mismatch");
+                assert_eq!(gtm1, c.tjp1, "{label} shot {s}: t_{{jp-1}} mismatch");
+                assert_eq!(gtjp, c.tjp, "{label} shot {s}: t_jp mismatch");
+                assert_eq!(gsl, c.sl_out, "{label} shot {s}: sign_lane mismatch");
+                assert_eq!(got_p, exp_p, "{label} shot {s}: p_reg (d, L) mismatch!");
+            }
+            eprintln!("  >>> ALL 64 SHOTS OF {} PASSED 100.000% (ZERO PHASE, ZERO GARBAGE)!", label);
+        }
+    }
+
+    /// 64-shot exact quantum gate test of the ENTIRE 256-bit `f_self_dual_pl_known_sy`!
+    /// Verifies BOTH `x * y === (-1)^{s_y} mod p` AND `p_out === (-1)^{m_bit} * dy / x mod p`!
+    #[test]
+    fn lehmer_full_f_pl_gate_test() {
+        let pp = p();
+        let mut rng = Rng::new(20261214);
+        let sched = tapered_schedule_24();
+
+        struct FullCase { x: N, dy: N, y: N, sy_neg: u64, lam: N }
+        let mut cases = Vec::new();
+        while cases.len() < 64 {
+            let mut xr = rng.below(256);
+            if xr.is_zero() || xr >= pp { continue; }
+            if xr > (pp >> 1) { xr = pp - xr; }
+            let mut dy = rng.below(256);
+            if dy >= pp { dy -= pp; }
+            let (r, t) = euclid_walk(xr, pp);
+            let nn = r.len() - 1;
+            let y = t[nn - 1];
+            let sy_neg = ((nn - 2) & 1) as u64;
+            // lam = dy / xr mod p = (-1)^{sy_neg} * dy * y mod p
+            let mut lam = dy.mul_mod(y, pp);
+            if sy_neg == 1 && !lam.is_zero() { lam = pp - lam; }
+            assert_eq!(lam.mul_mod(xr, pp), dy);
+            cases.push(FullCase { x: xr, dy, y, sy_neg, lam });
+        }
+
+        let mut b = B::new();
+        let ring = b.alloc_n(256);
+        let p_reg = b.alloc_n(259);
+        let s_y_in = b.alloc();
+        let m_bit = b.alloc();
+
+        let tof0 = b.tof;
+        f_self_dual_pl_known_sy(&mut b, &ring, &p_reg, s_y_in, m_bit, &sched);
+        b.flush_dependency();
+        eprintln!(
+            "=== FULL 256-BIT SECP256K1 SELF-DUAL PAYLOAD INVERTER F_pl ===\n  cols={} | peak_Q={} | live_end={} | TOTAL_F_PL_TOF={} T | ops={}",
+            sched.len(), b.peak, b.live, b.tof - tof0, b.ops.len()
+        );
+
+        let mut sim = run(&b.ops, b.peak as usize, &|w_sim| {
+            for (s, c) in cases.iter().enumerate() {
+                put_n(w_sim, &ring, s, &c.x);
+                put_n(w_sim, &p_reg[0..256], s, &c.dy);
+                if c.sy_neg == 1 { w_sim[s_y_in.0 as usize] |= 1 << s; }
+            }
+        });
+
+        let mut mm_y = 0usize;
+        let mut mm_lam = 0usize;
+        let mut gap_err = 0usize;
+        for (s, c) in cases.iter().enumerate() {
+            let gy = get_n(&mut sim.q, &ring, s);
+            let glam = get_n(&mut sim.q, &p_reg[0..256], s);
+            let p_hi = get_n(&mut sim.q, &p_reg[256..259], s);
+            let mb = (sim.q[m_bit.0 as usize] >> s) & 1;
+            if gy != c.y { mm_y += 1; }
+            let exp_lam = if mb == 1 && !c.lam.is_zero() { pp - c.lam } else { c.lam };
+            if glam != exp_lam {
+                mm_lam += 1;
+                if mm_lam <= 5 {
+                    eprintln!("  SHOT {s} LAM MISMATCH: mb={mb} got={glam} exp={exp_lam}");
+                }
+            }
+            if !p_hi.is_zero() { gap_err += 1; }
+        }
+        eprintln!(
+            "=== 64-SHOT EXACT QUANTUM RESULT: mm_y={}/64 | mm_lam={}/64 | phase={:016x} | gap_err={} ===",
+            mm_y, mm_lam, sim.phase, gap_err
+        );
+        assert_eq!(sim.phase, 0, "PHASE ERROR: {:016x}", sim.phase);
+        assert_eq!(mm_y, 0, "INVERSE MISMATCHES: {mm_y}/64");
+        assert_eq!(mm_lam, 0, "PAYLOAD LAMBDA MISMATCHES: {mm_lam}/64");
+        assert_eq!(gap_err, 0, "P_REG HI GARBAGE: {gap_err}");
+    }
+
+    /// 64-shot exact quantum gate test of `T1 = f_self_dual_pl` (UNKNOWN `s_y` on entry!)
+    /// AND its exact inverse `T4 = f_self_dual_pl_inv`!
+    #[test]
+    fn lehmer_t1_unknown_sy_gate_test() {
+        let pp = p();
+        let mut rng = Rng::new(20261215);
+        let sched = tapered_schedule_q725();
+
+        struct T1Case { x: N, dy: N, y: N, sy_neg: u64, lam: N }
+        let mut cases = Vec::new();
+        while cases.len() < 64 {
+            let mut xr = rng.below(256);
+            if xr.is_zero() || xr >= pp { continue; }
+            if xr > (pp >> 1) { xr = pp - xr; }
+            let mut dy = rng.below(256);
+            if dy >= pp { dy -= pp; }
+            let (r, t) = euclid_walk(xr, pp);
+            let nn = r.len() - 1;
+            let y = t[nn - 1];
+            let sy_neg = ((nn - 2) & 1) as u64;
+            let mut lam = dy.mul_mod(y, pp);
+            if sy_neg == 1 && !lam.is_zero() { lam = pp - lam; }
+            cases.push(T1Case { x: xr, dy, y, sy_neg, lam });
+        }
+
+        let mut b = B::new();
+        let ring = b.alloc_n(256);
+        let p_reg = b.alloc_n(259);
+        let sign_lane = b.alloc();
+        let m_bit = b.alloc();
+
+        let tof0 = b.tof;
+        f_self_dual_pl(&mut b, &ring, &p_reg, sign_lane, m_bit, &sched);
+        b.flush_dependency();
+        eprintln!(
+            "=== FULL T1 (UNKNOWN s_y!) F_pl ===\n  cols={} | peak_Q={} | live_end={} | TOTAL_T1_TOF={} T | ops={}",
+            sched.len(), b.peak, b.live, b.tof - tof0, b.ops.len()
+        );
+
+        let mut sim = run(&b.ops, b.peak as usize, &|w_sim| {
+            for (s, c) in cases.iter().enumerate() {
+                put_n(w_sim, &ring, s, &c.x);
+                put_n(w_sim, &p_reg[0..256], s, &c.dy);
+            }
+        });
+
+        let mut mm_y = 0usize;
+        let mut mm_sy = 0usize;
+        let mut mm_lam = 0usize;
+        let mut gap_err = 0usize;
+        for (s, c) in cases.iter().enumerate() {
+            let gy = get_n(&mut sim.q, &ring, s);
+            let glam = get_n(&mut sim.q, &p_reg[0..256], s);
+            let p_hi = get_n(&mut sim.q, &p_reg[256..259], s);
+            let gsy = (sim.q[sign_lane.0 as usize] >> s) & 1;
+            let mb = (sim.q[m_bit.0 as usize] >> s) & 1;
+            if gy != c.y { mm_y += 1; }
+            if gsy != c.sy_neg { mm_sy += 1; }
+            let exp_lam = if mb == 1 && !c.lam.is_zero() { pp - c.lam } else { c.lam };
+            if glam != exp_lam {
+                mm_lam += 1;
+                if mm_lam <= 5 { eprintln!("  SHOT {s} T1 LAM MISMATCH: mb={mb} gsy={gsy}/{} got={glam} exp={exp_lam}", c.sy_neg); }
+            }
+            if !p_hi.is_zero() { gap_err += 1; }
+        }
+        eprintln!(
+            "=== T1 64-SHOT RESULT: mm_y={}/64 | mm_sy={}/64 | mm_lam={}/64 | phase={:016x} | gap_err={} ===",
+            mm_y, mm_sy, mm_lam, sim.phase, gap_err
+        );
+        assert_eq!(sim.phase, 0, "PHASE ERROR: {:016x}", sim.phase);
+        assert_eq!(mm_y, 0);
+        assert_eq!(mm_sy, 0);
+        assert_eq!(mm_lam, 0);
+        assert_eq!(gap_err, 0);
+    }
+
+    /// 64-shot exact quantum end-to-end test of COMPLETE 256-bit secp256k1 EC Point Addition
+    /// `(x1, y1) + (x2, y2) = (x3, y3)` using `point_add_lehmer` on the official `Simulator`!
+    #[test]
+    fn lehmer_full_ec_point_add_gate_test() {
+        use crate::weierstrass_elliptic_curve::WeierstrassEllipticCurve;
+        use sha3::digest::{ExtendableOutput, Update};
+        type U = ruint::aliases::U256;
+        let to_u = |v: &N| -> U { U::from_limbs(v.as_limbs()[0..4].try_into().unwrap()) };
+        let hx = |h: &str| U::from_str_radix(h, 16).unwrap();
+        let curve = WeierstrassEllipticCurve {
+            modulus: hx("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F"),
+            a: U::ZERO, b: U::from(7u64),
+            gx: hx("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798"),
+            gy: hx("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8"),
+            order: hx("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141"),
+        };
+
+        let sched = tapered_schedule_q725();
+        let mut b = B::new();
+        let (xq, yq) = point_add_lehmer(&mut b, &sched);
+        b.flush_dependency();
+        let nq = b.width() as usize;
+        eprintln!(
+            "=== FULL SECP256K1 EC POINT ADDITION (point_add_lehmer) ===\n  width={} | peak={} | emitted_tof={} | ops={}",
+            nq, b.peak, b.tof, b.ops.len()
+        );
+
+        let mut rng = Rng::new(2026);
+        let mut cases = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let k1 = to_u(&(rng.below(250) + N::from(1u64)));
+            let k2 = to_u(&(rng.below(250) + N::from(1u64)));
+            let t = curve.mul(curve.gx, curve.gy, k1);
+            let o = curve.mul(curve.gx, curve.gy, k2);
+            let e = curve.add(t.0, t.1, o.0, o.1);
+            cases.push((t, o, e));
+        }
+
+        let a = crate::circuit::analyze_ops(b.ops.iter());
+        let regs = a.3;
+        let mut h = sha3::Shake256::default();
+        h.update(b"lehmer-ec-e2e");
+        let mut xof = h.finalize_xof();
+        let mut sim = crate::sim::Simulator::new(nq, (b.bits_end().max(a.1) as usize).max(4004), &mut xof);
+        for (k, (t, o, _)) in cases.iter().enumerate() {
+            sim.set_register(&regs[0], t.0, k);
+            sim.set_register(&regs[1], t.1, k);
+            sim.set_register(&regs[2], o.0, k);
+            sim.set_register(&regs[3], o.1, k);
+        }
+        sim.apply_iter(b.ops.iter());
+
+        let mut bad = 0usize;
+        for (k, (_, _, e)) in cases.iter().enumerate() {
+            let gx = sim.get_register(&regs[0], k);
+            let gy = sim.get_register(&regs[1], k);
+            if gx != e.0 || gy != e.1 {
+                bad += 1;
+                if bad <= 5 {
+                    eprintln!("  shot {k} WRONG (x_ok={}, y_ok={})", gx == e.0, gy == e.1);
+                }
+            }
+        }
+        let regq: std::collections::HashSet<u64> = xq.iter().chain(yq.iter()).map(|q| q.0).collect();
+        let anc: Vec<usize> = (0..nq).filter(|&q| !regq.contains(&(q as u64)) && sim.qubits[q] != 0).collect();
+        eprintln!(
+            "=== LEHMER EC POINT ADD 64-SHOT E2E: bad={}/64 | phase={:#x} | anc_garbage={} | avg_T={} | avg_Clifford={} ===",
+            bad, sim.phase, anc.len(), sim.stats.toffoli_gates / 64, sim.stats.clifford_gates / 64
+        );
+        assert_eq!(sim.phase, 0, "phase garbage");
+        assert!(anc.is_empty(), "ancilla garbage: {:?}", &anc[..anc.len().min(10)]);
+        assert_eq!(bad, 0, "EC point add mismatches: {bad}/64");
+    }
+
+    #[test]
+    fn lehmer_sq_modp_fast_exact_test() {
+        let pm = p();
+        for cap in [720usize, 764] {
+            set_lehmer_q_cap(cap);
+            let mut b = B::new();
+            let x = b.alloc_n(256);
+            let lam = b.alloc_n(256);
+            let t0 = b.tof;
+            sq_modp_fast(&mut b, &x, &lam);
+            let tof = b.tof - t0;
+            let pk = b.peak as usize;
+            assert!(pk <= cap, "sq_modp_fast peak {pk} > cap {cap}");
+            let mut rng = Rng::new(0x51a7_cafe_beef_1234u64 ^ cap as u64);
+            let mut xs = Vec::with_capacity(64);
+            let mut ls = Vec::with_capacity(64);
+            let edge_x = [
+                N::ZERO, N::from(1u64), pm - N::from(1u64), pm - N::from(2u64),
+                N::ZERO, N::from(1u64), pm - N::from(1u64),
+                N::from(0x1_0000_03D1u64), pm - N::from(0x1_0000_03D1u64), pm - N::from(0x1_0000_03D0u64),
+            ];
+            let edge_l = [
+                N::ZERO, N::from(1u64), pm - N::from(1u64), pm - N::from(1u64),
+                pm - N::from(1u64), N::ZERO, N::from(1u64),
+                N::from(u64::MAX), (N::from(1u64) << 128) - N::from(1u64), pm - N::from(2u64),
+            ];
+            for s in 0..64 {
+                let (xv, lv) = if s < edge_x.len() {
+                    (edge_x[s], edge_l[s])
+                } else {
+                    (rng.below(256) % pm, rng.below(256) % pm)
+                };
+                xs.push(xv);
+                ls.push(lv);
+            }
+            b.flush_dependency();
+            let mut sim = run(&b.ops, b.width() as usize, &|w| {
+                for s in 0..64 {
+                    put_n(w, &x, s, &xs[s]);
+                    put_n(w, &lam, s, &ls[s]);
+                }
+            });
+            assert_eq!(sim.phase, 0, "sq_modp_fast cap={cap}: nonzero phase {:#x}", sim.phase);
+            for q in 512..sim.q.len() {
+                assert_eq!(sim.q[q], 0, "sq_modp_fast cap={cap}: ancilla garbage on q={q}: {:#x}", sim.q[q]);
+            }
+            for s in 0..64 {
+                let got_x = get_n(&mut sim.q, &x, s);
+                let got_l = get_n(&mut sim.q, &lam, s);
+                assert_eq!(got_l, ls[s], "sq_modp_fast shot {s}: lam mutated");
+                let l2 = ls[s].mul_mod(ls[s], pm);
+                let exp_x = if l2 >= xs[s] { l2 - xs[s] } else { l2 + pm - xs[s] };
+                assert_eq!(got_x, exp_x, "sq_modp_fast cap={cap} shot {s}: mismatch");
+            }
+            eprintln!("lehmer_sq_modp_fast_exact_test cap={cap}: PASS 64/64 (T={tof}, peak={pk}, saved={} vs 905,920)", 905920i64 - tof as i64);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn lehmer_1486_prof() {
+        const M_LIM: [usize; 11] = [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15];
+        let mk = |spec: &[(usize, usize, usize)], emax: usize, tail: usize| -> Vec<ColSpec> {
+            let mut v = Vec::new();
+            let mut cur = 0;
+            for &(b_step, w, q0_bits) in spec {
+                v.push(ColSpec { tprev: cur, ti: cur + b_step, b_step, w, q0_bits, m_lim: M_LIM[b_step], emax, tail });
+                cur += b_step;
+            }
+            assert_eq!(cur, 128);
+            v
+        };
+        // t12x out/756 and out/764 exact schedules (plus B=6/7 probe)
+        let pl756 = mk(&[
+            (5,28,23),(5,28,23),(5,28,23),(5,27,23),(5,27,23),(5,27,23),(6,26,23),
+            (5,25,23),(5,25,23),(5,25,23),(5,25,23),(5,25,23),(5,25,23),
+            (4,24,23),(4,24,23),(4,24,23),(4,24,23),(4,24,23),(4,24,21),
+            (3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),
+            (2,22,21),(2,22,21),(2,22,21),(2,22,21),(2,22,21),(2,22,21),(2,22,21),
+        ], 22, 31);
+        let inv756 = mk(&[
+            (5,28,23),(7,30,23),(7,30,23),(7,30,23),(7,30,23),(7,27,23),(7,27,23),
+            (6,26,23),(6,26,23),(6,26,23),(6,26,23),
+            (5,25,24),(5,25,24),(5,25,24),(5,25,22),(5,25,22),(5,25,22),
+            (4,24,22),(4,24,22),(4,24,21),(4,24,21),(4,24,21),(4,24,21),(3,23,21),
+        ], 22, 31);
+        let pl764 = mk(&[
+            (5,28,23),(5,28,23),(5,28,23),(5,27,23),(6,28,23),(6,28,23),(6,26,23),(6,26,23),
+            (5,25,23),(5,25,23),(5,25,23),(5,25,23),(5,25,23),(5,25,23),
+            (4,24,23),(4,24,23),(4,24,23),(4,24,21),(4,24,21),(4,24,21),
+            (3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),(3,23,21),
+            (2,22,21),(2,22,21),(2,22,21),
+        ], 22, 31);
+        let inv764 = mk(&[
+            (5,28,23),(7,30,23),(7,30,23),(7,30,23),(7,30,23),(7,27,23),(7,27,23),(7,27,23),
+            (6,26,23),(6,26,23),(6,26,23),
+            (5,25,24),(5,25,24),(5,25,24),(5,25,22),(5,25,22),(5,25,22),(5,25,22),(5,25,22),
+            (4,24,21),(4,24,21),(4,24,21),(4,24,21),
+        ], 22, 31);
+
+        for (cap, pl_s, inv_s) in [(756usize, &pl756, &inv756), (764usize, &pl764, &inv764)] {
+            set_lehmer_q_cap(cap);
+            let (mut pl_tot, mut pl_pk) = (0u64, 0usize);
+            eprintln!("=== PROFILE Q={cap} PL ({} cols) ===", pl_s.len());
+            for cs in pl_s {
+                let mut b = B::new();
+                b.allow_rec_free = true;
+                let ring = b.alloc_n(256); let p_reg = b.alloc_n(259);
+                let _r = b.alloc(); let sl = b.alloc(); let _m = b.alloc();
+                let q_reg = b.alloc_n(cs.ti);
+                let t0 = b.tof;
+                h_col_pl_mode(&mut b, &ring, &q_reg, &p_reg, cs, sl, None, TieMode::ExactFromParity);
+                let c_fwd = b.tof - t0;
+                pl_pk = pl_pk.max(b.peak as usize);
+                // inverse half (2x total across T1+T4: 2*fwd + 2*inv)
+                let mut b2 = B::new();
+                b2.allow_rec_free = true;
+                let ring2 = b2.alloc_n(256); let p_reg2 = b2.alloc_n(259);
+                let _r2 = b2.alloc(); let sl2 = b2.alloc(); let m2 = b2.alloc();
+                let q_reg2 = b2.alloc_n(cs.ti);
+                let tm = if cs.ti <= 20 { TieMode::Zero } else { TieMode::Zero };
+                let _ = tm;
+                let t1 = b2.tof;
+                h_col_pl_mode(&mut b2, &ring2, &q_reg2, &p_reg2, cs, m2, Some(sl2), TieMode::Zero);
+                let c_inv = b2.tof - t1;
+                pl_pk = pl_pk.max(b2.peak as usize);
+                pl_tot += 2 * (c_fwd + c_inv);
+            }
+            let (mut inv_tot, mut inv_pk) = (0u64, 0usize);
+            eprintln!("=== PROFILE Q={cap} INV ({} cols) ===", inv_s.len());
+            for cs in inv_s {
+                let mut b = B::new();
+                b.allow_rec_free = true;
+                let ring = b.alloc_n(256); let dirty = b.alloc_n(256);
+                let _r = b.alloc(); let sl = b.alloc(); let _m = b.alloc();
+                let q_reg = b.alloc_n(cs.ti);
+                let t0 = b.tof;
+                h_col_256(&mut b, &ring, &q_reg, cs, sl, &dirty);
+                let c = b.tof - t0;
+                inv_pk = inv_pk.max(b.peak as usize);
+                inv_tot += 4 * c;
+            }
+            eprintln!(">>> Q={cap}: PL_4x={pl_tot} (pk={pl_pk}) | INV_4x={inv_tot} (pk={inv_pk}) | SUM={} (+SW+Shell~2.0M)", pl_tot + inv_tot);
+        }
+    }
+}
