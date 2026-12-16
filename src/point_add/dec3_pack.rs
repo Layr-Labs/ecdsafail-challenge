@@ -17,7 +17,7 @@ type L = u64;
 const UU: U = u32::MAX;
 const LL: L = u64::MAX;
 pub(super) const MAXW: usize = 1280;
-pub const PEAK_CAP: U = 1225;
+pub const PEAK_CAP: U = 1190;
 pub(super) const RPAD_MAX_VIOL: U = 6;
 
 #[derive(Clone, Copy, Debug)]

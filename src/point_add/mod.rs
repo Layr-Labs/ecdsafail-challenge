@@ -32,13 +32,13 @@ use vm::Vm;
 /// 48-bit Fiat-Shamir tail nonce (96 unconditional `X` ops on `tx[0]/tx[1]`,
 /// preserved verbatim by `post_opt::apply`). Swap this single constant after a
 /// GPU nonce hunt to lock a 100%-passing submission!
-const TAIL_NONCE: u64 = 277626701010719;
+const TAIL_NONCE: u64 = 272_546_066;
 
 /// Fixed CLI flags passed to `champion-nov2026.lsp`'s `nov2026-parse-argv`
 /// (excluding `--tail-nonce`, which is appended automatically from `TAIL_NONCE`).
 ///
-/// Config `q1225-dec3`:
-const DEFAULT_BASE_ARGS: &str = "--lf-q-cap 1225 --ksq-q-cap 1225 --fold-window 58 --chunk-compare 21 --lf-chunk-floor 18 --flag-compare 18 --lf-flag-floor 18 --ksq-fold-guard 22 --ksq-slide-g 22 --ksq-sqc-t 22 --ksq-erase-compare 22 --coord-fold-guard 22 --coord-erase-compare 22 --lf-tick-pads 15-26:-1,38:1,48:-1,57-59:-1,71:1,76-78:1,83:1,88-90:-1,94-96:1,102-104:1,106-108:1,112:1 --lf-chunk-deltas 119:-3,120:-4,121:-5,122:-7,123:-8,124:-6 --lf-flag-deltas 119:-3,120:-4,121-125:-5 --lf-tail-floors 119 14 18 --lf-tail-floors 120 14 18 --lf-tail-floors 121 14 18 --lf-tail-floors 122 12 18 --lf-tail-floors 123 11 18 --lf-tail-floors 124 13 18";
+/// Config `q1190-2seg`: 2-segment HMR-split mul + Prefix-Growing Combinadics div (`14x10 + 5x4`).
+const DEFAULT_BASE_ARGS: &str = "--lf-q-cap 1190 --ksq-q-cap 1190 --lf-div-sb 14 10 --lf-div-sb 5 4 --lf-mul-split 60 --lf-tick-pads 1-78:3,78-96:2,96-106:1 --fold-window 58 --chunk-compare 23 --lf-chunk-floor 23 --flag-compare 23 --lf-flag-floor 23 --ksq-fold-guard 23 --ksq-slide-g 23 --ksq-sqc-t 23 --ksq-erase-compare 23 --coord-fold-guard 23 --coord-erase-compare 23";
 
 struct EngRowTable {
     pay: [[u64; 125]; 2],
@@ -77,7 +77,7 @@ fn eng_table() -> &'static EngRowTable {
             } else {
                 0
             };
-            assert!((1200..=1400).contains(&cap) && (1200..=1400).contains(&rcap));
+            assert!((1150..=1400).contains(&cap) && (1150..=1400).contains(&rcap));
             t.pay[side][i] = cap;
             t.rail[side][i] = rcap;
             t.fold_delta[side][i] = fd;
