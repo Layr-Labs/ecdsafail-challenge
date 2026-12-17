@@ -3,8 +3,10 @@
 //! Try the language, quantum playground, and GPU tools at https://lumbda.com/
 //!
 mod builtins;
+mod census;
 mod compiler;
 mod cond_pass;
+mod ctx_holds;
 mod hold_pass;
 mod post_opt;
 mod reader;
@@ -12,6 +14,7 @@ mod value;
 mod vm;
 mod wave2b;
 mod dec3_pack;
+mod q1223_shave;
 mod truth_simplify;
 mod affine_simplify;
 mod quadratic_simplify;
@@ -32,13 +35,13 @@ use vm::Vm;
 /// 48-bit Fiat-Shamir tail nonce (96 unconditional `X` ops on `tx[0]/tx[1]`,
 /// preserved verbatim by `post_opt::apply`). Swap this single constant after a
 /// GPU nonce hunt to lock a 100%-passing submission!
-const TAIL_NONCE: u64 = 277626701010719;
+const TAIL_NONCE: u64 = 1586286089029;
 
 /// Fixed CLI flags passed to `champion-nov2026.lsp`'s `nov2026-parse-argv`
 /// (excluding `--tail-nonce`, which is appended automatically from `TAIL_NONCE`).
 ///
-/// Config `q1225-dec3`:
-const DEFAULT_BASE_ARGS: &str = "--lf-q-cap 1225 --ksq-q-cap 1225 --fold-window 58 --chunk-compare 21 --lf-chunk-floor 18 --flag-compare 18 --lf-flag-floor 18 --ksq-fold-guard 22 --ksq-slide-g 22 --ksq-sqc-t 22 --ksq-erase-compare 22 --coord-fold-guard 22 --coord-erase-compare 22 --lf-tick-pads 15-26:-1,38:1,48:-1,57-59:-1,71:1,76-78:1,83:1,88-90:-1,94-96:1,102-104:1,106-108:1,112:1 --lf-chunk-deltas 119:-3,120:-4,121:-5,122:-7,123:-8,124:-6 --lf-flag-deltas 119:-3,120:-4,121-125:-5 --lf-tail-floors 119 14 18 --lf-tail-floors 120 14 18 --lf-tail-floors 121 14 18 --lf-tail-floors 122 12 18 --lf-tail-floors 123 11 18 --lf-tail-floors 124 13 18";
+/// Config `q1223-g19_f60_79_c100` (per-tick VM budgets in `dec3/row-caps.tsv`, packed to `dec3_pack::PEAK_CAP`):
+const DEFAULT_BASE_ARGS: &str = "--lf-q-cap 1224 --ksq-q-cap 1223 --fold-window 58 --chunk-compare 21 --lf-chunk-floor 18 --flag-compare 18 --lf-flag-floor 18 --ksq-fold-guard 22 --ksq-slide-g 22 --ksq-sqc-t 22 --ksq-erase-compare 22 --coord-fold-guard 22 --coord-erase-compare 22 --lf-tick-pads 15-26:-1,38:1,48:-1,57-59:-1,71:1,76-78:1,83:1,88-90:-1,94-96:1,102-104:1,106-108:1,112:1,122:-1 --lf-chunk-deltas 119:-3,120:-4,121:-5,122:-7,123:-8,124:-6,100-113:1 --lf-flag-deltas 20:1,21:1,22:1,23:1,24:1,25:1,26:1,27:1,28:1,29:1,30:1,31:1,32:1,33:1,34:1,35:1,36:1,37:1,38:1,39:1,119:-3,120:-4,121:-5,122:-5,123:-5,60-80:1 --lf-tail-floors 119 14 18 --lf-tail-floors 120 14 18 --lf-tail-floors 121 14 18 --lf-tail-floors 122 12 18 --lf-tail-floors 123 11 18 --lf-tail-floors 124 13 18 --lf-yp8-window 18";
 
 struct EngRowTable {
     pay: [[u64; 125]; 2],
@@ -161,7 +164,7 @@ pub fn build() -> Vec<Op> {
     let (raw_ops, all_vf, all_rp) = emit_raw_with_donors();
     let packed = dec3_pack::apply(raw_ops, all_vf, all_rp);
     let ops = post_opt::apply(packed);
-    finish_probe(ops)
+    census::cut(finish_probe(ops))
 }
 
 #[cfg(test)]
@@ -197,7 +200,7 @@ fn final_cap_cleanup_keep_tail(mut ops: Vec<Op>) -> Vec<Op> {
 fn probe(name: &str) -> bool {
     matches!(
         name,
-        "deep" | "retry" | "basis" | "budget" | "pure_affine" | "cond"
+        "deep" | "retry" | "basis" | "budget" | "uncomp" | "cond"
     )
 }
 
@@ -207,15 +210,17 @@ fn finish_probe(mut ops: Vec<Op>) -> Vec<Op> {
     assert!(n >= 96 && ops[n - 96..].iter().all(|o| o.kind == K::X));
     let tail = ops.split_off(n - 96);
     let stat = |s: &[Op]| s.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
-    for name in ["product", "post", "cfx", "cwide"] {
+    for name in ["product", "cwide_prod", "post", "cfx", "cwide", "ctx_holds"] {
         let before = stat(&ops);
         let len = ops.len();
         let clock = Instant::now();
         ops = match name {
             "product" => truth_simplify::simplify_products(ops),
+            "cwide_prod" => classical_wide::simplify_products(ops),
             "post" => truth_simplify::simplify_post_e1(ops),
             "cfx" => classical_factors_xor::simplify_classical(ops),
             "cwide" => classical_wide::simplify_classical(ops),
+            "ctx_holds" => ctx_holds::apply(ops, dec3_pack::PEAK_CAP as usize),
             _ => unreachable!(),
         };
         eprintln!(

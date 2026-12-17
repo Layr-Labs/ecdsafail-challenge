@@ -4928,21 +4928,27 @@
        ;; Chunk 0 has NO prev wire (+1 Q free); last chunk with cout-tgt has NO next wire (+1 Q free).
        ;; k full chunks without leading-small cover k*chunk-cap + (if cout-tgt 2 1) bits.
        ;; With leading-small r0, (1 + k) chunks cover r0 + k*chunk-cap + (if cout-tgt 1 0) bits.
-       (let* ((c-last  (+ chunk-cap (if cout-tgt 1 0)))
-              (c0-cap  (+ chunk-cap 1))
-              (bonus-f (if cout-tgt 2 1))
+       (let* ((bonus-f (if cout-tgt 2 1))
               (bonus-l (if cout-tgt 1 0))
               (rem-f   (remainder (- m bonus-f) chunk-cap))
               (rem-l   (remainder (- m bonus-l) chunk-cap))
               (rem0    (if (< rem-l 0) (+ rem-l chunk-cap) rem-l))
-              (lead?   (and (> rem-f 0) (> rem0 0) (or (not cmp-bits) (<= rem0 cmp-bits)))))
+              (lead?   (and (> rem-f 0) (> rem0 0) (or (not cmp-bits) (<= rem0 cmp-bits))))
+              (k-ch    (quotient (+ (- m bonus-f) chunk-cap -1) chunk-cap))
+              (eff-cap (if lead?
+                           chunk-cap
+                           (min chunk-cap
+                                (max (if cmp-bits (- cmp-bits 1) 1)
+                                     (quotient (+ (- m bonus-f) k-ch -1) k-ch)))))
+              (c-last  (+ eff-cap (if cout-tgt 1 0)))
+              (c0-cap  (+ eff-cap 1)))
          (let loop ((lo 0) (ci cin) (prev #f))
            (if (>= lo m)
                (car prev)
                (let* ((cap-here (cond
                                   ((= lo 0) (if lead? rem0 c0-cap))
                                   ((<= (- m lo) c-last) (- m lo))
-                                  (else chunk-cap)))
+                                  (else eff-cap)))
                       (hi    (min m (+ lo cap-here)))
                       (last? (= hi m))
                       (next  (if (and last? cout-tgt) cout-tgt (lf-alloc-1q! c "lf-bc-")))
@@ -5881,7 +5887,7 @@
           (let ((h1w (lf-alloc-1q! c "lf-h1j-")))
             (w-cx-all! c s1 S-wv)
             (w-x-all! c t-win)
-            (lf-gidney-add-1q! c s1-win t-win c1-in h1w)
+            (lf-gidney-add-1q! c s1-win t-win c1-in h1w '() #t)
             (w-x-all! c t-win)
             (w-cx-all! c s1 S-wv)
             (gate-push-cond! c m1)

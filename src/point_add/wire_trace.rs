@@ -106,14 +106,16 @@ impl Vm {
                                 }
                             }
                         }
-                        assert!(
-                            r0_w == ew0 as usize && r1_w == ew1 as usize,
-                            "RPAD width mismatch at {ph} (ref_t={rt}): actual=({r0_w},{r1_w}) vs table=({ew0},{ew1})"
-                        );
+                        let rpad_ok = r0_w == ew0 as usize && r1_w == ew1 as usize;
+                        if !rpad_ok {
+                            // pad schedule differs from the frozen 2M-walk table: its viol counts
+                            // do not apply, so contribute no lossy RPAD donors at this tick.
+                            eprintln!("[rpad-skip] {ph} (ref_t={rt}): actual=({r0_w},{r1_w}) vs table=({ew0},{ew1})");
+                        }
                         let mut cands = Vec::with_capacity(8);
                         for p in 1..q0.len().min(5) {
                             let vv = v0[p - 1];
-                            if vv <= super::dec3_pack::RPAD_MAX_VIOL && q0[p] != q0[0] {
+                            if rpad_ok && vv <= super::dec3_pack::RPAD_MAX_VIOL && q0[p] != q0[0] {
                                 cands.push(super::dec3_pack::ExtraRpad {
                                     lo: op_lo,
                                     hi: 0,
@@ -125,7 +127,7 @@ impl Vm {
                         }
                         for p in 1..q1.len().min(5) {
                             let vv = v1[p - 1];
-                            if vv <= super::dec3_pack::RPAD_MAX_VIOL && q1[p] != q1[0] {
+                            if rpad_ok && vv <= super::dec3_pack::RPAD_MAX_VIOL && q1[p] != q1[0] {
                                 cands.push(super::dec3_pack::ExtraRpad {
                                     lo: op_lo,
                                     hi: 0,

@@ -2,10 +2,10 @@
 //! zero `std::env`, zero `std::fs`.
 //!
 //! Port of `cert-pack-loans.cpp` (with `algebra.hpp`): packs an in-memory `Op` stream
-//! to `PEAK_CAP = 1225` physical qubits using only symbolic/structural rules:
+//! to `PEAK_CAP = 1224` physical qubits using only symbolic/structural rules:
 //! 1. Proved `const0` (`clean0`)
-//! 2. Guarded `const1` (`q[v] == 1` at any guard depth; restored before `PopCondition`)
-//! 3. Guarded `sym_copy` (`q[v] == q[u]` or `1 ^ q[u]` at any guard depth; restored before `PopCondition`)
+//! 2) Proved const1 across all enclosing frames
+//! 3) Symbolic copies with matching polarity across all enclosing frames
 //! 4. Zero-violation `RPAD` sign-extension copies (`viol == 0` in 2M-walk live-width table)
 //! 5. `VFREE` (`den.reserve` zero wires, zeroed in `Algebra` to prevent stale `sym_copy` matches)
 //! 6. Ultra-rare `RPAD` fallback (`viol <= 6`, sorted ascending by `viol`)
@@ -17,7 +17,7 @@ type L = u64;
 const UU: U = u32::MAX;
 const LL: L = u64::MAX;
 pub(super) const MAXW: usize = 1280;
-pub const PEAK_CAP: U = 1225;
+pub const PEAK_CAP: U = 1223;
 pub(super) const RPAD_MAX_VIOL: U = 6;
 
 #[derive(Clone, Copy, Debug)]
@@ -321,6 +321,9 @@ impl Algebra {
 
 struct Frame {
     before: Box<[U; MAXW]>,
+    // The inactive lanes never execute a guarded uncompute or restore.
+    // Preserve the entry slot of every borrowed nonzero wire until Pop.
+    borrowed: Vec<(U, U)>,
     condition: U,
     enclosing: U,
 }
@@ -352,6 +355,16 @@ struct PackState {
 
 impl PackState {
     #[inline]
+    fn remember_slot(&mut self, w: U, id: U) {
+        if self.stack.iter().any(|f| f.before[w as usize] != 0) {
+            let loans = &mut self.stack.last_mut().unwrap().borrowed;
+            if !loans.iter().any(|&(v, _)| v == w) {
+                loans.push((w, id));
+            }
+        }
+    }
+
+    #[inline]
     fn clean0(&self, k: usize) -> bool {
         if self.q[k] != 0 {
             return false;
@@ -378,6 +391,8 @@ impl PackState {
         }
         assert!(pa < self.cap && pb < self.cap);
         self.emit(Gate { k: 10, b: LL, a: pa as L, t: pb as L, bt: LL, cond: LL, reg: LL });
+        #[cfg(test)]
+        migration_trace::record(6, pa, pb, UU, 0);
         self.swaps += 1;
         self.logical.swap(pa as usize, pb as usize);
         let la = self.logical[pa as usize];
@@ -449,6 +464,8 @@ impl PackState {
             self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
             self.phys[vu] = UU;
             self.ev_kind[vu] = 3;
+            #[cfg(test)]
+            migration_trace::record(3, vu as U, id, u0, 0);
             self.ev_anc[vu] = u0;
             self.ev_neg[vu] = 0;
             self.ev_deadline[vu] = r.hi;
@@ -496,17 +513,19 @@ impl PackState {
             let id = self.phys[bu];
             self.phys[bu] = UU;
             self.ev_kind[bu] = 0;
+            #[cfg(test)]
+            migration_trace::record(0, bu as U, id, UU, 0);
             self.mig0 += 1;
             return id;
         }
-        // 2) Proved const1 in [0..cap-1] (works at ANY guard_depth — restored before PopCondition; disabled during g.k==16 cleanup!)
+        // 2) A guarded X cannot clear a one on inactive lanes.
         if g.k != 16 {
             for v in 0..MAXW as U {
                 let vu = v as usize;
                 let vl = v as L;
                 if self.phys[vu] == UU || self.phys[vu] >= self.cap
                     || vl == g.t || vl == g.a || vl == g.b || v == forbid_extra
-                    || self.anc_refcnt[vu] > 0 || self.q[vu] != 1
+                    || self.anc_refcnt[vu] > 0 || !self.clean1(vu)
                 {
                     continue;
                 }
@@ -520,11 +539,14 @@ impl PackState {
                 self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
                 self.phys[bu] = UU;
                 self.ev_kind[bu] = 1;
+                #[cfg(test)]
+                migration_trace::record(1, bu as U, id, UU, 0);
+                self.remember_slot(best, id);
                 self.ev_depth[bu] = self.stack.len() as U;
                 self.mig1 += 1;
                 return id;
             }
-            // 3) Proved symbolic copy in [0..cap-1] (works at ANY guard_depth — restored before PopCondition!)
+            // 3) Symbolic copy, restored before PopCondition.
             let mut val_best_anc: HashMap<U, (U, U)> = HashMap::with_capacity(2048);
             for u0 in 0..MAXW as U {
                 let uu = u0 as usize;
@@ -558,11 +580,15 @@ impl PackState {
                 let qv_neg = self.al.xx(1, qv);
                 for (target_val, neg) in [(qv, 0u8), (qv_neg, 1u8)] {
                     if let Some(&(mut u0, mut nm)) = val_best_anc.get(&target_val) {
-                        if u0 == v {
+                        let matches = |u: U| self.stack.iter().all(|f| {
+                            f.before[vu] == (f.before[u as usize] ^ neg as U)
+                        });
+                        if u0 == v || !matches(u0) {
                             let (mut alt, mut alt_nm) = (UU, 0u32);
                             for uu in 0..MAXW as U {
                                 let uuu = uu as usize;
-                                if uu != v && self.phys[uuu] != UU && self.q[uuu] == target_val && nmod[uuu] > alt_nm {
+                                if uu != v && matches(uu)
+                                    && self.phys[uuu] != UU && self.q[uuu] == target_val && nmod[uuu] > alt_nm {
                                     alt = uu;
                                     alt_nm = nmod[uuu];
                                 }
@@ -597,6 +623,9 @@ impl PackState {
                 }
                 self.phys[bvu] = UU;
                 self.ev_kind[bvu] = 2;
+                #[cfg(test)]
+                migration_trace::record(2, bvu as U, id, best_u, best_neg);
+                self.remember_slot(best_v, id);
                 self.ev_anc[bvu] = best_u;
                 self.ev_neg[bvu] = best_neg;
                 self.ev_depth[bvu] = self.stack.len() as U;
@@ -643,6 +672,8 @@ impl PackState {
                 let id = self.phys[bvu];
                 self.phys[bvu] = UU;
                 self.ev_kind[bvu] = 4;
+                #[cfg(test)]
+                migration_trace::record(4, bvu as U, id, UU, 0);
                 self.q[bvu] = 0;
                 self.mig_vf += 1;
                 return id;
@@ -731,6 +762,8 @@ impl PackState {
                 self.ev_deadline[wu] = UU;
             }
         }
+        #[cfg(test)]
+        migration_trace::record(5, w, self.phys[wu], UU, 0);
     }
 
     fn restore_expired_rpad(
@@ -812,6 +845,8 @@ impl PackState {
             self.logical[id as usize] = UU;
             self.phys[vu] = UU;
             self.ev_kind[vu] = 3;
+            #[cfg(test)]
+            migration_trace::record(3, vu as U, id, u0, 0);
             self.ev_anc[vu] = u0;
             self.ev_neg[vu] = 0;
             self.ev_deadline[vu] = r.hi;
@@ -891,6 +926,8 @@ impl PackState {
                 self.logical[id as usize] = UU;
                 self.phys[vu] = UU;
                 self.ev_kind[vu] = 1;
+                #[cfg(test)]
+                migration_trace::record(1, vu as U, id, UU, 0);
                 self.ev_depth[vu] = 0;
                 self.free_slots.push(id);
                 self.mig1 += 1;
@@ -965,6 +1002,8 @@ impl PackState {
                         self.logical[id as usize] = UU;
                         self.phys[vu] = UU;
                         self.ev_kind[vu] = 2;
+                        #[cfg(test)]
+                        migration_trace::record(2, vu as U, id, found_u, found_neg);
                         self.ev_anc[vu] = found_u;
                         self.ev_neg[vu] = found_neg;
                         self.ev_depth[vu] = 0;
@@ -997,6 +1036,8 @@ impl PackState {
                     self.logical[id as usize] = UU;
                     self.phys[vu] = UU;
                     self.ev_kind[vu] = 4;
+                    #[cfg(test)]
+                    migration_trace::record(4, vu as U, id, UU, 0);
                     self.q[vu] = 0;
                     self.free_slots.push(id);
                     self.mig_vf += 1;
@@ -1009,6 +1050,7 @@ impl PackState {
 }
 
 pub fn apply(ops: Vec<Op>, all_vf: Vec<ExtraVfree>, all_rp: Vec<ExtraRpad>) -> Vec<Op> {
+    let (ops, all_vf, all_rp) = super::q1223_shave::apply(ops, all_vf, all_rp, PEAK_CAP);
     apply_with_cap(ops, all_vf, all_rp, PEAK_CAP)
 }
 
@@ -1126,6 +1168,8 @@ pub fn apply_with_cap(
 
     for i in 0..n {
         let iu = i as U;
+        #[cfg(test)]
+        migration_trace::at(iu);
         while vf_ptr < all_vf.len() && all_vf[vf_ptr].lo <= iu {
             let mut v = all_vf[vf_ptr];
             vf_ptr += 1;
@@ -1179,6 +1223,12 @@ pub fn apply_with_cap(
                     && (ps.ev_kind[w] == 1 || ps.ev_kind[w] == 2)
                     && ps.ev_depth[w] == cur_d));
             }
+            // Restore placement while swaps are still guarded. Active lanes
+            // follow the remap; inactive lanes already occupy the entry slots.
+            let loans = std::mem::take(&mut ps.stack.last_mut().unwrap().borrowed);
+            for (w, id) in loans {
+                ps.relocate(id, ps.phys[w as usize]);
+            }
         }
         for w in [g.t, if g.k == 10 { g.a } else { LL }] {
             if w != LL && modifies_wire(g, w) && ps.anc_refcnt[w as usize] > 0 {
@@ -1193,7 +1243,7 @@ pub fn apply_with_cap(
                 }
             }
         }
-        if i == n - 96 {
+        if i + 96 == n {
             assert!(ps.stack.is_empty());
             ps.restore_expired_rpad(iu, UU, &touch, &nmod, &act_vf, &act_rp);
             for v in 0..512u32 {
@@ -1204,23 +1254,30 @@ pub fn apply_with_cap(
                 ps.relocate(v, pb);
             }
         }
-        let mut physical = g;
-        if physical.b != LL {
-            ps.require(iu, g, g.b as U, &touch, &nmod, &act_vf, &act_rp);
-            physical.b = ps.phys[g.b as usize] as L;
+        // A zero control makes this CCX an identity. Under pressure its
+        // control may itself be the only zero slot, unavailable as a target.
+        let skip = g.k == 13 && !ps.stack.is_empty() && ps.free_slots.is_empty()
+            && ps.phys[g.t as usize] == UU
+            && (ps.q[g.a as usize] == 0 || ps.q[g.b as usize] == 0);
+        if !skip {
+            let mut physical = g;
+            if physical.b != LL {
+                ps.require(iu, g, g.b as U, &touch, &nmod, &act_vf, &act_rp);
+                physical.b = ps.phys[g.b as usize] as L;
+            }
+            if physical.a != LL {
+                ps.require(iu, g, g.a as U, &touch, &nmod, &act_vf, &act_rp);
+                physical.a = ps.phys[g.a as usize] as L;
+            }
+            if physical.t != LL {
+                ps.require(iu, g, g.t as U, &touch, &nmod, &act_vf, &act_rp);
+                physical.t = ps.phys[g.t as usize] as L;
+            }
+            if g.k == 2 && g.t != LL {
+                assert_eq!(g.t, physical.t);
+            }
+            ps.emit(physical);
         }
-        if physical.a != LL {
-            ps.require(iu, g, g.a as U, &touch, &nmod, &act_vf, &act_rp);
-            physical.a = ps.phys[g.a as usize] as L;
-        }
-        if physical.t != LL {
-            ps.require(iu, g, g.t as U, &touch, &nmod, &act_vf, &act_rp);
-            physical.t = ps.phys[g.t as usize] as L;
-        }
-        if g.k == 2 && g.t != LL {
-            assert_eq!(g.t, physical.t);
-        }
-        ps.emit(physical);
 
         for (k, z) in [g.b, g.a, g.t].into_iter().enumerate() {
             if z != LL {
@@ -1279,6 +1336,7 @@ pub fn apply_with_cap(
             15 => {
                 ps.stack.push(Frame {
                     before: ps.q.clone(),
+                    borrowed: Vec::new(),
                     condition: local,
                     enclosing: guard,
                 });
@@ -1357,7 +1415,7 @@ mod tests {
             stat_t,
             sha3
         );
-        assert_eq!(nq, PEAK_CAP as u64, "packed peak Q must be exactly 1225");
+        assert_eq!(nq, PEAK_CAP as u64, "packed peak Q must be exactly 1223");
     }
 
     #[test]
@@ -1368,7 +1426,7 @@ mod tests {
         let ops = super::super::build();
         let (nq, nb, _, regs) = analyze_ops(ops.iter());
         let stat_t = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
-        assert_eq!(nq, PEAK_CAP as u64, "final peak Q must be exactly 1225");
+        assert_eq!(nq, PEAK_CAP as u64, "final peak Q must be exactly 1223");
 
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1494,5 +1552,154 @@ mod tests {
         );
         assert_eq!(ph_only, 0, "phase-only failures must be 0");
         assert_eq!(anc_only, 0, "ancilla-only failures must be 0");
+    }
+}
+
+#[cfg(test)]
+pub(super) mod migration_trace {
+    use super::*;
+    use std::cell::RefCell;
+
+    // (operation, rule, logical wire, slot, anchor, polarity). Rules 5/6 are bind/swap.
+    pub type Event = (U, u8, U, U, U, u8);
+    thread_local! {
+        static TRACE: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+        static INDEX: std::cell::Cell<U> = const { std::cell::Cell::new(0) };
+    }
+    pub fn start() {
+        TRACE.with(|t| *t.borrow_mut() = Some(vec![]));
+    }
+    pub fn at(i: U) {
+        INDEX.with(|p| p.set(i));
+    }
+    pub fn record(rule: u8, w: U, id: U, anc: U, neg: u8) {
+        TRACE.with(|t| {
+            if let Some(v) = t.borrow_mut().as_mut() {
+                v.push((INDEX.with(|p| p.get()), rule, w, id, anc, neg));
+            }
+        });
+    }
+    pub fn take() -> Vec<Event> {
+        TRACE.with(|t| t.borrow_mut().take().unwrap())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod guard_tests {
+    use super::*;
+    use crate::sim::Simulator;
+    use sha3::{digest::ExtendableOutput, Shake256};
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    fn op(k: L, a: L, b: L, t: L) -> Op {
+        let cond = if k == 15 { a } else { LL };
+        let a = if k == 15 { LL } else { a };
+        to_op(&Gate { k, a, b, t, bt: LL, cond, reg: LL })
+    }
+
+    pub fn circuit(case: u64) -> Vec<Op> {
+        let r = |t| op(11, LL, LL, t);
+        let x = |t| op(6, LL, LL, t);
+        let cx = |a, t| op(8, a, LL, t);
+        let push = |b| op(15, b, LL, LL);
+        let pop = || op(16, LL, LL, LL);
+        let mut ops = if case == 0 {
+            vec![r(3), push(0), r(0), x(0), op(13, 3, 4, 512), pop(), cx(512, 2), r(512)]
+        } else {
+            let mut rng = SplitMix64(case);
+            let width = 16 + case % 17;
+            let mut v = vec![];
+            // Width counts the overflow wire. The other ABI inputs stay untouched.
+            for a in 9..width - 1 {
+                v.push(cx(a, rng.next() % 5));
+            }
+            for _ in 0..width {
+                let a = rng.next() % (width - 1);
+                let t = (a + 1 + rng.next() % (width - 2)) % (width - 1);
+                v.push(match rng.next() % 3 {
+                    0 => x(a),
+                    1 => cx(a, t),
+                    _ => op(9, a, LL, t),
+                });
+            }
+            // A quiet copy at entry, or a safe pair created only inside both guards.
+            v.extend([r(5), r(6), r(8)]);
+            if case % 4 == 0 {
+                v.push(cx(7, 5));
+            }
+            if case % 4 == 3 {
+                v.extend([r(0), x(0)]);
+            } else if case % 4 == 2 {
+                v.extend([r(0), cx(1, 0)]);
+                if case % 8 == 6 {
+                    v.push(x(0));
+                }
+            }
+            v.push(push(0));
+            if case % 4 == 3 {
+                v.extend([r(0), x(0)]);
+            }
+            v.push(push(1));
+            if case % 4 != 0 {
+                v.push(cx(7, 5));
+            }
+            v.extend([cx(7, 6), x(8), r(0)]);
+            v.push(if matches!(case % 8, 2 | 5 | 6) { cx(1, 0) } else { x(0) });
+            if case % 8 == 6 {
+                v.push(x(0));
+            }
+            v.push(op(13, 3, 4, 512));
+            let mut hmr = op(12, LL, LL, 8);
+            hmr.c_target = BitId(2);
+            v.extend([hmr, pop(), pop(), cx(512, 2), r(512)]);
+            v
+        };
+        // The packer restores ABI placement immediately before the 96-gate tail.
+        ops.extend((0..96).map(|_| x(2)));
+        ops
+    }
+
+    #[test]
+    fn pt1_guarded_eviction() {
+        for case in 0..=256 {
+            let ops = circuit(case);
+            let packed = apply_with_cap(ops.clone(), vec![], vec![], 512);
+            assert!(packed.iter().all(|op| {
+                let g = to_gate(op);
+                [g.b, g.a, g.t].iter().all(|&w| w == LL || w < 512)
+            }));
+            for b in [0, !0u64] {
+                let simulate = |stream: &[Op]| {
+                    let mut xof = Shake256::default().finalize_xof();
+                    let mut sim = Simulator::new(513, 3, &mut xof);
+                    let mut rng = SplitMix64(12345 + case);
+                    for q in &mut sim.qubits[..512] {
+                        *q = rng.next();
+                    }
+                    sim.qubits[0] = !0;
+                    sim.qubits[2] = 0;
+                    sim.bits[0] = b;
+                    sim.bits[1] = 0xaaaa_aaaa_aaaa_aaaa;
+                    sim.bits[2] = rng.next();
+                    sim.apply_iter(stream.iter());
+                    (sim.qubits, sim.bits, sim.phase)
+                };
+                let (q, bits, phase) = simulate(&ops);
+                let (p, pb, pp) = simulate(&packed);
+                assert!(q == p && bits == pb && phase == pp,
+                    "case={case} b0={b} q0_diff={:016x} q2_diff={:016x} phase_faults={}",
+                    q[0] ^ p[0], q[2] ^ p[2], (phase ^ pp).count_ones());
+            }
+        }
     }
 }

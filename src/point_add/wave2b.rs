@@ -1763,6 +1763,22 @@ fn loan_conflicts(loan_ranges: &[LoanRec], lp: usize, si: usize, src: usize, t: 
     false
 }
 
+/// Applied Affine/UncompAff edit that adds reads of `aw` (and, for UncompAff, an Hmr on `t`).
+struct EditRec {
+    site: usize,
+    t: usize, // usize::MAX for Affine (its target stays an XOR target)
+    aw: Vec<usize>,
+}
+
+/// True if an edit at `site` measuring `t` or reading `aw` falls inside an applied loan window
+/// on the same wire.
+#[inline]
+fn edit_hits_loan(loan_ranges: &[LoanRec], site: usize, t: usize, aw: &[usize]) -> bool {
+    loan_ranges
+        .iter()
+        .any(|r| r.lp <= site && site <= r.si && (r.t == t || aw.contains(&r.t)))
+}
+
 enum SatEdit { Delete, Replace(Vec<Op>) }
 
 pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
@@ -2058,6 +2074,8 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
     let mut edits: HashMap<usize, SatEdit> = HashMap::new();
     let mut ins_before: HashMap<usize, Vec<Op>> = HashMap::new();
     let mut loan_ranges: Vec<LoanRec> = Vec::new();
+    let mut edit_recs: Vec<EditRec> = Vec::new();
+    let mut n_s5_rejected = 0usize;
     let mut next_bit = nb as u64;
     let (mut n_aff, mut n_aff_d1, mut n_loan, mut n_uncomp, mut n_uncomp_d1) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut c_aff, mut c_loan, mut c_uncomp) = (0usize, 0usize, 0usize);
@@ -2068,6 +2086,12 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
         let o = &ops[c.site];
         match c.kind {
             QKind::Affine => {
+                // S5: an Affine rewrite adds reads of `aw` at the site; never read a wire that a
+                // LoanAff currently holds offset by its loan.
+                if !c.aw.is_empty() && edit_hits_loan(&loan_ranges, c.site, usize::MAX, &c.aw) {
+                    n_s5_rejected += 1;
+                    continue;
+                }
                 if c.c0 == 0 && c.aw.is_empty() {
                     edits.insert(c.site, SatEdit::Delete);
                 } else {
@@ -2075,6 +2099,9 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                     for &w in &c.aw { let mut rcx = mk(K::CX, o.c_condition); rcx.q_control1 = QubitId(w as u64); rcx.q_target = o.q_target; rep.push(rcx); }
                     if c.c0 == 1 { let mut rx = mk(K::X, o.c_condition); rx.q_target = o.q_target; rep.push(rx); }
                     edits.insert(c.site, SatEdit::Replace(rep));
+                    if !c.aw.is_empty() {
+                        edit_recs.push(EditRec { site: c.site, t: usize::MAX, aw: c.aw.clone() });
+                    }
                 }
                 n_aff += 1; if c.d == 1 { n_aff_d1 += 1; }
             }
@@ -2083,6 +2110,12 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                 if ins_before.contains_key(&c.site) || edits.contains_key(&c.loan_pos)
                     || loan_conflicts(&loan_ranges, c.loan_pos, c.site, c.loan_q, c.t, c.c1, c.c2, u_opt)
                 { continue; }
+                // S5: an earlier Affine/UncompAff edit inside [loan_pos, site] must not share target
+                // t (its Hmr would measure the loan offset) or read t through `aw`.
+                if edit_recs.iter().any(|r| c.loan_pos <= r.site && r.site <= c.site && (r.t == c.t || r.aw.contains(&c.t))) {
+                    n_s5_rejected += 1;
+                    continue;
+                }
                 let mut pre = Vec::with_capacity(2);
                 let mut rcx = mk(K::CX, NO_BIT); rcx.q_control1 = QubitId(c.loan_q as u64); rcx.q_target = o.q_target; pre.push(rcx);
                 if c.c0 == 1 { let mut rx = mk(K::X, NO_BIT); rx.q_target = o.q_target; pre.push(rx); }
@@ -2097,6 +2130,10 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                 n_loan += 1;
             }
             QKind::UncompAff => {
+                if edit_hits_loan(&loan_ranges, c.site, c.t, &c.aw) {
+                    n_s5_rejected += 1;
+                    continue;
+                }
                 let mf = BitId(next_bit); next_bit += 1;
                 let mut rep = Vec::with_capacity(2 * c.aw.len() + 6);
                 if o.c_condition != NO_BIT { rep.push(mk(K::PushCondition, o.c_condition)); }
@@ -2108,12 +2145,13 @@ pub(super) fn pass_cdcl_sat(ops: Vec<Op>) -> Vec<Op> {
                 for &w in c.aw.iter().rev() { let mut cx = mk(K::CX, NO_BIT); cx.q_control1 = QubitId(w as u64); cx.q_target = o.q_target; rep.push(cx); }
                 if o.c_condition != NO_BIT { rep.push(mk(K::PopCondition, NO_BIT)); }
                 edits.insert(c.site, SatEdit::Replace(rep));
+                edit_recs.push(EditRec { site: c.site, t: c.t, aw: c.aw.clone() });
                 n_uncomp += 1; if c.d == 1 { n_uncomp_d1 += 1; }
             }
         }
     }
 
-    eprintln!("post_e1_sat::cdcl_sat: aff={n_aff} (d1={n_aff_d1}, calls={c_aff}) loan={n_loan} (calls={c_loan}) uncomp={n_uncomp} (d1={n_uncomp_d1}, calls={c_uncomp})");
+    eprintln!("post_e1_sat::cdcl_sat: aff={n_aff} (d1={n_aff_d1}, calls={c_aff}) loan={n_loan} (calls={c_loan}) uncomp={n_uncomp} (d1={n_uncomp_d1}, calls={c_uncomp}) s5_rejected={n_s5_rejected}");
     if edits.is_empty() && ins_before.is_empty() { return ops; }
     let mut out = Vec::with_capacity(n + 64);
     for (i, o) in ops.into_iter().enumerate() {

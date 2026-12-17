@@ -655,11 +655,24 @@ fn plan_r(ops: &[L], fault: &str) -> (Edits, usize, usize, f64) {
     (ed, n, nccx, nccx as f64)
 }
 
-#[allow(dead_code)]
-pub fn run(ops: Vec<Op>) -> Vec<Op> {
-    let _ = plan_r;
+pub(super) fn run_full_cond(ops: Vec<Op>) -> Vec<Op> {
     let _ = weight_of;
-    ops
+    let mut l: Vec<L> = ops.iter().map(to_l).collect();
+    drop(ops);
+    for round in 0..6 {
+        let (ed, cnt, sav) = plan_muf(&l, "muf", "");
+        l = ed.apply(&l);
+        let (ed_r, n_r, ccx_r, sav_r) = plan_r(&l, "");
+        if n_r > 0 { l = ed_r.apply(&l); }
+        let (ed_s, cnt_s, sav_s) = plan_muf(&l, "s", "");
+        if cnt_s[3] > 0 { l = ed_s.apply(&l); }
+        eprintln!(
+            "[cond_full round {round}] muf={cnt:?} (sav={sav:?}) r_sites={n_r} (r_ccx={ccx_r}, sav={sav_r:.1}) s={} (sav={:.1})",
+            cnt_s[3], sav_s[3]
+        );
+        if cnt.iter().all(|&n| n == 0) && n_r == 0 && cnt_s[3] == 0 { break; }
+    }
+    l.iter().map(from_l).collect()
 }
 
 /// A final exact cleanup of phase-only and unused products exposed by the
