@@ -17,7 +17,7 @@ type L = u64;
 const UU: U = u32::MAX;
 const LL: L = u64::MAX;
 pub(super) const MAXW: usize = 1280;
-pub const PEAK_CAP: U = 1223;
+pub const PEAK_CAP: U = 1189;
 pub(super) const RPAD_MAX_VIOL: U = 6;
 
 #[derive(Clone, Copy, Debug)]
@@ -317,6 +317,64 @@ impl Algebra {
         let y = self.aa(guard, x);
         self.xx(old, y)
     }
+
+    /// Canonical GF(2) XOR-flattening of `expr` into sorted non-XOR atomic node IDs
+    /// (even u32 >= 2) plus constant parity bit `par in {0, 1}`.
+    fn xor_atoms(&self, expr: U) -> (Vec<U>, u8) {
+        let mut stack: Vec<U> = Vec::with_capacity(16);
+        let mut atoms: Vec<U> = Vec::with_capacity(16);
+        let mut par: u8 = 0;
+        let mut steps: usize = 0;
+        stack.push(expr);
+        while let Some(x) = stack.pop() {
+            par ^= (x & 1) as u8;
+            let base = x & !1u32;
+            if base == 0 {
+                continue;
+            }
+            let node = self.e[(base / 2) as usize];
+            if node.op == b'^' && steps < 64 {
+                steps += 1;
+                stack.push(node.a);
+                stack.push(node.b);
+            } else {
+                atoms.push(base);
+            }
+        }
+        atoms.sort_unstable();
+        let mut out: Vec<U> = Vec::with_capacity(atoms.len());
+        let mut idx = 0;
+        while idx < atoms.len() {
+            if idx + 1 < atoms.len() && atoms[idx] == atoms[idx + 1] {
+                idx += 2;
+            } else {
+                out.push(atoms[idx]);
+                idx += 1;
+            }
+        }
+        (out, par)
+    }
+}
+
+/// Symmetric difference of two strictly sorted `Vec<U>` (GF(2) vector XOR).
+fn sorted_xor(a: &[U], b: &[U]) -> Vec<U> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else if b[j] < a[i] {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
 }
 
 struct Frame {
@@ -333,9 +391,10 @@ struct PackState {
     q: Box<[U; MAXW]>,
     phys: [U; MAXW],
     logical: [U; MAXW],
-    /// 0=const0, 1=const1, 2=sym_copy, 3=rpad_copy, 4=vfree_zero
+    /// 0=const0, 1=const1, 2=sym_copy, 3=rpad_copy, 4=vfree_zero, 5=sym_xor (multi-wire GF(2) affine)
     ev_kind: [u8; MAXW],
     ev_anc: [U; MAXW],
+    ev_others: Vec<Vec<U>>,
     ev_neg: [u8; MAXW],
     ev_deadline: [U; MAXW],
     ev_depth: [U; MAXW],
@@ -348,6 +407,7 @@ struct PackState {
     mig0: u64,
     mig1: u64,
     mig_cp: u64,
+    mig_xor: u64,
     mig_rp: u64,
     mig_vf: u64,
     swaps: u64,
@@ -403,6 +463,119 @@ impl PackState {
         if lb != UU {
             self.phys[lb as usize] = pb;
         }
+    }
+
+    /// Exact multi-wire GF(2) affine harvest (`AffineScratch` + `AffineQuantumSafety`):
+    /// Uses sparse GF(2) Gaussian elimination over XOR-flattened symbolic atoms of all
+    /// currently mapped live wires (ordered by descending `nmod`) to find an exact parity
+    /// relation `q[v] = XOR_{u in others} q[u] ^ neg` holding across all enclosing frames.
+    fn find_sym_xor_victim(
+        &self,
+        i: U,
+        g: Gate,
+        forbid_extra: U,
+        touch: &[U; MAXW],
+        nmod: &[U; MAXW],
+        min_end: U,
+    ) -> Option<(U, Vec<U>, u8)> {
+        let mut live: Vec<(U, U)> = Vec::with_capacity(self.cap as usize);
+        for u in 0..MAXW as U {
+            let uu = u as usize;
+            if self.phys[uu] == UU || self.q[uu] <= 1 {
+                continue;
+            }
+            live.push((nmod[uu], u));
+        }
+        // Sort longest-lived unmodified wires first so they form the GF(2) basis.
+        live.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut pivots: HashMap<U, (Vec<U>, u8, Vec<U>)> = HashMap::with_capacity(live.len() * 2);
+        let mut best: Option<(U, Vec<U>, u8, U, usize)> = None; // (v, others, neg, qend, len)
+
+        for &(_, w) in &live {
+            let (mut atoms, mut par) = self.al.xor_atoms(self.q[w as usize]);
+            let mut used: Vec<U> = vec![w];
+            while let Some(&lead) = atoms.first() {
+                if let Some((pa, pp, pu)) = pivots.get(&lead) {
+                    atoms = sorted_xor(&atoms, pa);
+                    par ^= *pp;
+                    used = sorted_xor(&used, pu);
+                    if used.len() > 9 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if atoms.is_empty() && used.len() <= 9 {
+                // Found exact GF(2) parity relation: XOR_{x in used} q[x] == par!
+                // Try each eligible wire v in `used` as the pivot victim.
+                for &v in &used {
+                    let vu = v as usize;
+                    let vl = v as L;
+                    if self.phys[vu] == UU
+                        || self.phys[vu] >= self.cap
+                        || vl == g.t
+                        || vl == g.a
+                        || vl == g.b
+                        || v == forbid_extra
+                        || self.anc_refcnt[vu] > 0
+                    {
+                        continue;
+                    }
+                    let mut others: Vec<U> = Vec::with_capacity(used.len().saturating_sub(1));
+                    let mut min_nm = touch[vu];
+                    let mut ok_others = true;
+                    for &u in &used {
+                        if u == v {
+                            continue;
+                        }
+                        let uu = u as usize;
+                        if self.phys[uu] == UU || nmod[uu] <= min_end {
+                            ok_others = false;
+                            break;
+                        }
+                        if nmod[uu] < min_nm {
+                            min_nm = nmod[uu];
+                        }
+                        others.push(u);
+                    }
+                    if !ok_others || min_nm <= min_end {
+                        continue;
+                    }
+                    // Verify relation holds in EVERY enclosing conditional frame!
+                    let frame_ok = self.stack.iter().all(|f| {
+                        let (va, vp) = self.al.xor_atoms(f.before[vu]);
+                        let mut aa: Vec<U> = Vec::new();
+                        let mut ap: u8 = par;
+                        for &u in &others {
+                            let (ua, up) = self.al.xor_atoms(f.before[u as usize]);
+                            aa = sorted_xor(&aa, &ua);
+                            ap ^= up;
+                        }
+                        va == aa && vp == ap
+                    });
+                    if !frame_ok {
+                        continue;
+                    }
+                    let better = match &best {
+                        None => true,
+                        Some((_, _, _, b_end, b_len)) => {
+                            min_nm > *b_end || (min_nm == *b_end && others.len() < *b_len)
+                        }
+                    };
+                    if better {
+                        let olen = others.len();
+                        best = Some((v, others, par, min_nm, olen));
+                    }
+                }
+            } else if !atoms.is_empty() && used.len() <= 8 {
+                let lead = atoms[0];
+                pivots.insert(lead, (atoms, par, used));
+            }
+        }
+        let _ = i;
+        best.map(|(v, others, neg, _, _)| (v, others, neg))
     }
 
     fn try_rpad(
@@ -633,6 +806,33 @@ impl PackState {
                 self.mig_cp += 1;
                 return id;
             }
+            // 3b) Exact multi-wire GF(2) affine harvest (AffineScratch + AffineQuantumSafety):
+            //     Finds exact parity relations `q[v] = XOR_{u in others} q[u] ^ neg` across all
+            //     enclosing conditional frames via GF(2) Gaussian elimination over XOR-flattened atoms.
+            if let Some((best_v, best_others, best_neg)) =
+                self.find_sym_xor_victim(i, g, forbid_extra, touch, nmod, i)
+            {
+                let bvu = best_v as usize;
+                let id = self.phys[bvu];
+                for &u0 in &best_others {
+                    let anc_p = self.phys[u0 as usize];
+                    self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+                }
+                if best_neg != 0 {
+                    self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                }
+                self.phys[bvu] = UU;
+                self.ev_kind[bvu] = 5;
+                self.remember_slot(best_v, id);
+                self.ev_neg[bvu] = best_neg;
+                self.ev_depth[bvu] = self.stack.len() as U;
+                for &u0 in &best_others {
+                    self.anc_refcnt[u0 as usize] += 1;
+                }
+                self.ev_others[bvu] = best_others;
+                self.mig_xor += 1;
+                return id;
+            }
         }
         // 4) Zero-violation RPAD (0 viol / 2M walks!)
         let id = self.try_rpad(i, g, forbid_extra, 0, touch, nmod, act_rp);
@@ -685,8 +885,8 @@ impl PackState {
             return id;
         }
         panic!(
-            "NO_FREE op={} gate={} guard_depth={} cap={} mig0={} mig1={} mig_cp={} mig_rp={} mig_vf={}",
-            i, g.k, self.stack.len(), self.cap, self.mig0, self.mig1, self.mig_cp, self.mig_rp, self.mig_vf
+            "NO_FREE op={} gate={} guard_depth={} cap={} mig0={} mig1={} mig_cp={} mig_xor={} mig_rp={} mig_vf={}",
+            i, g.k, self.stack.len(), self.cap, self.mig0, self.mig1, self.mig_cp, self.mig_xor, self.mig_rp, self.mig_vf
         );
     }
 
@@ -744,6 +944,40 @@ impl PackState {
                 self.phys[wu] = id;
                 self.ev_kind[wu] = 0;
                 self.ev_anc[wu] = UU;
+                self.ev_depth[wu] = 0;
+            }
+            5 => {
+                let others = std::mem::take(&mut self.ev_others[wu]);
+                let neg = self.ev_neg[wu];
+                assert!(self.stack.len() as U == self.ev_depth[wu]);
+                for &u0 in &others {
+                    assert!(self.phys[u0 as usize] != UU);
+                }
+                // Verify exact GF(2) parity invariant before uncomputing clearPivot!
+                let mut acc_atoms: Vec<U> = Vec::new();
+                let mut acc_par: u8 = neg;
+                for &u0 in &others {
+                    let (ua, up) = self.al.xor_atoms(self.q[u0 as usize]);
+                    acc_atoms = sorted_xor(&acc_atoms, &ua);
+                    acc_par ^= up;
+                }
+                let (va, vp) = self.al.xor_atoms(self.q[wu]);
+                assert_eq!(va, acc_atoms, "sym_xor atoms mismatch on restore");
+                assert_eq!(vp, acc_par, "sym_xor parity mismatch on restore");
+                let id = self.acquire_zero_slot(i, g, w, touch, nmod, act_vf, act_rp);
+                if neg != 0 {
+                    self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                }
+                for &u0 in others.iter().rev() {
+                    let anc_p = self.phys[u0 as usize];
+                    self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+                }
+                for &u0 in &others {
+                    self.anc_refcnt[u0 as usize] -= 1;
+                }
+                self.logical[id as usize] = w;
+                self.phys[wu] = id;
+                self.ev_kind[wu] = 0;
                 self.ev_depth[wu] = 0;
             }
             _ => {
@@ -875,7 +1109,7 @@ impl PackState {
         for w in 0..MAXW as U {
             let wu = w as usize;
             if self.phys[wu] == UU
-                && matches!(self.ev_kind[wu], 1 | 2 | 3)
+                && matches!(self.ev_kind[wu], 1 | 2 | 3 | 5)
                 && self.ev_depth[wu] == cur_depth
                 && touch[wu] < end_i
             {
@@ -885,9 +1119,9 @@ impl PackState {
                 for d in 0..MAXW as U {
                     let du = d as usize;
                     if self.phys[du] == UU
-                        && matches!(self.ev_kind[du], 2 | 3)
                         && self.ev_depth[du] == cur_depth
-                        && self.ev_anc[du] == w
+                        && ((matches!(self.ev_kind[du], 2 | 3) && self.ev_anc[du] == w)
+                            || (self.ev_kind[du] == 5 && self.ev_others[du].contains(&w)))
                     {
                         self.require(i, dummy, d, touch, nmod, act_vf, act_rp);
                     }
@@ -1011,6 +1245,36 @@ impl PackState {
                         self.free_slots.push(id);
                         self.mig_cp += 1;
                     }
+                }
+            }
+            // 2b) Quiet multi-wire GF(2) affine harvest (exact, 0 Toffoli)
+            let dummy_g = Gate { k: 0, b: LL, a: LL, t: LL, bt: LL, cond: LL, reg: LL };
+            while self.free_slots.len() < want {
+                if let Some((best_v, best_others, best_neg)) =
+                    self.find_sym_xor_victim(i, dummy_g, UU, touch, nmod, end_i)
+                {
+                    let bvu = best_v as usize;
+                    let id = self.phys[bvu];
+                    for &u0 in &best_others {
+                        let anc_p = self.phys[u0 as usize];
+                        self.emit(Gate { k: 8, b: LL, a: anc_p as L, t: id as L, bt: LL, cond: LL, reg: LL });
+                    }
+                    if best_neg != 0 {
+                        self.emit(Gate { k: 6, b: LL, a: LL, t: id as L, bt: LL, cond: LL, reg: LL });
+                    }
+                    self.logical[id as usize] = UU;
+                    self.phys[bvu] = UU;
+                    self.ev_kind[bvu] = 5;
+                    self.ev_neg[bvu] = best_neg;
+                    self.ev_depth[bvu] = 0;
+                    for &u0 in &best_others {
+                        self.anc_refcnt[u0 as usize] += 1;
+                    }
+                    self.ev_others[bvu] = best_others;
+                    self.free_slots.push(id);
+                    self.mig_xor += 1;
+                } else {
+                    break;
                 }
             }
             // 3) Quiet RPAD(viol==0)
@@ -1155,9 +1419,11 @@ pub fn apply_with_cap(
         mig0: 0,
         mig1: 0,
         mig_cp: 0,
+        mig_xor: 0,
         mig_rp: 0,
         mig_vf: 0,
         swaps: 0,
+        ev_others: vec![Vec::new(); MAXW],
     };
 
     let mut guard: U = 1;
@@ -1212,7 +1478,7 @@ pub fn apply_with_cap(
             for w in 0..MAXW as U {
                 let wu = w as usize;
                 if ps.phys[wu] == UU
-                    && (ps.ev_kind[wu] == 1 || ps.ev_kind[wu] == 2)
+                    && matches!(ps.ev_kind[wu], 1 | 2 | 5)
                     && ps.ev_depth[wu] == cur_d
                 {
                     ps.require(iu, dummy, w, &touch, &nmod, &act_vf, &act_rp);
@@ -1220,7 +1486,7 @@ pub fn apply_with_cap(
             }
             for w in 0..MAXW {
                 assert!(!(ps.phys[w] == UU
-                    && (ps.ev_kind[w] == 1 || ps.ev_kind[w] == 2)
+                    && matches!(ps.ev_kind[w], 1 | 2 | 5)
                     && ps.ev_depth[w] == cur_d));
             }
             // Restore placement while swaps are still guarded. Active lanes
@@ -1232,11 +1498,12 @@ pub fn apply_with_cap(
         }
         for w in [g.t, if g.k == 10 { g.a } else { LL }] {
             if w != LL && modifies_wire(g, w) && ps.anc_refcnt[w as usize] > 0 {
+                let wu = w as U;
                 for d in 0..MAXW as U {
                     let du = d as usize;
                     if ps.phys[du] == UU
-                        && (ps.ev_kind[du] == 2 || ps.ev_kind[du] == 3)
-                        && ps.ev_anc[du] == w as U
+                        && (((ps.ev_kind[du] == 2 || ps.ev_kind[du] == 3) && ps.ev_anc[du] == wu)
+                            || (ps.ev_kind[du] == 5 && ps.ev_others[du].contains(&wu)))
                     {
                         ps.require(iu, g, d, &touch, &nmod, &act_vf, &act_rp);
                     }
@@ -1361,11 +1628,12 @@ pub fn apply_with_cap(
         assert_eq!(ps.phys[w], w as U);
     }
     eprintln!(
-        "[dec3_pack] cap={} mig0={} mig1={} mig_cp={} mig_rp={} mig_vf={} swaps={} ops={} (vf_donors={} rp_donors={})",
+        "[dec3_pack] cap={} mig0={} mig1={} mig_cp={} mig_xor={} mig_rp={} mig_vf={} swaps={} ops={} (vf_donors={} rp_donors={})",
         cap,
         ps.mig0,
         ps.mig1,
         ps.mig_cp,
+        ps.mig_xor,
         ps.mig_rp,
         ps.mig_vf,
         ps.swaps,
@@ -1415,7 +1683,7 @@ mod tests {
             stat_t,
             sha3
         );
-        assert_eq!(nq, PEAK_CAP as u64, "packed peak Q must be exactly 1223");
+        assert_eq!(nq, PEAK_CAP as u64, "packed peak Q must match PEAK_CAP");
     }
 
     #[test]
@@ -1426,7 +1694,7 @@ mod tests {
         let ops = super::super::build();
         let (nq, nb, _, regs) = analyze_ops(ops.iter());
         let stat_t = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
-        assert_eq!(nq, PEAK_CAP as u64, "final peak Q must be exactly 1223");
+        assert_eq!(nq, PEAK_CAP as u64, "final peak Q must match PEAK_CAP");
 
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())

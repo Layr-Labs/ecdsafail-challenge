@@ -4313,6 +4313,10 @@ fn pass_cdcl_ctx_and_uncomp(mut ops: Vec<Op>, cap: usize) -> (Vec<Op>, usize, f6
         if c.aw.iter().any(|&w| is_tainted_in(w, si, si, &tainted)) {
             continue;
         }
+        if !occ_fits(lp, si, &occ, &blk_max) {
+            continue;
+        }
+        bump_occ(lp, si, &mut occ, &mut blk_max);
 
         tainted.push((c.t, lp, si));
         added_reads.push((c.loan_q, lp));

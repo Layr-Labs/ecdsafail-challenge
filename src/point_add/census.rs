@@ -21,7 +21,7 @@ const BLOCKS: usize = 1024;
 /// Blocks of the check on new shots.
 const VBLOCKS: usize = 64;
 /// Expected failing shots for each 9,024-shot evaluation that the cut can add (Good-Turing estimate).
-const BUDGET: f64 = 0.3;
+const BUDGET: f64 = 0.05;
 /// Shots in one official evaluation.
 const EVAL_SHOTS: f64 = 9024.0;
 const NONE: u32 = u32::MAX;
