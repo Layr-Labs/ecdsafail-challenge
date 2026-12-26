@@ -244,6 +244,218 @@ fn mk_ccz(a: u64, b: u64, t: u64) -> Op {
     Op { kind: K::CCZ, q_control2: QubitId(b), q_control1: QubitId(a), q_target: QubitId(t), c_target: NO_BIT, c_condition: NO_BIT, r_target: NO_REG }
 }
 
+
+/// 1b) Exact 0-T 2-Wire Comparator Phase-Apex Collapse (`ΔT = 0, ΔQ = -1`, Wave 13 L-R23).
+/// Matches:
+///   CCX(a, b, t); [CX(c, t);] CX(t, u); CX(t, v); CZ(u, v); CX(t, v/u); CX(t, u/v);
+///   [Z(t);] [CX(c, t);] Hmr(t, bt); CZ(a, b | bt)
+/// Using `(u^p)(v^p) + p ≡ uv + p(u^v) (mod 2)` with `p = c ^ ab`, `t` initially `|0>`,
+/// `bt` dead after trailing `CZ(a, b | bt)`, all 5 (or 6) wires distinct.
+fn match_phase_apex_2wire(ops: &[Op], i: usize) -> Option<(usize, usize, Vec<Op>)> {
+    let o = &ops[i];
+    if o.kind != K::CCX || o.c_condition != NO_BIT {
+        return None;
+    }
+    let t = o.q_target.0;
+    let a = o.q_control1.0;
+    let b = o.q_control2.0;
+    if t == a || t == b || a == b {
+        return None;
+    }
+    let mut p = i + 1;
+    if p >= ops.len() || ops[p].c_condition != NO_BIT {
+        return None;
+    }
+    // Optional CX(c, t)
+    let mut c_opt: Option<u64> = None;
+    if ops[p].kind == K::CX && ops[p].q_target.0 == t {
+        let c = ops[p].q_control1.0;
+        if c == a || c == b || c == t {
+            return None;
+        }
+        c_opt = Some(c);
+        p += 1;
+    }
+    if p + 6 >= ops.len() {
+        return None;
+    }
+    // Two CX(t, u), CX(t, v)
+    let (u, v) = {
+        let g1 = &ops[p];
+        let g2 = &ops[p + 1];
+        if g1.kind != K::CX || g1.c_condition != NO_BIT || g1.q_control1.0 != t {
+            return None;
+        }
+        if g2.kind != K::CX || g2.c_condition != NO_BIT || g2.q_control1.0 != t {
+            return None;
+        }
+        (g1.q_target.0, g2.q_target.0)
+    };
+    if u == v || u == t || v == t || u == a || u == b || v == a || v == b {
+        return None;
+    }
+    if let Some(c) = c_opt {
+        if u == c || v == c {
+            return None;
+        }
+    }
+    p += 2;
+    // Optional X(u) / X(v) is NOT allowed here (keep strictly verified exact form)
+    let gcz = &ops[p];
+    if gcz.kind != K::CZ
+        || gcz.c_condition != NO_BIT
+        || !((gcz.q_control1.0 == u && gcz.q_target.0 == v) || (gcz.q_control1.0 == v && gcz.q_target.0 == u))
+    {
+        return None;
+    }
+    p += 1;
+    // Two uncompute CX(t, v/u)
+    let (u2, v2) = {
+        let g1 = &ops[p];
+        let g2 = &ops[p + 1];
+        if g1.kind != K::CX || g1.c_condition != NO_BIT || g1.q_control1.0 != t {
+            return None;
+        }
+        if g2.kind != K::CX || g2.c_condition != NO_BIT || g2.q_control1.0 != t {
+            return None;
+        }
+        (g1.q_target.0, g2.q_target.0)
+    };
+    if !((u2 == u && v2 == v) || (u2 == v && v2 == u)) {
+        return None;
+    }
+    p += 2;
+    // Optional Z(t)
+    let mut has_zt = false;
+    if p < ops.len() && ops[p].kind == K::Z && ops[p].c_condition == NO_BIT && ops[p].q_target.0 == t {
+        has_zt = true;
+        p += 1;
+    }
+    // Matching uncompute CX(c, t)
+    if let Some(c) = c_opt {
+        if p >= ops.len()
+            || ops[p].kind != K::CX
+            || ops[p].c_condition != NO_BIT
+            || ops[p].q_control1.0 != c
+            || ops[p].q_target.0 != t
+        {
+            return None;
+        }
+        p += 1;
+    }
+    // Also allow Z(t) right after CX(c, t) or not present
+    if p + 1 >= ops.len() {
+        return None;
+    }
+    let ghm = &ops[p];
+    if ghm.kind != K::Hmr || ghm.c_condition != NO_BIT || ghm.q_target.0 != t || ghm.c_target == NO_BIT {
+        return None;
+    }
+    let bt = ghm.c_target;
+    p += 1;
+    let gfix = &ops[p];
+    if gfix.kind != K::CZ
+        || gfix.c_condition != bt
+        || !((gfix.q_control1.0 == a && gfix.q_target.0 == b) || (gfix.q_control1.0 == b && gfix.q_target.0 == a))
+    {
+        return None;
+    }
+    let end_excl = p + 1;
+    if !is_bit_dead_after(ops, end_excl, bt) {
+        return None;
+    }
+    if !is_clean_zero_at(ops, i, t) {
+        return None;
+    }
+    // Build exact replacement:
+    //   Phase = uv + (c ^ ab)(u ^ v) [+ (c ^ ab) if !has_zt]
+    let mut rep = Vec::with_capacity(8);
+    rep.push(mk_cz(u, v));
+    if let Some(c) = c_opt {
+        rep.push(mk_cz(c, u));
+        rep.push(mk_cz(c, v));
+    }
+    rep.push(mk_cx(v, u));
+    rep.push(mk_ccz(a, b, u));
+    rep.push(mk_cx(v, u));
+    if !has_zt {
+        if let Some(c) = c_opt {
+            rep.push(mk_z(c));
+        }
+        rep.push(mk_cz(a, b));
+    }
+    Some((i, end_excl, rep))
+}
+
+#[cfg(test)]
+#[test]
+fn test_phase_apex_2wire_exhaustive() {
+    use crate::circuit::OperationType as OpK;
+    // Exhaustive over all 2^5 = 32 basis inputs (a=0, b=1, c=2, u=3, v=4), t=5 (clean |0>), 2 Hmr coins,
+    // and all 4 (has_c, has_zt) variants = 256 cases.
+    fn run_seq(seq: &[Op], init: u8, coin: u8) -> (u8, u8) {
+        let mut q = init;
+        let mut ph = 0u8;
+        let mut bit = 0u8;
+        for o in seq {
+            if o.c_condition != NO_BIT && ((bit >> o.c_condition.0) & 1) == 0 {
+                continue;
+            }
+            match o.kind {
+                OpK::Z => ph ^= (q >> o.q_target.0) & 1,
+                OpK::CX => q ^= ((q >> o.q_control1.0) & 1) << o.q_target.0,
+                OpK::CZ => ph ^= ((q >> o.q_control1.0) & 1) & ((q >> o.q_target.0) & 1),
+                OpK::CCX => q ^= (((q >> o.q_control1.0) & 1) & ((q >> o.q_control2.0) & 1)) << o.q_target.0,
+                OpK::CCZ => ph ^= ((q >> o.q_control1.0) & 1) & ((q >> o.q_control2.0) & 1) & ((q >> o.q_target.0) & 1),
+                OpK::R => {
+                    q &= !(1 << o.q_target.0);
+                }
+                OpK::Hmr => {
+                    let qt = (q >> o.q_target.0) & 1;
+                    ph ^= qt & coin;
+                    q &= !(1 << o.q_target.0);
+                    bit = (bit & !(1 << o.c_target.0)) | (coin << o.c_target.0);
+                }
+                _ => panic!("unexpected op {:?}", o.kind),
+            }
+        }
+        (q, ph)
+    }
+    for has_c in [false, true] {
+        for has_zt in [false, true] {
+            let mut ops = Vec::new();
+            let mut rst = Op::empty();
+            rst.kind = OpK::R; rst.q_target = QubitId(5);
+            ops.push(rst);
+            ops.push(mk_ccx(0, 1, 5));
+            if has_c { ops.push(mk_cx(2, 5)); }
+            ops.push(mk_cx(5, 3));
+            ops.push(mk_cx(5, 4));
+            ops.push(mk_cz(3, 4));
+            ops.push(mk_cx(5, 4));
+            ops.push(mk_cx(5, 3));
+            if has_zt { ops.push(mk_z(5)); }
+            if has_c { ops.push(mk_cx(2, 5)); }
+            let mut hm = Op::empty();
+            hm.kind = OpK::Hmr; hm.q_target = QubitId(5); hm.c_target = BitId(0);
+            ops.push(hm);
+            let mut fix = mk_cz(0, 1);
+            fix.c_condition = BitId(0);
+            ops.push(fix);
+            let (s, e, rep) = match_phase_apex_2wire(&ops, 1).expect("must match");
+            assert_eq!((s, e), (1, ops.len()));
+            for init in 0..32u8 {
+                for coin in 0..2u8 {
+                    let (q0, p0) = run_seq(&ops[1..], init, coin);
+                    let (q1, p1) = run_seq(&rep, init, coin);
+                    assert_eq!((q0, p0), (q1, p1), "has_c={has_c} has_zt={has_zt} init={init} coin={coin}");
+                    assert_eq!(q1, init);
+                }
+            }
+        }
+    }
+}
+
 /// 1) Exact 0-T Phase-Apex Collapse (`ΔT = 0, ΔQ = -1`).
 fn match_phase_apex(ops: &[Op], i: usize) -> Option<(usize, usize, Vec<Op>)> {
     let o = &ops[i];
@@ -1544,6 +1756,290 @@ fn parse_two_sided(
     Some(TwoPrep { a_wires, a_x, b_wires, b_x })
 }
 
+
+/// Exhaustively compare both HMR branches on the support of a two-sided
+/// replacement. The matcher has checked that the carry enters clean and
+/// the removed classical bit is dead after the correction.
+#[cfg(test)]
+fn check_two_sided(old: &[Op], new: &[Op], carry: u64) {
+    let mut support = Vec::new();
+    for op in old.iter().chain(new) {
+        for q in [op.q_target, op.q_control1, op.q_control2] {
+            if q != NO_QUBIT && q.0 != carry && !support.contains(&q.0) {
+                support.push(q.0);
+            }
+        }
+    }
+    assert!(support.len() <= 16);
+    let run = |ops: &[Op], input: usize, coin: bool| {
+        let mut q = vec![false; MAXW + 1];
+        for (i, &w) in support.iter().enumerate() {
+            q[w as usize] = (input >> i) & 1 != 0;
+        }
+        let mut phase = false;
+        let mut enabled = true;
+        for op in ops {
+            let a = op.q_control1.0 as usize;
+            let b = op.q_control2.0 as usize;
+            let t = op.q_target.0 as usize;
+            match op.kind {
+                K::PushCondition => enabled = coin,
+                K::PopCondition => enabled = true,
+                _ if !enabled || (op.c_condition != NO_BIT && !coin) => (),
+                K::X => q[t] ^= true,
+                K::CX => q[t] = q[t] ^ q[a],
+                K::CCX => q[t] = q[t] ^ (q[a] & q[b]),
+                K::CZ => phase ^= q[a] & q[t],
+                K::Hmr => {
+                    assert_eq!(t, carry as usize);
+                    phase ^= q[t] & coin;
+                    q[t] = false;
+                }
+                _ => panic!("unexpected two-sided gate"),
+            }
+        }
+        (q, phase)
+    };
+    for input in 0..(1 << support.len()) {
+        for coin in [false, true] {
+            assert!(run(old, input, coin) == run(new, input, coin));
+        }
+    }
+    eprintln!("two-sided parity OK: {} assignments including both coins", 2usize << support.len());
+}
+
+/// Pick an outer `b0` wire from `cands` that is NOT a long-lived `dec3_pack` copy-eviction anchor
+/// (next modification soon after `end_excl`) and does not collide with `forbid` or `all_rp`.
+fn pick_safe_cuccaro_b0(
+    cands: &[u64],
+    forbid: &[u64],
+    p2a: &[u64],
+    p2b: &[u64],
+    p1a: &[u64],
+    s: usize,
+    end_excl: usize,
+    prog: &[Gate],
+    all_rp: &[ExtraRpad],
+) -> Option<u64> {
+    let s_u = s as U;
+    let e_u = end_excl as U;
+    let scan_hi = (end_excl + 4096).min(prog.len());
+    let mut best: Option<(usize, u64)> = None;
+    for &b0 in cands {
+        if forbid.contains(&b0) || p1a.contains(&b0) || p2a.contains(&b0) || p2b.contains(&b0) {
+            continue;
+        }
+        if all_rp.iter().any(|r| {
+            (r.dq as u64 == b0 || r.aq as u64 == b0) && r.lo <= e_u && (r.hi == 0 || r.hi >= s_u)
+        }) {
+            continue;
+        }
+        // Only borrow b0 if it is modified within the next 4096 ops (never shorten a long-lived mig_cp anchor).
+        let mut next_m = usize::MAX;
+        for k in end_excl..scan_hi {
+            if modifies_wire(prog[k], b0) {
+                next_m = k;
+                break;
+            }
+        }
+        if next_m != usize::MAX {
+            if best.is_none() || next_m < best.unwrap().0 {
+                best = Some((next_m, b0));
+            }
+        }
+    }
+    best.map(|x| x.1)
+}
+
+/// 5b) Exact nmod/mig_cp-safe Two-Sided Gidney-Cuccaro (`dT = +1, dQ = -1, -1 Hmr`, beats Bona `+2 T`):
+/// Replaces `mk-c1!(U, V, c -> m) -> inner(a2, m, dst) -> er-c1!(m)` with 3 CCXs by storing `m` in-place
+/// inside `c` while holding `V` on a short-lived wire `b0 in p1.b_wires` (checked safe vs `mig_cp` / `all_rp`).
+/// Supports both standard (`inner` controls `(a2, m)`) and folded-c (`m` folded into `c2`) patterns.
+fn match_twosided_gidney_cuccaro(
+    ops: &[Op],
+    prog: &[Gate],
+    i: usize,
+    all_rp: &[ExtraRpad],
+) -> Option<(usize, usize, Vec<Op>)> {
+    if i >= ops.len() || ops[i].kind != K::CCX || ops[i].c_condition != NO_BIT {
+        return None;
+    }
+    let dst = ops[i].q_target.0;
+    let q1 = ops[i].q_control1.0;
+    let q2 = ops[i].q_control2.0;
+    if dst == q1 || dst == q2 || q1 == q2 {
+        return None;
+    }
+    // Try both standard (inner ctl = (a2, m)) and folded-c (inner ctl = (a2, c2) with m in p2.b_wires).
+    for &folded in &[false, true] {
+        for &(a2, second) in &[(q1, q2), (q2, q1)] {
+            let lo_fwd = i.saturating_sub(24);
+            for fwd_end in (lo_fwd..i).rev() {
+                if fwd_end < 4 {
+                    break;
+                }
+                let plen2 = i - fwd_end;
+                let e = i + 1 + plen2 + 1;
+                if e + 2 >= ops.len() {
+                    continue;
+                }
+                if ops[i + 1 + plen2].kind != K::CX
+                    || ops[i + 1 + plen2].c_condition != NO_BIT
+                    || ops[i + 1 + plen2].q_control1.0 != second
+                    || ops[i + 1 + plen2].q_target.0 != dst
+                {
+                    continue;
+                }
+                let p2 = match parse_two_sided(ops, fwd_end, i, a2, second, dst, true) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if parse_two_sided(ops, i + 1, i + 1 + plen2, a2, second, dst, false).as_ref() != Some(&p2) {
+                    continue;
+                }
+                let gm = &ops[fwd_end - 1];
+                if gm.kind != K::CX || gm.c_condition != NO_BIT {
+                    continue;
+                }
+                let c = gm.q_control1.0;
+                let m = gm.q_target.0;
+                if m == c || m == a2 || m == dst {
+                    continue;
+                }
+                if !folded {
+                    if m != second { continue; }
+                } else {
+                    if m == second || !p2.b_wires.contains(&m) || p2.a_wires.contains(&m) { continue; }
+                }
+                if ops[e].kind != K::CX
+                    || ops[e].c_condition != NO_BIT
+                    || ops[e].q_control1.0 != c
+                    || ops[e].q_target.0 != m
+                    || ops[e + 1].kind != K::Hmr
+                    || ops[e + 1].c_condition != NO_BIT
+                    || ops[e + 1].q_target.0 != m
+                    || ops[e + 1].c_target == NO_BIT
+                {
+                    continue;
+                }
+                let bt = ops[e + 1].c_target;
+                let mut ccx1 = usize::MAX;
+                let mut a = u64::MAX;
+                let lo1 = (fwd_end - 1).saturating_sub(26);
+                for k in (lo1..(fwd_end - 1)).rev() {
+                    let gk = &ops[k];
+                    if gk.kind == K::CCX && gk.c_condition == NO_BIT && gk.q_target.0 == m {
+                        if gk.q_control1.0 == c {
+                            a = gk.q_control2.0; ccx1 = k; break;
+                        } else if gk.q_control2.0 == c {
+                            a = gk.q_control1.0; ccx1 = k; break;
+                        }
+                    }
+                }
+                if ccx1 == usize::MAX || a == c || a == m || a == a2 || a == second || a == dst
+                    || c == a2 || c == second || c == dst
+                {
+                    continue;
+                }
+                let plen1 = (fwd_end - 1) - (ccx1 + 1);
+                if ccx1 < plen1 {
+                    continue;
+                }
+                let s = ccx1 - plen1;
+                let p1 = match parse_two_sided(ops, s, ccx1, a, c, m, true) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if parse_two_sided(ops, ccx1 + 1, fwd_end - 1, a, c, m, false).as_ref() != Some(&p1) {
+                    continue;
+                }
+                let cz_idx = e + 2 + plen1;
+                if cz_idx >= ops.len() || parse_two_sided(ops, e + 2, cz_idx, a, c, m, true).as_ref() != Some(&p1) {
+                    continue;
+                }
+                let after_cz = if cz_idx + 1 + plen1 <= ops.len()
+                    && ops[cz_idx].kind == K::CZ
+                    && ops[cz_idx].c_condition == bt
+                    && ((ops[cz_idx].q_control1.0 == a && ops[cz_idx].q_target.0 == c)
+                        || (ops[cz_idx].q_control1.0 == c && ops[cz_idx].q_target.0 == a))
+                {
+                    cz_idx + 1
+                } else if cz_idx + 3 + plen1 <= ops.len()
+                    && ops[cz_idx].kind == K::PushCondition
+                    && ops[cz_idx].c_condition == bt
+                    && ops[cz_idx + 1].kind == K::CZ
+                    && ops[cz_idx + 1].c_condition == NO_BIT
+                    && ((ops[cz_idx + 1].q_control1.0 == a && ops[cz_idx + 1].q_target.0 == c)
+                        || (ops[cz_idx + 1].q_control1.0 == c && ops[cz_idx + 1].q_target.0 == a))
+                    && ops[cz_idx + 2].kind == K::PopCondition
+                {
+                    cz_idx + 3
+                } else {
+                    continue;
+                };
+                let end_excl = after_cz + plen1;
+                if end_excl > ops.len() || parse_two_sided(ops, after_cz, end_excl, a, c, m, false).as_ref() != Some(&p1) {
+                    continue;
+                }
+                // Strict disjointness: a and c must not appear in p2; a2, second, dst must not appear in p1.
+                if p1.a_wires.contains(&a2) || p1.b_wires.contains(&a2)
+                    || p1.a_wires.contains(&second) || p1.b_wires.contains(&second)
+                    || p1.a_wires.contains(&dst) || p1.b_wires.contains(&dst)
+                    || p2.a_wires.contains(&dst) || p2.b_wires.contains(&dst)
+                    || p2.a_wires.contains(&a) || p2.b_wires.contains(&a)
+                    || p2.a_wires.contains(&c) || p2.b_wires.contains(&c)
+                    || p1.a_wires.contains(&c) || p1.b_wires.contains(&a)
+                {
+                    continue;
+                }
+                if !is_bit_dead_after(ops, after_cz, bt) || !is_clean_zero_at(ops, ccx1, m) {
+                    continue;
+                }
+                let forbid = [a, c, m, a2, second, dst];
+                let Some(b0) = pick_safe_cuccaro_b0(
+                    &p1.b_wires, &forbid, &p2.a_wires, &p2.b_wires, &p1.a_wires,
+                    s, end_excl, prog, all_rp,
+                ) else {
+                    continue;
+                };
+                let mut rep = Vec::with_capacity(2 * plen1 + 2 * plen2 + 12);
+                // 1) prep a -> U = a ^ c ^ R_a1 ^ ax1
+                rep.push(mk_cx(c, a));
+                for &w in &p1.a_wires { rep.push(mk_cx(w, a)); }
+                if p1.a_x { rep.push(mk_x(a)); }
+                // 2) prep b0 -> V = b0 ^ c ^ (R_b1 \ {b0}) ^ bx1
+                rep.push(mk_cx(c, b0));
+                for &w in &p1.b_wires { if w != b0 { rep.push(mk_cx(w, b0)); } }
+                if p1.b_x { rep.push(mk_x(b0)); }
+                // 3) CCX(a, b0, c) -> c now holds m = c_init ^ (U & V)
+                rep.push(mk_ccx(a, b0, c));
+                // 4) inner block with `c` substituted for `m`
+                for k in fwd_end..e {
+                    let mut op = ops[k];
+                    if op.q_control1 != NO_QUBIT && op.q_control1.0 == m { op.q_control1 = QubitId(c); }
+                    if op.q_control2 != NO_QUBIT && op.q_control2.0 == m { op.q_control2 = QubitId(c); }
+                    if op.q_target != NO_QUBIT && op.q_target.0 == m { op.q_target = QubitId(c); }
+                    rep.push(op);
+                }
+                // 5) CCX(a, b0, c) -> restore c_init
+                rep.push(mk_ccx(a, b0, c));
+                // 6) unprep b0
+                if p1.b_x { rep.push(mk_x(b0)); }
+                for &w in &p1.b_wires { if w != b0 { rep.push(mk_cx(w, b0)); } }
+                rep.push(mk_cx(c, b0));
+                // 7) unprep a
+                if p1.a_x { rep.push(mk_x(a)); }
+                for &w in &p1.a_wires { rep.push(mk_cx(w, a)); }
+                rep.push(mk_cx(c, a));
+                #[cfg(test)]
+                check_two_sided(&ops[s..end_excl], &rep, m);
+                return Some((s, end_excl, rep));
+            }
+        }
+    }
+    None
+}
+
 /// 6) Exact Two-Sided Bona Dirty-Ancilla Linear Toggle (`ΔT = +2, ΔQ = -1, -1 Hmr, guarded clean-m`):
 /// Handles two-sided folded outer+inner carry steps (e.g. `divide tick-119, 120, 121` tail carry).
 fn match_bona_twosided(ops: &[Op], _prog: &[Gate], i: usize) -> Option<(usize, usize, Vec<Op>)> {
@@ -2761,6 +3257,8 @@ pub(super) fn apply(
         for &oi in &ovfs {
             let matched = if let Some((s, e, rep)) = match_phase_apex(&ops, oi) {
                 Some((s, e, rep, 0u8))
+            } else if let Some((s, e, rep)) = match_phase_apex_2wire(&ops, oi) {
+                Some((s, e, rep, 0u8))
             } else if let Some((s, e, rep)) = match_commuting_slide(&ops, oi) {
                 Some((s, e, rep, 1u8))
             } else if use_wide_slide {
@@ -2772,6 +3270,8 @@ pub(super) fn apply(
                     Some((s, e, rep, 4u8))
                 } else if let Some((s, e, rep)) = match_bona_dirty_step(&ops, &prog, oi) {
                     Some((s, e, rep, 5u8))
+                } else if let Some((s, e, rep)) = match_twosided_gidney_cuccaro(&ops, &prog, oi, &all_rp) {
+                    Some((s, e, rep, 4u8))
                 } else if let Some((s, e, rep)) = match_bona_twosided(&ops, &prog, oi) {
                     Some((s, e, rep, 6u8))
                 } else {
@@ -2783,6 +3283,8 @@ pub(super) fn apply(
                 Some((s, e, rep, 4u8))
             } else if let Some((s, e, rep)) = match_bona_dirty_step(&ops, &prog, oi) {
                 Some((s, e, rep, 5u8))
+            } else if let Some((s, e, rep)) = match_twosided_gidney_cuccaro(&ops, &prog, oi, &all_rp) {
+                Some((s, e, rep, 4u8))
             } else if let Some((s, e, rep)) = match_bona_twosided(&ops, &prog, oi) {
                 Some((s, e, rep, 6u8))
             } else {
