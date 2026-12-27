@@ -17,7 +17,7 @@ type L = u64;
 const UU: U = u32::MAX;
 const LL: L = u64::MAX;
 pub(super) const MAXW: usize = 1280;
-pub const PEAK_CAP: U = 1225;
+pub const PEAK_CAP: U = 1221;
 pub(super) const RPAD_MAX_VIOL: U = 1;
 
 #[derive(Clone, Copy, Debug)]
@@ -1544,7 +1544,7 @@ mod tests {
             stat_t,
             sha3
         );
-        assert_eq!(nq, PEAK_CAP as u64, "packed peak Q must be exactly 1225");
+        assert_eq!(nq, PEAK_CAP as u64, "packed peak Q must be exactly 1221");
     }
 
     #[test]
@@ -1555,7 +1555,7 @@ mod tests {
         let ops = super::super::build();
         let (nq, nb, _, regs) = analyze_ops(ops.iter());
         let stat_t = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
-        assert_eq!(nq, PEAK_CAP as u64, "final peak Q must be exactly 1225");
+        assert_eq!(nq, PEAK_CAP as u64, "final peak Q must be exactly 1221");
 
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
