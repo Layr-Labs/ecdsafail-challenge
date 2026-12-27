@@ -4369,12 +4369,3 @@ pub(super) fn apply(ops: Vec<Op>, cap: usize) -> Vec<Op> {
     let _ = compute_occ_and_compact(&mut after_cf, cap, true);
     after_cf
 }
-
-/// Exact `ΔQ = 0, ΔT = 0, Δλ = 0` occupancy relief before `post_opt`'s `hp3_holds` and `carry_defer`.
-pub(super) fn hoist_and_loan_exact(ops: Vec<Op>, cap: usize) -> Vec<Op> {
-    let (mut hoisted, _) = hoist_uncond_resets(&ops);
-    let _ = compute_occ_and_compact(&mut hoisted, cap, true);
-    let mut loaned = insert_exact_dup_loans(&hoisted);
-    let _ = compute_occ_and_compact(&mut loaned, cap, true);
-    loaned
-}
