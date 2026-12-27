@@ -2573,6 +2573,11 @@ pub fn apply(mut ops: Vec<Op>) -> Vec<Op> {
     let zf1 = pass_hold_dups(&mut cur, &mut scratch);
     if zf1 > 0 { pass_cond(&mut cur, &mut scratch); }
 
+    unpack_ops(&cur, &mut ops);
+    ops = super::ctx_holds::hoist_and_loan_exact(ops, nq_before);
+    cur = pack_ops(&ops).expect("pack_ops after hoist_and_loan_exact");
+    scratch.clear();
+
     let placed = pass_hp3_holds(&mut cur, &mut scratch);
     let t_hp3 = tp.elapsed().as_secs_f64();
     let deferred = pass_carry_defer(&mut cur, &mut scratch);

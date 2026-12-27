@@ -1,5 +1,5 @@
 // Pure in-memory donor capture for rule-based `dec3_pack`.
-// Zero `std::env`, zero `std::fs`, zero trace files written.
+// Zero `std::env`, zero `std::fs`, zero `RwLock`, zero trace files written.
 use std::collections::BTreeSet;
 use std::io::Write;
 
@@ -19,7 +19,7 @@ struct WireAudit {
     scopes: NullSink,
     seq: u64,
     st: Value,
-    /// Active `(q, lo)` pairs in insertion order (matches Python dict semantics in `make_donors_viol.py`).
+    /// Active `(q, lo)` pairs in insertion order.
     vfree_active: Vec<(u32, u32)>,
     vfree_donors: Vec<super::dec3_pack::ExtraVfree>,
     rpad_donors: Vec<super::dec3_pack::ExtraRpad>,
@@ -33,7 +33,7 @@ impl WireAudit {
             st: Value::Bool(false),
             vfree_active: Vec::with_capacity(32),
             vfree_donors: Vec::with_capacity(1024),
-            rpad_donors: Vec::with_capacity(1024),
+            rpad_donors: Vec::with_capacity(2048),
         }
     }
     #[inline]
@@ -69,21 +69,25 @@ impl Vm {
                     .map(|f| f.name.as_str())
                     .collect::<Vec<_>>()
                     .join("/");
-                let ref_t: Option<u16> =
+                let side_idx: usize = if ph.contains("leapfrog-mul") { 1 } else { 0 };
+                let tick_idx: Option<usize> =
                     if ph.contains("/lf-fwd-fused/tick-") || ph.contains("/lf-rev-fused/tick-") {
-                        ph.rsplit_once("tick-").and_then(|(_, n)| n.parse::<u16>().ok())
+                        ph.rsplit_once("tick-").and_then(|(_, n)| n.parse::<usize>().ok())
                     } else if ph.contains("/lf-fwd-pay-pre/tick-") {
                         Some(1)
                     } else if ph.contains("/lf-rev-pay-pre/tick-") {
-                        Some(290)
+                        Some(29)
                     } else {
                         None
                     };
-                if let Some(rt) = ref_t {
-                    if let Some((ew0, ew1, v0, v1)) = super::dec3_pack::rpad_viol_for_tick(rt) {
+                if let Some(ti) = tick_idx {
+                    if let Some((max_b0, tail0, max_b1, tail1)) =
+                        super::dec3_pack::rpad_3m_for_tick(side_idx, ti)
+                    {
                         let op_lo = s.count as u32;
-                        let mut q0 = Vec::with_capacity(5);
-                        let mut q1 = Vec::with_capacity(5);
+                        let max_p: usize = 12;
+                        let mut q0 = Vec::with_capacity(max_p + 1);
+                        let mut q1 = Vec::with_capacity(max_p + 1);
                         let mut r0_w = 0usize;
                         let mut r1_w = 0usize;
                         if let Value::Vec(st) = &s.audit.st {
@@ -96,7 +100,7 @@ impl Vm {
                                     let w = *w as usize;
                                     *wdst = w;
                                     let rb = rv.borrow();
-                                    for p in 0..5 {
+                                    for p in 0..=max_p {
                                         if w > p {
                                             if let Some(q) = s.audit_q(&rb[w - 1 - p]) {
                                                 dst.push(q as u32);
@@ -106,39 +110,47 @@ impl Vm {
                                 }
                             }
                         }
-                        let rpad_ok = r0_w == ew0 as usize && r1_w == ew1 as usize;
-                        if !rpad_ok {
-                            // pad schedule differs from the frozen 2M-walk table: its viol counts
-                            // do not apply, so contribute no lossy RPAD donors at this tick.
-                            eprintln!("[rpad-skip] {ph} (ref_t={rt}): actual=({r0_w},{r1_w}) vs table=({ew0},{ew1})");
-                        }
-                        let mut cands = Vec::with_capacity(8);
-                        for p in 1..q0.len().min(5) {
-                            let vv = v0[p - 1];
-                            if rpad_ok && vv <= super::dec3_pack::RPAD_MAX_VIOL && q0[p] != q0[0] {
-                                cands.push(super::dec3_pack::ExtraRpad {
-                                    lo: op_lo,
-                                    hi: 0,
-                                    dq: q0[p],
-                                    aq: q0[0],
-                                    viol: vv,
-                                });
+                        let mut cands: Vec<(u32, usize, super::dec3_pack::ExtraRpad)> =
+                            Vec::with_capacity(32);
+                        for (qs, w, max_b, tail) in [
+                            (&q0, r0_w, max_b0 as usize, tail0),
+                            (&q1, r1_w, max_b1 as usize, tail1),
+                        ] {
+                            if w == 0 || qs.len() <= 1 {
+                                continue;
+                            }
+                            for p in 1..qs.len() {
+                                let b = w.saturating_sub(p);
+                                if b < 2 {
+                                    continue;
+                                }
+                                let vv_opt = if b >= max_b {
+                                    Some(0u32)
+                                } else {
+                                    tail.iter()
+                                        .find(|&&(tb, _)| tb as usize == b)
+                                        .map(|&(_, v)| v as u32)
+                                };
+                                if let Some(vv) = vv_opt {
+                                    if qs[p] != qs[0] {
+                                        let margin = b.saturating_sub(max_b);
+                                        cands.push((
+                                            vv,
+                                            margin,
+                                            super::dec3_pack::ExtraRpad {
+                                                lo: op_lo,
+                                                hi: 0,
+                                                dq: qs[p],
+                                                aq: qs[0],
+                                                viol: vv,
+                                            },
+                                        ));
+                                    }
+                                }
                             }
                         }
-                        for p in 1..q1.len().min(5) {
-                            let vv = v1[p - 1];
-                            if rpad_ok && vv <= super::dec3_pack::RPAD_MAX_VIOL && q1[p] != q1[0] {
-                                cands.push(super::dec3_pack::ExtraRpad {
-                                    lo: op_lo,
-                                    hi: 0,
-                                    dq: q1[p],
-                                    aq: q1[0],
-                                    viol: vv,
-                                });
-                            }
-                        }
-                        cands.sort_by_key(|c| c.viol);
-                        s.audit.rpad_donors.extend(cands);
+                        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+                        s.audit.rpad_donors.extend(cands.into_iter().map(|x| x.2));
                     }
                 }
             }
