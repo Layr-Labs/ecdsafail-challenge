@@ -186,6 +186,7 @@ pub fn build() -> Vec<Op> {
     eprintln!("[sat_peephole/pre] {:?} (saved {} static T)", st, st.total_saved_t());
     let (ops, cst) = ccz_syndrome_todd::apply(ops);
     eprintln!("[ccz_syndrome_todd/pre] {:?} (saved {} static T)", cst, cst.total_saved_static_t());
+    let ops = pr3963::apply_keep_tail(ops);
     let ops = census::cut(ops);
     let (ops, st2) = sat_peephole::apply(ops);
     eprintln!("[sat_peephole/post] {:?} (saved {} static T)", st2, st2.total_saved_t());
