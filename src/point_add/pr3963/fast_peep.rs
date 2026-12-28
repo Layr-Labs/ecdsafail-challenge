@@ -57,7 +57,7 @@ pub fn clifford_cancel_chunks(mut chunks: Chunks) -> (Chunks, String) {
         return (chunks, "CLIFF_CANCEL skipped".to_string());
     }
     let nq = max_qubit_chunks(&chunks).max(1);
-    // keys pack qubit ids as u16 and op indices as u32 (packed u16/u32 layout)
+    // keys pack qubit ids as u16 and op indices as u32 (Carbon review 5 C3-4/5)
     assert!(nq < u16::MAX as usize && n < u32::MAX as usize - 1, "clifford_cancel: ids out of range");
     let mut del = vec![0u64; n / 64 + 1];
     let set_del = |d: &mut Vec<u64>, idx: u32| d[idx as usize >> 6] |= 1u64 << (idx & 63);
@@ -503,7 +503,7 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
 
     let n = chunks.n as usize;
     let nq = max_qubit_chunks(&chunks).max(1);
-    // slots pack qubit ids as u16 and op indices as u32 (packed u16/u32 layout)
+    // slots pack qubit ids as u16 and op indices as u32 (Carbon review 5 C3-4/5)
     assert!(nq < u16::MAX as usize && n < u32::MAX as usize - 1, "x_peep: ids out of range");
     let mut used = vec![0u64; n / 64 + 1];
     let is_used = |u: &Vec<u64>, idx: u32| (u[idx as usize >> 6] >> (idx & 63)) & 1 == 1;
@@ -861,7 +861,7 @@ pub fn onion_peel_chunks(chunks: Chunks, pool: &Pool) -> (Chunks, String) {
         return (chunks, "ONION_PEEL skipped".to_string());
     }
     let nq = max_qubit_chunks(&chunks).max(1);
-    // keys pack three qubit ids into 20-bit fields and op indices as u32 (packed 20-bit/u32 layout)
+    // keys pack three qubit ids into 20-bit fields and op indices as u32 (Carbon review 5 C3-3/5)
     assert!(nq <= 1 << 20 && n < u32::MAX as usize - 1, "onion_peel: ids out of range");
 
     let mut dead = vec![0u64; n / 64 + 1];

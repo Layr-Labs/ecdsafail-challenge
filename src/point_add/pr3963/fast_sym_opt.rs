@@ -375,7 +375,7 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool, cfg: SymOptCfg) -> (Chunks, Strin
     let (nq_u64, nb_u64, _, regs) = analyze_ops(chunks.v.iter().flat_map(|c| c.iter()));
     let nq = nq_u64 as usize;
     let nb = nb_u64 as usize;
-    // wire ids are stored as u16 with NO_WIRE = u16::MAX (u16 wire ids)
+    // wire ids are stored as u16 with NO_WIRE = u16::MAX (Carbon review 5 C3-2)
     assert!(nq < NO_WIRE as usize, "fast_sym_opt: qubit ids must fit below u16::MAX");
     let mbit = BitId(nb_u64);
 

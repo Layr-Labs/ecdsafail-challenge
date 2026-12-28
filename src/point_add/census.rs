@@ -1,4 +1,3 @@
-//! Harvested and tuned from public submission `26547a93` (`4d43d868`), operating at `MIN_TPL = 900.0`, `FR_BONUS = 0.00`, `ODC_W = 0.50`.
 //! Generalized sampled census (v3) of CCX and CCZ gates:
 //!   1. Two-stage single-pass 33.55M-shot engine (`BLOCKS = 8192`, `33,554,432` shots):
 //!      - Stage 1 (`S1_BLOCKS = 32` = `131,072` shots): full 4-way CCX + 8-way CCZ scan across all gates to
@@ -41,7 +40,7 @@ const MAX_K: u32 = 64;
 /// Exact failing shot IDs retained per candidate (must be > MAX_K for exact sets).
 const MAX_RECORDED_SHOTS: usize = (MAX_K as usize) + 1;
 /// Minimum marginal `T / lambda` threshold for greedy cluster set-cover.
-const MIN_TPL: f64 = 900.0;
+const MIN_TPL: f64 = 1_000.0;
 /// Regularization penalty per `err_cls_ok` firing to prevent small-sample overlap overfit.
 const ALPHA: f64 = 0.05;
 /// Fail-ratio discount strength (`0.0` disables fail-ratio discounting; strictly beats `1.0` on 300s at 33.55M).

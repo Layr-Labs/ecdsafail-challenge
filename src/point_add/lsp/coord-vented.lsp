@@ -1485,7 +1485,8 @@
                   (c3-v    (car pair))
                   (alloc-v (cdr pair)))
              (cv-seam-add-reduce-core! c r-wv c3-v c3-v #t p n)
-             (cv-free-bits! c alloc-v)))))))
+             (cv-free-bits! c alloc-v)))))
+    (lf-hmr-discard! c (vector-ref r-wv n))))
 
 (define (coord-vented-seam-rsub-reduce! c r-wv ox-operand p n)
   "LF_SEAMS Multiply Back Seam (`leapfrog.rs::multiply_seamed`):
@@ -1516,7 +1517,8 @@
           (w-x-all! c r-wv)
           (cv-seam-add-reduce-core! c r-wv p1-v ox-v is-bits? p n)
           (when p1-alloc
-            (cv-free-bits! c p1-alloc))))))
+            (cv-free-bits! c p1-alloc))))
+    (lf-hmr-discard! c (vector-ref r-wv n))))
 
 ;;; ══════════════════════════════════════════════════════════════════
 ;;; 10. Public API — Step 4a+4b Cross-Phase Seam Fusions

@@ -1441,10 +1441,10 @@
       ((>= t (- R 1)) 0)
       ((< t 4)   (min base 9))
       ((< t 9)   (min base 13))
-      ((< t 31)  (min base 18))
-      ((< t 44)  (min base 19))
-      ((< t 57)  (min base 18))
-      ((< t 84)  (min base 19))
+      ((< t 31)  (min base 20))
+      ((< t 44)  (min base 20))
+      ((< t 57)  (min base 20))
+      ((< t 84)  (min base 20))
       ((< t (- R 31)) (min base 15))
       ((< t (- R 20)) (min base 13))
       ((< t (- R 15)) (min base 11))
@@ -1961,6 +1961,11 @@
       (vector-set! r0-vec 0 #f))
     (cons e-s0 e-s1)))
 
+(define (lf-hmr-discard! c w)
+  (let ((m (pp-alloc-bit! c)))
+    (w-hmr! c w m)
+    (pp-free-bit! c m)))
+
 (define (lf-seedp-rev! c st n p fs s01-pair . opt-keep-odd)
   "Exact inverse of lf-seedp-fwd!: restores den bit-exact onto den-wires[0..n-1] and frees all rail wires!
    Optional `keep-odd?`: #t for LF_SEAMS back seam (skips odd-lift-rev and stores R0[n] in `*lf-seam-out-ext*`)."
@@ -1973,49 +1978,48 @@
          (e-s1   (cdr s01-pair))
          (s0     (car e-s0))
          (s1     (car e-s1)))
-    ;; Operate directly on r0-p, r1-p [1..257] so e-s0/e-s1 (which may borrow den-wires[0] under LF_T0_FREE)
-    ;; are cleanly freed BEFORE popping den-wires[0] back from vfree!
-    ;; 1. Swap r0-p <-> r1-p -> r0-p = R1_parked, r1-p = R0''_parked
     (w-cx-pairs! c r0-p r1-p)
     (w-cx-pairs! c r1-p r0-p)
     (w-cx-pairs! c r0-p r1-p)
-    ;; 2. Unpark r0-p -> R1_orig (257 bits)
     (w-cx! c (vector-ref r0-p (- n 1)) (vector-ref r0-p n))
     (w-rotate-up! c r0-p)
     (w-x! c (vector-ref r0-p 0))
-    ;; 3. Undo add-pm + seed-product -> clears r1-p to |0>!
     (let* ((a-lo (lf-alloc-1q-vec! c "lf-spar-" 3))
            (a    (w-append a-lo r1-p)))
       (w-x! c (vector-ref a-lo 2))
       (lf-seedp-add-pm! c a (vector-ref r0-p n) n p fs #f 'seed-prod)
       (lf-seed-product-hmr-erase! c r0-p s0 s1 a)
+      (lf-hmr-discard! c (vector-ref a-lo 0))
+      (lf-hmr-discard! c (vector-ref a-lo 1))
+      (lf-hmr-discard! c (vector-ref a-lo 2))
       (lf-free-1q-vec! c a-lo))
-    ;; 4. Erase & free e-s1, e-s0 (returns den-wires[0] to vfree if borrowed!)
     (w-cx! c (vector-ref r0-p 2) s1)
     (w-cx! c (vector-ref r0-p 1) s1)
     (w-cx! c (vector-ref r0-p 1) s0)
     (w-cx! c (vector-ref r0-p n) s0)
     (w-x!  c s0)
+    (lf-hmr-discard! c s1)
     (lf-free-tape-slot! c st e-s1)
+    (lf-hmr-discard! c s0)
     (lf-free-tape-slot! c st e-s0)
-    ;; 5. Undo in-place R0_orig -> R1_orig + odd_lift (unless LF_SEAMS back seam keeps odd signed R0!)
     (lf-seedp-r0-to-r1!  c r0-p n p fs #t)
     (unless keep-odd?
       (lf-odd-lift-pm-rev! c r0-p n p fs))
-    ;; 6. Pop den-wires[0] from vfree into r0-vec[0], rotate r0-vec[0..257] DOWN -> den (or odd R0) in den-wires[0..255]!
     (let ((q0 (vector-ref (lf-denw st) 0)))
       (set-lf-vfree! st (pp-remove-wire (lf-vfree st) q0))
       (vector-set! r0-vec 0 q0))
     (w-rotate-down! c (w-slice r0-vec 0 (+ n 2)))
-    ;; 7. Free r1-vec[1..257] and r0-vec[257] (and r0-vec[256] unless LF_SEAMS back seam keeps it!)
     (let lp1 ((i (+ n 1)))
       (when (>= i 1)
         (w-free-wire! c (vector-ref r1-vec i))
         (lp1 (- i 1))))
+    (lf-hmr-discard! c (vector-ref r0-vec (+ n 1)))
     (w-free-wire! c (vector-ref r0-vec (+ n 1)))
     (if keep-odd?
         (set! *lf-seam-out-ext* (vector-ref r0-vec n))
-        (w-free-wire! c (vector-ref r0-vec n)))))
+        (begin
+          (lf-hmr-discard! c (vector-ref r0-vec n))
+          (w-free-wire! c (vector-ref r0-vec n))))))
 
 ;; ── Walk state vector ──
 ;;  0: r0-vec     — length w-max vector of live wires of R[0] (den's rail; index 0 parked #f)
@@ -3576,7 +3580,7 @@
 ;;; across ALL tight late ticks (t > pk-tick)! Unpacks before reverse tick `pk-tick`
 ;;; via 38-T MBU-erased carry-save threshold tree `[wt(z) + pad >= 2^k]`.
 
-(define *lf-use-q62-pk* #f)
+(define *lf-use-q62-pk* #t)
 
 (define (lf-pk-on? c st)
   (and *lf-use-q62-pk* (not *lf-use-q62x4*) (not *lf-use-q24*)
@@ -5879,9 +5883,7 @@
                 (loop hi next (list next hi)))))))))
 
 (define (lf-capped-add-wrap-rev-mid! c a b cin chunk-cap cmp-bits reserve vtop-keep mid-cb)
-  "Reverse carry-capped add with midpoint pause `(mid-cb ct)` where `b[0..vtop-keep)` and
-   `b[delta..m)` (covering W1 window & top sign) BOTH still hold `b_orig` (`~T2`) during `mid-cb`!
-   Uses exact upstream `low_first` (k = vtop-keep <= 5 bits) when chunked -> 0 ancilla garbage!"
+  "Reverse carry-capped add with midpoint pause `(mid-cb ct)` preserving W1 window `[hi-keep..m)`."
   (let* ((m        (vector-length a))
          (last-cap (max 4 (- chunk-cap reserve))))
     (if (<= m (+ last-cap 1))
@@ -5892,36 +5894,79 @@
                            f)
                          '())))
           (lf-gidney-add-1q! c a b cin #f fixes #f mid-cb #f))
-        (let* ((k     (min vtop-keep (- m 4)))
-               (c-hi  (max 4 (- last-cap 2)))
-               (delta (min (- m 2) (max (+ k 2) (- m c-hi))))
-               (ckw   (w-alloc-wire! c "lf-rmck-"))
-               (cq    (w-alloc-wire! c "lf-rmcq-")))
-          ;; Step A: ckw = carry_out(a[0..k) + b[0..k) + cin) without modifying b[0..k)
-          (let ((ar (lf-make-arena)))
-            (let lp-k ((j 0) (ci (if cin (lf-lin-w cin) (lf-lin-zero))))
-              (let ((aj (lf-lin-w (vector-ref a j)))
-                    (bj (lf-lin-w (vector-ref b j))))
-                (if (= (+ j 1) k)
-                    (lf-lin-maj! c aj bj ci ckw)
-                    (lp-k (+ j 1) (lf-ar-maj! c ar aj bj ci)))))
-            (lf-ar-pop-to-cond! c ar 0))
-          ;; Step B: b[k..delta) += a[k..delta) + ckw -> cq
-          (lf-capped-add-cout! c (w-slice a k delta) (w-slice b k delta) ckw cq
-                               (max 8 (- chunk-cap 3)) cmp-bits)
-          ;; Step C: paused add on [delta..m) with b[0..k) and b[delta..m) both at b_orig!
-          (lf-gidney-add-1q! c (w-slice a delta m) (w-slice b delta m) cq #f '() #f mid-cb #f)
-          ;; Step D: erase cq from updated b[k..delta)
-          (let* ((seg-len (- delta k))
-                 (clen    (if cmp-bits (min cmp-bits seg-len) seg-len))
-                 (wlo     (- delta clen))
-                 (mar     (max 3 (- chunk-cap 1))))
-            (lf-cmp-lt-erase-capped-1q! c cq (w-slice b wlo delta) (w-slice a wlo delta)
-                                        (if (= wlo k) ckw (vector-ref a (- wlo 1)))
-                                        mar))
-          ;; Step E: finish [0..k) clearing ckw to |0> (0 backward T!)
-          (lf-gidney-add-1q! c (w-slice a 0 k) (w-slice b 0 k) cin ckw '() #t)
-          (w-free-wire! c ckw)))))
+        (let* ((k       (min vtop-keep (- m 4)))
+               (t-cur   (if (integer? *lf-y28-key*) (quotient *lf-y28-key* 4) -1))
+               (hi-keep (if (>= t-cur 1)
+                            (let* ((wb (lf-w1-window-bounds t-cur (+ m 1) (max 1 (- reserve 3))))
+                                   (lo (car wb)))
+                              (max k (- lo 1)))
+                            m))
+               (c-hi0   (max 4 (- last-cap 2)))
+               (delta0  (min (- m 2) (max (+ k 2) (- m c-hi0))))
+               (need-br? (< hi-keep delta0)))
+          (if (not need-br?)
+              (let* ((delta delta0)
+                     (ckw   (w-alloc-wire! c "lf-rmck-"))
+                     (cq    (w-alloc-wire! c "lf-rmcq-")))
+                (let ((ar (lf-make-arena)))
+                  (let lp-k ((j 0) (ci (if cin (lf-lin-w cin) (lf-lin-zero))))
+                    (let ((aj (lf-lin-w (vector-ref a j)))
+                          (bj (lf-lin-w (vector-ref b j))))
+                      (if (= (+ j 1) k)
+                          (lf-lin-maj! c aj bj ci ckw)
+                          (lp-k (+ j 1) (lf-ar-maj! c ar aj bj ci)))))
+                  (lf-ar-pop-to-cond! c ar 0))
+                (lf-capped-add-cout! c (w-slice a k delta) (w-slice b k delta) ckw cq
+                                     (max 8 (- chunk-cap 3)) cmp-bits)
+                (lf-gidney-add-1q! c (w-slice a delta m) (w-slice b delta m) cq #f '() #f mid-cb #f)
+                (let* ((seg-len (- delta k))
+                       (clen    (if cmp-bits (min cmp-bits seg-len) seg-len))
+                       (wlo     (- delta clen))
+                       (mar     (max 3 (- chunk-cap 1))))
+                  (lf-cmp-lt-erase-capped-1q! c cq (w-slice b wlo delta) (w-slice a wlo delta)
+                                              (if (= wlo k) ckw (vector-ref a (- wlo 1)))
+                                              mar))
+                (lf-gidney-add-1q! c (w-slice a 0 k) (w-slice b 0 k) cin ckw '() #t)
+                (w-free-wire! c ckw))
+              (let* ((c-hi  (max 4 (- last-cap 3)))
+                     (delta (min (- m 2) (max (+ k 2) (- m c-hi))))
+                     (d0    (max k (min hi-keep (- delta 1))))
+                     (ckw   (w-alloc-wire! c "lf-rmck-")))
+                (let ((ar (lf-make-arena)))
+                  (let lp-k ((j 0) (ci (if cin (lf-lin-w cin) (lf-lin-zero))))
+                    (let ((aj (lf-lin-w (vector-ref a j)))
+                          (bj (lf-lin-w (vector-ref b j))))
+                      (if (= (+ j 1) k)
+                          (lf-lin-maj! c aj bj ci ckw)
+                          (lp-k (+ j 1) (lf-ar-maj! c ar aj bj ci)))))
+                  (lf-ar-pop-to-cond! c ar 0))
+                (let* ((has-b1? (> d0 k))
+                       (cq      (if has-b1? (w-alloc-wire! c "lf-rmcq-") ckw))
+                       (cq2     (w-alloc-wire! c "lf-rmq2-")))
+                  (when has-b1?
+                    (lf-capped-add-cout! c (w-slice a k d0) (w-slice b k d0) ckw cq
+                                         (max 8 (- chunk-cap 4)) cmp-bits))
+                  (let ((ar (lf-make-arena)))
+                    (let lp-b2 ((j d0) (ci (lf-lin-w cq)))
+                      (let ((aj (lf-lin-w (vector-ref a j)))
+                            (bj (lf-lin-w (vector-ref b j))))
+                        (if (= (+ j 1) delta)
+                            (lf-lin-maj! c aj bj ci cq2)
+                            (lp-b2 (+ j 1) (lf-ar-maj! c ar aj bj ci)))))
+                    (lf-ar-pop-to-cond! c ar 0))
+                  (lf-gidney-add-1q! c (w-slice a delta m) (w-slice b delta m) cq2 #f '() #f mid-cb #f)
+                  (lf-gidney-add-1q! c (w-slice a d0 delta) (w-slice b d0 delta) cq cq2 '() #t)
+                  (w-free-wire! c cq2)
+                  (when has-b1?
+                    (let* ((seg-len (- d0 k))
+                           (clen    (if cmp-bits (min cmp-bits seg-len) seg-len))
+                           (wlo     (- d0 clen))
+                           (mar     (max 3 (- chunk-cap 1))))
+                      (lf-cmp-lt-erase-capped-1q! c cq (w-slice b wlo d0) (w-slice a wlo d0)
+                                                  (if (= wlo k) ckw (vector-ref a (- wlo 1)))
+                                                  mar)))
+                  (lf-gidney-add-1q! c (w-slice a 0 k) (w-slice b 0 k) cin ckw '() #t)
+                  (w-free-wire! c ckw))))))))
 
 (define (lf-walk-add-capped-mid! c sign source target target0-is-one? rail-cap cmp-bits reserve fwd? vtop-keep mid-cb)
   "Carry-capped `pingpong-walk-add!` with midpoint pause `(mid-cb ct)` (for t = 1..5 non-f4 ticks)."
@@ -8093,7 +8138,8 @@
         (begin
           (lf-top-lazy-erase! c T-wv S-wv s1 s2 n st1)
           (w-cx-all! c s2 S-wv)
-          (lf-cmp-lt-erase-1q! c h2 (w-slice T-wv (- n k) n) (w-slice S-wv (- n 2 k) (- n 2)) #f)
+          (lf-cmp-lt-erase-1q! c h2 (w-slice T-wv (- n k) n) (w-slice S-wv (- n 2 k) (- n 2))
+                               (if (> (- n 2 k) 0) (vector-ref S-wv (- n 2 k 1)) #f))
           (lf-free-1q! c h2)
           (w-cx-all! c s2 S-wv))
         (begin
@@ -8110,7 +8156,8 @@
             (lf-lin-maj-erase! c lxn sb2a lh2 (vector-ref top 3))
             (lf-lin-xor-into!  c (lf-lin-xor (lf-lin-xor lxn sb2a) lh2) (vector-ref top 2)))
           ;; Erase h2 directly against T_3[n-k..n) < S'2[n-2-k..n-2) (S is currently S'2!)
-          (lf-cmp-lt-erase-1q! c h2 (w-slice T-wv (- n k) n) (w-slice S-wv (- n 2 k) (- n 2)) #f)
+          (lf-cmp-lt-erase-1q! c h2 (w-slice T-wv (- n k) n) (w-slice S-wv (- n 2 k) (- n 2))
+                               (if (> (- n 2 k) 0) (vector-ref S-wv (- n 2 k 1)) #f))
           (lf-free-1q! c h2)
           ;; 2. Erase xn1, xn (0 T)
           (w-cx-all! c s2 S-wv)
@@ -14906,7 +14953,8 @@
         (w-cx! c ov parity)
         (w-cx! c sign parity)
         (lf-cmp-lt-erase-1q! c ov (w-slice target (- n fk) n)
-                                  (w-slice source (- n fk) n) #f)
+                                  (w-slice source (- n fk) n)
+                                  (if (> (- n fk) 0) (vector-ref source (- n fk 1)) #f))
         (lf-free-1q! c ov)
         (w-cx-all! c sign target)
         (pp-finish-halving-pm! c target parity)))))
@@ -14971,7 +15019,8 @@
         (w-free-wire! c d-out)
         ;; Erase add_out via windowed phase compare
         (lf-cmp-lt-erase-1q! c add-out (w-slice target (- n fk) n)
-                                       (w-slice source (- n fk) n) #f)
+                                       (w-slice source (- n fk) n)
+                                       (if (> (- n fk) 0) (vector-ref source (- n fk 1)) #f))
         (lf-free-1q! c add-out)
         (w-cx-all! c sign target)))))
 
@@ -15221,14 +15270,12 @@
    or `*lf-extra-ticks*` so `lf-room` never collapses on padded verification runs.
    For Low-Toffoli mode (`*lf-target-q-cap* >= 1500`, raw k3 tape), caps at 1468 so
    `peak_active == peak_hi <= 1468` (strictly <= the 1,468-Q Low-Toffoli world record!)."
-  (if (integer? *lf-hard-q-cap*)
+  (if *engineer-row-cap* *engineer-row-cap* (if (integer? *lf-hard-q-cap*)
       *lf-hard-q-cap*
-      (if *engineer-row-cap*
-          *engineer-row-cap*
-          (let ((base (if (>= *lf-target-q-cap* 1500) 1468 *lf-target-q-cap*)))
-            (+ base
-               (* 2 (max 0 *lf-width-pad*))
-               (* 5 (max 0 *lf-extra-ticks*)))))))
+      (let ((base (if (>= *lf-target-q-cap* 1500) 1468 *lf-target-q-cap*)))
+        (+ base
+           (* 2 (max 0 *lf-width-pad*))
+           (* 5 (max 0 *lf-extra-ticks*)))))))
 
 (define (lf-room st)
   "Remaining active-qubit headroom below effective Q cap."
@@ -15259,11 +15306,17 @@
                                  (else            -5)))))
                     (+ base d)))
                  ((and *lf-use-fw-bands* (= (lf-n st) 256) (= base 58))
-                  (cond
-                    ((= t 0)         54)
-                    ((>= t (- R 3))  55)
-                    ((>= t 114)      57)
-                    (else            58)))
+                  (if rev?
+                      (cond
+                        ((= t 0)         54)
+                        ((>= t (- R 3))  55)
+                        ((>= t 114)      56)
+                        (else            57))
+                      (cond
+                        ((= t 0)         54)
+                        ((>= t (- R 3))  55)
+                        ((>= t 114)      57)
+                        (else            58))))
                  (else base))))
     (if (and rev? (not (= *lf-fold-rev-delta* 0)) (>= t 1) (<= t 113))
         (+ w *lf-fold-rev-delta*)
@@ -15276,9 +15329,9 @@
 
 (define (lf-tail-floor-at t mul?)
   (let ((floors (and (>= t 119) (<= t 124) (vector-ref *lf-tail-floors* (- t 119)))))
-    (if floors
-        (if mul? (cdr floors) (car floors))
-        (if mul? 18 14))))
+    (if mul?
+        (if (and (>= t 119) (<= t 124)) 16 (if floors (cdr floors) 18))
+        (if floors (car floors) 14))))
 
 (define (lf-chunk-cmp-at st t)
   "Upstream Nov 2026 HEO_PIN_PP_CHUNK_SHAPE = '64:0,38:-1,25:-3,0:-5' + GO_CHUNK = '0-199:-1,200-399:-2'
@@ -15465,6 +15518,10 @@
           (vector-set! r0 i #f)
           (set-lf-active! st (- (lf-active st) 1)))
         (loop (+ i 1))))
+    (for-each (lambda (w)
+                (set! *lf-loan-pool* (cons w *lf-loan-pool*))
+                (set! *lf-loan-orig* (cons w *lf-loan-orig*)))
+              (lf-vfree st))
     r0-tags))
 
 (define (lf-restore-terminal-both! c st r0-tags)
@@ -16529,6 +16586,12 @@
     (lf-free-1q! c a0)))
 
 (define (lf-dispatch-pay-fwd! c st t T-rg S-rg T-wv S-wv s0 s1 s2 k1 k2 k3 n p pm? . opt-sf2)
+  (let* ((sf2   (if (pair? opt-sf2) (car opt-sf2) #f))
+         (fk0   (lf-flag-cmp-at st t))
+         (secp? (and pm? (= n 256) (= (- (expt 2 256) p) (+ (expt 2 32) 977))))
+         (rm0   (lf-room st)))
+    (when (and secp? (not sf2) s1 (> t 0) (< rm0 (max (if k3 31 30) (+ 9 fk0))))
+      (set! *engineer-row-cap* (+ (lf-active st) (max (if k3 31 30) (+ 9 fk0))))))
  (wire-state! "payload" T-wv S-wv (vector s0 s1 s2 k1 k2 k3))
   (let ((sf2 (if (pair? opt-sf2) (car opt-sf2) #f))
         (fw  (lf-fold-win-at st t #f))
@@ -16678,6 +16741,10 @@
 (define *lf-w2-min-rm* 99)
 
 (define (lf-dispatch-pay-rev! c st t T-rg S-rg T-wv S-wv s0 s1 s2 k1 k2 k3 n p pm? . opt-sf2)
+  (let ((sf2 (if (pair? opt-sf2) (car opt-sf2) #f))
+        (rm0 (lf-room st)))
+    (when (and pm? (not sf2) s1 (> t 0) (< rm0 29))
+      (set! *engineer-row-cap* (+ (lf-active st) 29))))
  (wire-state! "payload" T-wv S-wv (vector s0 s1 s2 k1 k2 k3))
   (let ((sf2 (if (pair? opt-sf2) (car opt-sf2) #f))
         (fw  (lf-fold-win-at st t #t))

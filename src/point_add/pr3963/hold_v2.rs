@@ -921,8 +921,8 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
     {
         let mut r = scan();
         while let Some(op) = r.next() {
-            // wherever it is declared (a register may be declared after the first gate; holdx fix 85f9858
-            // Note: stopping at the first gate would leave later-declared classical input bits at a known 0)
+            // wherever it is declared (a register may be declared after the first gate; holdx fix 85f9858, Gemini 4
+            // Carbon review 5 C1-1: stopping at the first gate left later-declared classical input bits at a known 0)
             if op.kind == OperationType::AppendToRegister && op.c_target.0 != u64::MAX && bits[op.c_target.0 as usize] == 0 {
                 bits[op.c_target.0 as usize] = fresh();
             }
@@ -2520,7 +2520,7 @@ fn rewrite<C: Iterator<Item = Op>, O: FnMut(Op)>(pl: Plan, input: C, out: &mut O
             em.emit(mk_op(OperationType::CX, op.q_target.0 as usize, h, usize::MAX));
         } else if fi < free.len() && free[fi].0 == i && loan_active[free[fi].1 as usize] {
             // Pfandschwund: the witness wire is out on loan (dup / xor2 loans span witness reads, which analysis does
-            // not count as uses; review fix C2), so it holds the loan's contents. Keep the original
+            // not count as uses; Gemini 4 Carbon review 5 C2), so it holds the loan's contents. Keep the original
             // Toffoli: its wires are touched here, so none of them is on loan.
             assert_eq!(op.kind, OperationType::CCX);
             em.emit(op);
@@ -2704,7 +2704,7 @@ mod tests {
         eprintln!("hold_v2_exact_randomized_6q: 100/100 exact, total_saved_T={total_saved}");
         assert!(total_saved > 0);
 
-        // A2 + Vorchöchli + polarity-flip + PushCondition/nested-frame fuzzer (100 trials)
+        // Carbon A2 + Vorchöchli + polarity-flip + PushCondition/nested-frame fuzzer (100 trials)
         let mut cond_saved = 0i64;
         for trial in 0..100 {
             let mut ops = Vec::new();

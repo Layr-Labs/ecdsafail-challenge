@@ -110,7 +110,7 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool) -> (Chunks, String) {
     if n < 2 {
         return (chunks, "RUN_CANCEL skipped".to_string());
     }
-    // op indices are u32 with u32::MAX as a sentinel (u32::MAX sentinel)
+    // op indices are u32 with u32::MAX as a sentinel (Carbon review 5 C3-5)
     assert!(n < u32::MAX as usize - 1, "run_cancel: stream too long");
 
     // Prescan for nq, nb, and ALL AppendToRegister input qubits & bits
@@ -173,7 +173,7 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool) -> (Chunks, String) {
     let mut depth = 0usize;
 
     let (mut n_zero, mut n_pair_ccx, mut n_pair_mix, mut n_pair_cliff) = (0u64, 0u64, 0u64, 0u64);
-    // turbo_v11 (guarded-run): guarded toggle runs. A toggle carrying an explicit condition acts on
+    // turbo_v11 (claude-v52-turbo11): guarded toggle runs. A toggle carrying an explicit condition acts on
     // exactly the shots where its condition holds, so its effective toggle value is `and_hash(k, prod)` -- the
     // same value the pass already writes into `val[t]`. Two guarded toggles with equal effective value, with no
     // intervening read of t, therefore cancel exactly, and one whose effective value is 0 is dead. The run key

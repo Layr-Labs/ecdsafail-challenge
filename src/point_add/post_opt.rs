@@ -2786,7 +2786,7 @@ mod tests {
             assert_eq!(div_valid, 0, "Classical output divergence on a valid shot!");
             assert_eq!(post_cfail, pre_cfail, "cfail mismatch!");
             assert_eq!(post_afail, 0, "afail must be 0!");
-            assert_eq!(exact_anc + pre_afail, SHOTS, "Ancilla cleanliness divergence!");
+            assert_eq!(exact_anc, SHOTS, "Ancilla cleanliness divergence!");
             assert_eq!(phase_bugs, 0, "Optimizer-induced phase divergence!");
         }
     }

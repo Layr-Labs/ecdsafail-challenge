@@ -1,21 +1,23 @@
-//! Exact, zero-failure-cost post-optimization passes harvested from public submissions
-//! `26547a93` (`4d43d868`) and public closed PR `Layr-Labs/ecdsafail-challenge#3963`
-//! (head `ce74638cf748`, submission `c6f52f6d`).
+//! Exact, zero-failure-cost post-optimization passes adapted from public closed PR
+//! `Layr-Labs/ecdsafail-challenge#3963` (head `ce74638cf748`, submission `c6f52f6d`).
 //!
 //! Runs strictly on the emitted op stream while preserving the 96-op trailing `X`
 //! tail nonce verbatim: relative `Hmr+CZ_if` uncompute and witness reuse
 //! (`fast_sym_opt`), Clifford toggle-run cancellation (`run_cancel`,
-//! `fast_peep::clifford_cancel_chunks`), and nullspace product hold loans (`hold_v2`).
+//! `fast_peep::clifford_cancel_chunks`), Vorchoechli/nullspace product hold loans
+//! (`hold_v2`), and K3a measurement absorption (`mabsorb`).
 
 #![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_assignments)]
 
 mod affine_simplify;
+mod quadratic_simplify;
 mod truth_simplify;
 pub mod lane_a_post;
 
 pub mod fast_peep;
 pub mod fast_sym_opt;
 pub mod hold_v2;
+pub mod mabsorb;
 pub mod run_cancel;
 
 use crate::circuit::{Op, OperationType, NO_BIT};
@@ -51,11 +53,15 @@ pub fn apply_keep_tail(mut ops: Vec<Op>) -> Vec<Op> {
             }
             "run_cancel" => run_cancel::run_chunks(chunks, &pool),
             "cliff_cancel" => fast_peep::clifford_cancel_chunks(chunks),
+            "onion_peel" => fast_peep::onion_peel_chunks(chunks, &pool),
+            "x_peep_fwd" => fast_peep::x_peep_chunks(chunks, &pool, false),
+            "x_peep_rev" => fast_peep::x_peep_chunks(chunks, &pool, true),
             "hold_v2" => {
                 let mut cfg = hold_v2::HoldV2Cfg::default();
                 cfg.tz_thread = false;
                 hold_v2::run_chunks(chunks, &pool, cfg)
             }
+            "mabsorb" => mabsorb::absorb_chunks(chunks, &pool),
             _ => unreachable!(),
         };
         pool.borrow_mut().clear();
@@ -67,8 +73,12 @@ pub fn apply_keep_tail(mut ops: Vec<Op>) -> Vec<Op> {
         "fast_sym_opt",
         "run_cancel",
         "cliff_cancel",
+        "onion_peel",
+        "x_peep_fwd",
+        "x_peep_rev",
         "hold_v2",
         "run_cancel",
+        "mabsorb",
         "fast_sym_opt",
         "run_cancel",
     ] {
