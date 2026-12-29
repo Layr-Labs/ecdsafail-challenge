@@ -76,7 +76,7 @@ impl Vm {
                     } else if ph.contains("/lf-fwd-pay-pre/tick-") {
                         Some(1)
                     } else if ph.contains("/lf-rev-pay-pre/tick-") {
-                        Some(29)
+                        Some(23)
                     } else {
                         None
                     };

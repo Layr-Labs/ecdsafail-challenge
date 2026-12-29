@@ -778,15 +778,29 @@
          (cv-x-by!  c (vector-ref acc 0) opv is-bits? 0)
          (w-free-wvec! c c-pair))))))
 
-(define (cv-cmp-lt-phase-cbits! c u-wv opv is-bits?)
+(define (cv-bit0-carry! c u0 c0 opv is-bits? seed)
+  "Bit-0 carry MAJ(~u0, opv[0], seed) into c0 (self-inverse, 0 Toffoli, 0 extra Q)."
+  (if (not seed)
+      (cv-cx-by! c u0 c0 opv is-bits? 0)
+      (if is-bits?
+          (let ((a0 (vector-ref opv 0)))
+            (w-cx-if! c u0 c0 a0)
+            (w-cx-if! c u0 c0 seed)
+            (gate-push-cond! c a0)
+            (gate-push-cond! c seed)
+            (w-x! c c0)
+            (gate-pop-cond! c)
+            (gate-pop-cond! c))
+          (let ((s (+ (vector-ref opv 0) seed)))
+            (cond ((= s 2) (w-x! c c0))
+                  ((= s 1) (w-cx! c u0 c0)))))))
+
+(define (cv-cmp-lt-phase-cbits! c u-wv opv is-bits? . opt-seed)
   "Apply phase (-1)^[u < opv] without modifying `u-wv` or `opv`, where
    `u-wv` is a k-qubit wire vector (k >= 2) and `(opv, is-bits?)` is a k-bit
-   classical operand.
-   - ZERO temp operand qubits (only k - 1 carry wires).
-   - Bit 0 carry is Clifford CX_if (0 Toffoli, 0 HMR).
-   - Bits 1..k-2: (k - 2) Toffolis forward, 0 Toffolis backward via HMR + CZ_if
-     in streaming mode (coherent CCX unwind in non-streaming sim.lsp mode)."
-  (let ((k (vector-length u-wv)))
+   classical operand. Optional 1-bit classical carry-in seed cuts tie error 2x at 0 T."
+  (let ((k (vector-length u-wv))
+        (seed (if (pair? opt-seed) (car opt-seed) #f)))
     (when (< k 2)
       (error "cv-cmp-lt-phase-cbits!: requires k >= 2" k))
     (let* ((last     (- k 1))
@@ -794,8 +808,8 @@
            (carries  (cdr c-pair))
            (use-hmr? (pp-streaming? c)))
       (w-x-all! c u-wv)
-      ;; Bit 0 forward: carries[0] = opv[0] & ~u[0] (0 Toffoli)
-      (cv-cx-by! c (vector-ref u-wv 0) (vector-ref carries 0) opv is-bits? 0)
+      ;; Bit 0 forward: carries[0] = MAJ(~u[0], opv[0], seed) (0 Toffoli)
+      (cv-bit0-carry! c (vector-ref u-wv 0) (vector-ref carries 0) opv is-bits? seed)
       ;; Bits 1 .. last-1 forward: (k - 2) Toffolis
       (let loop-f ((i 1))
         (when (< i last)
@@ -834,18 +848,19 @@
                   (cv-x-by! c p opv is-bits? i)))
             (w-cx! c p ui))
           (loop-b (- i 1))))
-      ;; Bit 0 backward: pure Clifford CX_if uncompute (0 T, 0 HMR)
-      (cv-cx-by! c (vector-ref u-wv 0) (vector-ref carries 0) opv is-bits? 0)
+      ;; Bit 0 backward: pure Clifford uncompute (0 T, 0 HMR)
+      (cv-bit0-carry! c (vector-ref u-wv 0) (vector-ref carries 0) opv is-bits? seed)
       (w-x-all! c u-wv)
       (w-free-wvec! c c-pair))))
 
-(define (cv-erase-with-compare-cbits! c ov reg-top-wv op-top-v is-bits?)
+(define (cv-erase-with-compare-cbits! c ov reg-top-wv op-top-v is-bits? . opt-seed)
   "Erase overflow wire `ov` (holding [reg_top < op_top]) back to |0> via HMR +
    conditionally-fired phase-only compare against classical operand slice."
-  (let ((m (pp-alloc-bit! c)))
+  (let ((m (pp-alloc-bit! c))
+        (seed (if (pair? opt-seed) (car opt-seed) #f)))
     (w-hmr! c ov m)
     (gate-push-cond! c m)
-    (cv-cmp-lt-phase-cbits! c reg-top-wv op-top-v is-bits?)
+    (cv-cmp-lt-phase-cbits! c reg-top-wv op-top-v is-bits? seed)
     (gate-pop-cond! c)
     (pp-free-bit! c m)))
 
@@ -1102,7 +1117,8 @@
         (cv-erase-with-compare-cbits! c ov
                                       (w-slice reg-wv (- n k) n)
                                       (cv-vec-slice opv (- n k) n)
-                                      is-bits?)
+                                      is-bits?
+                                      (if (> n k) (vector-ref opv (- n k 1)) #f))
         (w-free-wire! c ov)
         (when negate?
           (w-x-all! c reg-wv)))))
@@ -1135,7 +1151,8 @@
     (cv-erase-with-compare-cbits! c ov
                                   (w-slice reg-wv (- n k) n)
                                   (cv-vec-slice t1-v (- n k) n)
-                                  is-bits?)
+                                  is-bits?
+                                  (if (> n k) (vector-ref t1-v (- n k 1)) #f))
     (w-free-wire! c ov)
     (when t1-alloc
       (cv-free-bits! c t1-alloc))))
@@ -1258,7 +1275,8 @@
         (cv-erase-with-compare-cbits! c ov
                                       (w-slice ty-wv (- n k) n)
                                       (cv-vec-slice opv (- n k) n)
-                                      is-bits?)
+                                      is-bits?
+                                      (if (> n k) (vector-ref opv (- n k 1)) #f))
         (w-free-wire! c ov)
         ;; Closing complement XOR_{NOT m}: m=0 complements -> y-oy; m=1 keeps -> oy-y
         (w-x-all!  c ty-wv)
@@ -1300,7 +1318,8 @@
         (cv-erase-with-compare-cbits! c ov
                                       (w-slice ty-wv (- n k) n)
                                       (cv-vec-slice opv (- n k) n)
-                                      is-bits?)
+                                      is-bits?
+                                      (if (> n k) (vector-ref opv (- n k 1)) #f))
         (w-free-wire! c ov)
         ;; Closing complement: m=0 -> ty - oy; m=1 -> ~(z + f - 1) = p - z = -ty - oy
         (w-x-all! c ty-wv))))
@@ -1385,7 +1404,8 @@
             (w-x-all! c top-x)
             (cv-erase-with-compare-cbits! c ov top-x
                                           (cv-vec-slice opv (- n k) n)
-                                          is-bits?)
+                                          is-bits?
+                                          (if (> n k) (vector-ref opv (- n k 1)) #f))
             (w-x-all! c top-x))
           (w-free-wire! c ov)))))
 
@@ -1440,7 +1460,8 @@
     (cv-erase-with-compare-cbits! c ov
                                   (w-slice low (- n k) n)
                                   (cv-vec-slice cb-opv (- n k) n)
-                                  is-bits?)
+                                  is-bits?
+                                  (if (> n k) (vector-ref cb-opv (- n k 1)) #f))
     (w-free-wire! c ov)))
 
 (define (cv-unseed-odd-exact! c r-wv p n)
@@ -1627,7 +1648,8 @@
           (cv-erase-with-compare-cbits! c ov
                                         (w-slice tx-wv (- n k) n)
                                         (cv-vec-slice c3-v (- n k) n)
-                                        is-bits?)
+                                        is-bits?
+                                        (if (> n k) (vector-ref c3-v (- n k 1)) #f))
           (w-free-wire! c ov)
           (when alloc-v
             (cv-free-bits! c alloc-v))))))
@@ -1689,7 +1711,8 @@
       (cv-erase-with-compare-cbits! c ov
                                     (w-slice next-view-wv (- pos k) pos)
                                     (cv-vec-slice c3-v (- n k) n)
-                                    is-bits?)
+                                    is-bits?
+                                    (if (> n k) (vector-ref c3-v (- n k 1)) #f))
       (w-free-wire! c ov)
       (when alloc-v
         (cv-free-bits! c alloc-v)))))

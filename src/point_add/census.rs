@@ -32,7 +32,7 @@ const S1_BLOCKS: usize = 32;
 /// Maximum Stage-1 `err_cls_ok` to retain a `(gate, opt)` candidate for Stage 2.
 const MAX_S1_ERR: u32 = 32;
 /// Stage-2 single-pass census blocks (8,192 * 4,096 = 33,554,432 shots).
-const BLOCKS: usize = 4096;
+const BLOCKS: usize = 8192;
 /// Fresh verification blocks on the mutated stream (64 * 4,096 = 262,144 shots).
 const VBLOCKS: usize = 64;
 /// Maximum `err_cls_ok` eligible for correlated shot-cluster set-cover.
@@ -40,7 +40,7 @@ const MAX_K: u32 = 64;
 /// Exact failing shot IDs retained per candidate (must be > MAX_K for exact sets).
 const MAX_RECORDED_SHOTS: usize = (MAX_K as usize) + 1;
 /// Minimum marginal `T / lambda` threshold for greedy cluster set-cover.
-const MIN_TPL: f64 = 1_000.0;
+const MIN_TPL: f64 = 620.0;
 /// Regularization penalty per `err_cls_ok` firing to prevent small-sample overlap overfit.
 const ALPHA: f64 = 0.05;
 /// Fail-ratio discount strength (`0.0` disables fail-ratio discounting; strictly beats `1.0` on 300s at 33.55M).

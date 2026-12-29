@@ -1216,10 +1216,11 @@
   (ksq-cmp-lt-const! c u-qv k flag-q)
   (qx! c flag-q))
 
-(define (ksq-erase-lt-windowed! c ov-q u-qv v-qv)
+(define (ksq-erase-lt-windowed! c ov-q u-qv v-qv . opt-seed)
   "Nov 2026 erase_with_compare: X-measure ov-q (which equals u < v), then
    under push_cond(m) apply phase (-1)^(u < v) with only (k-1) CCX."
   (let* ((k (vector-length u-qv))
+         (seed-q (if (pair? opt-seed) (car opt-seed) #f))
          (m (ksq-alloc-bit!)))
     (qhmr! c ov-q m)
     (gate-push-cond! c m)
@@ -1245,7 +1246,7 @@
                         (alloc! c creg need)
                         (qvec-append (qvec-slice pref 0 nb)
                                      (make-qvec creg 0 need)))))
-              (prev  (lambda (i) (if (= i 0) #f (vector-ref cars (- i 1))))))
+              (prev  (lambda (i) (if (= i 0) seed-q (vector-ref cars (- i 1))))))
          (qvec-x-all! c u-qv)
          (let loop-f ((i 0))
            (when (< i owned)
@@ -2834,7 +2835,8 @@
                   (let ((kw (min win (- prev-hi prev-lo))))
                     (ksq-erase-lt-windowed! c prev-cin
                                             (qvec-slice acc (- prev-hi kw) kw)
-                                            (qvec-slice addend (- prev-hi kw) kw))
+                                            (qvec-slice addend (- prev-hi kw) kw)
+                                            (if (> (- prev-hi kw) 0) (vector-ref addend (- prev-hi kw 1)) #f))
                     (free! c prev-b-reg)))
                 (loop (+ idx 1) hi out-q b-reg lo hi))))))))
 
@@ -2851,7 +2853,8 @@
     (ksq-caddsub-const! c #f (qvec-slice out-qv 0 fs) c-val ov-q)
     (ksq-erase-lt-windowed! c ov-q
                             (qvec-slice out-qv (- n cmp-k) cmp-k)
-                            (qvec-slice val-qv (- n cmp-k) cmp-k))
+                            (qvec-slice val-qv (- n cmp-k) cmp-k)
+                            (if (> n cmp-k) (vector-ref val-qv (- n cmp-k 1)) #f))
     (free! c ov-reg)
     (when negate? (qvec-x-all! c out-qv))))
 
@@ -3795,7 +3798,8 @@
     (let ((top-out (qvec-slice out-qv (- n cmp-k) cmp-k))
           (top-rot (qvec-slice rotated (- n cmp-k) cmp-k)))
       (when negate? (qvec-x-all! c top-out))
-      (ksq-erase-lt-windowed! c ov-q top-out top-rot)
+      (ksq-erase-lt-windowed! c ov-q top-out top-rot
+                              (if (> n cmp-k) (vector-ref rotated (- n cmp-k 1)) #f))
       (when negate? (qvec-x-all! c top-out)))
     (free! c ov-reg)))
 
@@ -4217,7 +4221,8 @@
         (ksq-caddsub-const! c #f f-win c-val ov-q))
     (ksq-erase-lt-windowed! c ov-q
                             (qvec-slice hi-sl (- w-hi cmp-k) cmp-k)
-                            (qvec-slice vpad  (- w-hi cmp-k) cmp-k))
+                            (qvec-slice vpad  (- w-hi cmp-k) cmp-k)
+                            (if (> w-hi cmp-k) (vector-ref vpad (- w-hi cmp-k 1)) #f))
     (when negate?
       (if split-c?
           (begin (qvec-x-all! c hi-win) (qvec-x-all! c lo-win))
@@ -4885,7 +4890,8 @@
       ;; 4. Erase ov-q via top cmp-k compare against chunk 1 low slice
       (ksq-erase-lt-windowed! c ov-q
                               (qvec-slice view-qv (- 256 cmp-k) cmp-k)
-                              (qvec-slice prod-qv (- w1 cmp-k) cmp-k))
+                              (qvec-slice prod-qv (- w1 cmp-k) cmp-k)
+                              (if (> w1 cmp-k) (vector-ref prod-qv (- w1 cmp-k 1)) #f))
       (when flip1? (qvec-x-all! c prod-qv))
       (free! c w-reg)
       (free! c ov-reg))))
@@ -5047,7 +5053,8 @@
             (when lflip? (qvec-x-all! c lval))
             (ksq-erase-lt-windowed! c ov-q
                                     (qvec-slice view-qv (- 256 cmp-k) cmp-k)
-                                    (qvec-slice lval (- lcw cmp-k) cmp-k))
+                                    (qvec-slice lval (- lcw cmp-k) cmp-k)
+                                    (if (> lcw cmp-k) (vector-ref lval (- lcw cmp-k 1)) #f))
             (when lflip? (qvec-x-all! c lval)))
           (free! c ov-reg)))))
 
@@ -5109,7 +5116,8 @@
           ;; 5. Erase ov-q via top cmp-k bit compare
           (ksq-erase-lt-windowed! c ov-q
                                   (qvec-slice hi-out (- w-hi cmp-k) cmp-k)
-                                  (qvec-slice lo-sl  (- w-hi cmp-k) cmp-k))
+                                  (qvec-slice lo-sl  (- w-hi cmp-k) cmp-k)
+                                  (if (> w-hi cmp-k) (vector-ref lo-sl (- w-hi cmp-k 1)) #f))
           (when negate? (qvec-x-all! c hi-out))
           (when c0-reg (free! c c0-reg))
           (free! c w-reg)
@@ -5717,7 +5725,8 @@
                  (u-top (qvec-slice y0 (- 64 cmp-k) cmp-k))
                  (v-top (qvec-slice y2 (- 64 cmp-k) cmp-k)))
             (qvec-x-all! c u-top)
-            (ksq-erase-lt-windowed! c c64-q u-top v-top)
+            (ksq-erase-lt-windowed! c c64-q u-top v-top
+                                    (if (> 64 cmp-k) (vector-ref y2 (- 64 cmp-k 1)) #f))
             (qvec-x-all! c u-top))
           (free! c c64-reg))
         ;; Full-yt Branch C (for Q_cap > 1370: 0 extra sum overhead, 100% 0-T rev!):
@@ -5973,7 +5982,8 @@
     (ksq-ripple-add! c v1 acc1 b-q #f #f #f #f)
     (ksq-erase-lt-windowed! c b-q
                             (qvec-slice acc0 (- c0 cmp-k) cmp-k)
-                            (qvec-slice v0   (- c0 cmp-k) cmp-k))
+                            (qvec-slice v0   (- c0 cmp-k) cmp-k)
+                            (if (> c0 cmp-k) (vector-ref v0 (- c0 cmp-k 1)) #f))
     (when negate? (qvec-x-all! c acc))
     (set! *ksq-borrowed-zeros* saved-bz)
     (when b-reg (free! c b-reg))))
@@ -6228,7 +6238,8 @@
                       (qvec-x-all! c act)
                       (ksq-erase-lt-windowed! c b-q
                                               (qvec-slice lo-acc (- 65 cmp-k) cmp-k)
-                                              (qvec-slice act    (- 64 cmp-k) cmp-k))
+                                              (qvec-slice act    (- 64 cmp-k) cmp-k)
+                                              (if (> 64 cmp-k) (vector-ref act (- 64 cmp-k 1)) #f))
                       (qvec-x-all! c act)
                       (set! *ksq-borrowed-zeros* saved-bz)))))))
           ;; 0-T detach-erase clo[32..64) keeping c64, then clo[0..32) keeping g0!
@@ -6261,7 +6272,7 @@
               (lambda (t-qv)
                 (do-2leaf! t-qv 33 102 96 1 #f #f 160 -1 c64-q #f))) ; -c64*2^160!
             ;; 3. In-place C_t = C_hi + y0 + y2 - c64*2^64, capturing ka & kb -> gC = ka^kb^g0!
-            (let* ((hold-y0lo? (>= *ksq-q-cap* 1220))
+            (let* ((hold-y0lo? (>= *ksq-q-cap* 1215))
                    (cttop-reg (gensym 'ksq-pctt))
                    (cttop-q   (begin (alloc! c cttop-reg 1) (cons cttop-reg 0)))
                    (ka-reg    (gensym 'ksq-pka))
@@ -6325,10 +6336,10 @@
                  (ult (qvec-slice y0-lo (- 32 cmp-k) cmp-k))
                  (vlt (qvec-slice y2-lo (- 32 cmp-k) cmp-k)))
             (qvec-x-all! c u0t)
-            (ksq-erase-lt-windowed! c c64-q u0t v0t)
+            (ksq-erase-lt-windowed! c c64-q u0t v0t (if (> 64 cmp-k) (vector-ref y2 (- 64 cmp-k 1)) #f))
             (qvec-x-all! c u0t)
             (qvec-x-all! c ult)
-            (ksq-erase-lt-windowed! c g0-q ult vlt)
+            (ksq-erase-lt-windowed! c g0-q ult vlt (if (> 32 cmp-k) (vector-ref y2-lo (- 32 cmp-k 1)) #f))
             (qvec-x-all! c ult))
           (free! c g0-reg)
           (free! c c64-reg))
