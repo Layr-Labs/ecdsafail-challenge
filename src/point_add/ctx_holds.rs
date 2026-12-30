@@ -3284,7 +3284,7 @@ fn pass_cdcl_ctx_and_uncomp(mut ops: Vec<Op>, cap: usize) -> (Vec<Op>, usize, f6
         None
     };
 
-    let mut mru = [0u16; 128];
+    let mut mru = [0u32; 128];
     let mut mru_len = 0usize;
     let mut last_non_xor_q = vec![0usize; nq];
     let (mut stk, mut cur) = (Vec::new(), U1024::ones());
@@ -3452,7 +3452,7 @@ fn pass_cdcl_ctx_and_uncomp(mut ops: Vec<Op>, cap: usize) -> (Vec<Op>, usize, f6
                     let ensure_basis = |rlist_built: &mut bool,
                                         rlist: &mut Vec<usize>,
                                         abasis: &mut Option<WideAffineBasis>,
-                                        mru: &[u16; 128],
+                                        mru: &[u32; 128],
                                         mru_len: usize| {
                         if !*rlist_built {
                             *rlist_built = true;
@@ -3840,7 +3840,7 @@ fn pass_cdcl_ctx_and_uncomp(mut ops: Vec<Op>, cap: usize) -> (Vec<Op>, usize, f6
 
         for qid in [o.q_target, o.q_control1, o.q_control2] {
             if qid != NO_QUBIT && matches!(o.kind, K::X | K::CX | K::CCX | K::Swap) {
-                let qt = qid.0 as u16;
+                let qt = qid.0 as u32;
                 if let Some(pos) = mru[..mru_len].iter().position(|&x| x == qt) {
                     if pos > 0 {
                         mru.copy_within(0..pos, 1);

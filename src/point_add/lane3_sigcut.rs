@@ -2552,8 +2552,8 @@ enum SrcKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ParkSource {
     pos: u32,
-    q: u16,
-    q2: u16,
+    q: u32,
+    q2: u32,
     inv: bool,
     kind: SrcKind,
 }
@@ -2579,7 +2579,7 @@ enum LocalCut {
     },
     SingleWire {
         pos: u32,
-        hw: u16,
+        hw: u32,
         pol_mask: u8,
         inv: bool,
         d_eff: u8,
@@ -2689,13 +2689,13 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
         HashMap::with_capacity(4096);
     let mut xag_copy_map: HashMap<u64, Vec<(Rc<Vec<u32>>, ParkSource)>> =
         HashMap::with_capacity(8192);
-    let mut xag_live_map: HashMap<u64, Vec<(u16, bool)>> = HashMap::with_capacity(nq * 2);
+    let mut xag_live_map: HashMap<u64, Vec<(u32, bool)>> = HashMap::with_capacity(nq * 2);
     let mut xag_wire_key: Vec<u64> = vec![0; nq];
     let mut next_xag_reset = 200_000usize;
     let upd_xag_live = |w: usize,
                         val: &XagVal,
                         wkey: &mut [u64],
-                        lmap: &mut HashMap<u64, Vec<(u16, bool)>>| {
+                        lmap: &mut HashMap<u64, Vec<(u32, bool)>>| {
         let old = wkey[w];
         if old != 0 {
             wkey[w] = 0;
@@ -2709,7 +2709,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
             }
         }
         if !val.atoms.is_empty() {
-            lmap.entry(val.h).or_default().push((w as u16, val.c));
+            lmap.entry(val.h).or_default().push((w as u32, val.c));
             wkey[w] = val.h;
         }
     };
@@ -2919,7 +2919,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                             xag.q[tq].atoms.clone(),
                             ParkSource {
                                 pos: iu,
-                                q: tq as u16,
+                                q: tq as u32,
                                 q2: 0,
                                 inv: xag.q[tq].c,
                                 kind: SrcKind::Hmr,
@@ -2938,7 +2938,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                             xag.q[tq].atoms.clone(),
                             ParkSource {
                                 pos: iu,
-                                q: tq as u16,
+                                q: tq as u32,
                                 q2: 0,
                                 inv: xag.q[tq].c,
                                 kind: SrcKind::CopyBeforeOverwrite,
@@ -3136,12 +3136,12 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
     let (mut q, mut bits) = build_mixed_batch(b"c7-v6-batchA-506", 0xCAFE_BABE_9876_5432);
     let (mut base, mut cstack, mut rng_ctr) = (Sig::ALL_ONES, Vec::with_capacity(32), 1u64);
     let mut cur_qseg = q_head.clone();
-    let mut live_map: HashMap<Sig, Vec<(u16, bool)>> = HashMap::with_capacity(nq * 2);
+    let mut live_map: HashMap<Sig, Vec<(u32, bool)>> = HashMap::with_capacity(nq * 2);
     let mut wire_key: Vec<Option<Sig>> = vec![None; nq];
     let upd_live = |w: usize,
                     val: Sig,
                     wire_key: &mut [Option<Sig>],
-                    live_map: &mut HashMap<Sig, Vec<(u16, bool)>>| {
+                    live_map: &mut HashMap<Sig, Vec<(u32, bool)>>| {
         if let Some(old_k) = wire_key[w].take() {
             if let Some(v) = live_map.get_mut(&old_k) {
                 if let Some(p) = v.iter().position(|x| x.0 as usize == w) {
@@ -3154,7 +3154,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
         }
         let (k, inv, min_p) = val.canon_all();
         if min_p >= 6 {
-            live_map.entry(k).or_default().push((w as u16, inv));
+            live_map.entry(k).or_default().push((w as u32, inv));
             wire_key[w] = Some(k);
         }
     };
@@ -3209,7 +3209,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                     if prod_on_cond == q[c1].and(eff_cond) {
                         local_cands.push(LocalCut::SingleWire {
                             pos: iu,
-                            hw: c1 as u16,
+                            hw: c1 as u32,
                             pol_mask: 0,
                             inv: false,
                             d_eff,
@@ -3218,7 +3218,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                     } else if prod_on_cond == q[c2].and(eff_cond) {
                         local_cands.push(LocalCut::SingleWire {
                             pos: iu,
-                            hw: c2 as u16,
+                            hw: c2 as u32,
                             pol_mask: 0,
                             inv: false,
                             d_eff,
@@ -3227,7 +3227,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                     } else if prod_on_cond == q[c1].not_masked(eff_cond) {
                         local_cands.push(LocalCut::SingleWire {
                             pos: iu,
-                            hw: c1 as u16,
+                            hw: c1 as u32,
                             pol_mask: 0,
                             inv: true,
                             d_eff,
@@ -3236,7 +3236,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                     } else if prod_on_cond == q[c2].not_masked(eff_cond) {
                         local_cands.push(LocalCut::SingleWire {
                             pos: iu,
-                            hw: c2 as u16,
+                            hw: c2 as u32,
                             pol_mask: 0,
                             inv: true,
                             d_eff,
@@ -3384,8 +3384,8 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                     }
                     ent.push(ParkSource {
                         pos: iu,
-                        q: c1 as u16,
-                        q2: c2 as u16,
+                        q: c1 as u32,
+                        q2: c2 as u32,
                         inv: pinv,
                         kind: SrcKind::ProdCcx,
                     });
@@ -3405,7 +3405,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                         }
                         ent.push(ParkSource {
                             pos: iu,
-                            q: tq as u16,
+                            q: tq as u32,
                             q2: 0,
                             inv,
                             kind: SrcKind::Hmr,
@@ -3423,7 +3423,7 @@ pub(super) fn apply(mut body_ops: Vec<Op>, cap: usize) -> Vec<Op> {
                             }
                             ent.push(ParkSource {
                                 pos: iu,
-                                q: tq as u16,
+                                q: tq as u32,
                                 q2: 0,
                                 inv,
                                 kind: SrcKind::CopyBeforeOverwrite,

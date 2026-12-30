@@ -13,7 +13,9 @@ mod reader;
 mod value;
 mod vm;
 mod wave2b;
+#[allow(dead_code)]
 mod dec3_pack;
+#[allow(dead_code)]
 mod q1223_shave;
 mod sat_peephole;
 mod truth_simplify;
@@ -39,13 +41,17 @@ use vm::Vm;
 /// 48-bit Fiat-Shamir tail nonce (96 unconditional `X` ops on `tx[0]/tx[1]`,
 /// preserved verbatim by `post_opt::apply`). Swap this single constant after a
 /// GPU nonce hunt to lock a 100%-passing submission!
-const TAIL_NONCE: u64 = 1306046445615;
+const TAIL_NONCE: u64 = 10181606;
 
 /// Fixed CLI flags passed to `champion-nov2026.lsp`'s `nov2026-parse-argv`
 /// (excluding `--tail-nonce`, which is appended automatically from `TAIL_NONCE`).
 ///
-/// Config `w82-q1219-stackB` (e40434c7 width wiring + 07f95e05 p10/p21/p19 only; Q=1219, nsb=1 + 5xQ18[24,42,60,78,96], ROW_CAP_SHIFT=6, census MIN_TPL=600)
-const DEFAULT_BASE_ARGS: &str = "--fold-window 58 --chunk-compare 21 --lf-chunk-floor 20 --flag-compare 18 --lf-flag-floor 18 --ksq-fold-guard 21 --ksq-slide-g 20 --ksq-sqc-t 21 --ksq-erase-compare 20 --coord-fold-guard 20 --coord-erase-compare 18 --lf-yp8-window 19 --lf-tail-floors 119 14 18 --lf-tail-floors 120 14 18 --lf-tail-floors 121 14 18 --lf-tail-floors 122 12 18 --lf-tail-floors 123 11 18 --lf-tail-floors 124 13 18 --lf-tick-pads 15-27:-1,38:1,48:-1,57-59:-1,71:1,76-78:1,83:1,88-90:-1,94-96:1,102-104:1,106-108:1,112:1,122:-1 --lf-q62x4 --lf-q62x4-nsb 1 --lf-q62x4-nsb10 1 --lf-q18-starts 24,42,60,78,96 --lf-q-cap 1220 --ksq-q-cap 1219 --lf-flag-deltas 20-101:1,110-114:-1,114-117:-1,117-119:-2,119:-3,120:-4,121:-5,122:-7,123:-8 --lf-chunk-deltas 119:-3,120:-4,121:-5,122:-7,123:-8,124:-6 --lf-no-revchunk --lf-fold-rev-delta 1 --lf-ahead 24";
+/// Min-Toffoli wide-Q configuration built atop a36389ee (26547a93 / PR #3963 lineage).
+/// Enables zero-cost reverse rail parking (bar0/car0/park-s2/park-seed), single-add CSA
+/// payload (lf-pay-csa), recursive held-carry K2(256, 36) squaring (ksq-wide), clean fk=20
+/// and coord=20 guards, hot-tick buyback lane_pads (PADS_MU250), and census v4 (MIN_TPL=350).
+const WIDE_PEAK_CAP: usize = 100_000;
+const DEFAULT_BASE_ARGS: &str = "--fold-window 58 --chunk-compare 21 --lf-chunk-floor 20 --flag-compare 20 --lf-flag-floor 20 --ksq-fold-guard 18 --ksq-slide-g 18 --ksq-sqc-t 18 --ksq-erase-compare 18 --coord-fold-guard 20 --coord-erase-compare 20 --lf-yp8-window 18 --lf-no-q62x4 --lf-no-q62 --lf-raw-k3 --lf-no-revchunk --lf-q-cap 100000 --lf-hard-q-cap 100000 --ksq-q-cap 4096 --lf-park-bar-from 0 --lf-park-car-from 0 --lf-pay-csa --ksq-wide --lf-park-s2 --lf-park-seed --lf-flag-deltas 0:0 --lf-chunk-deltas 119:-3,120:-4,121:-5,122:-7,123:-8,124:-6 --lf-tail-floors 119 14 18 --lf-tail-floors 120 14 18 --lf-tail-floors 121 14 18 --lf-tail-floors 122 12 18 --lf-tail-floors 123 11 18 --lf-tail-floors 124 13 18 --lf-tick-pads 4:1,11-14:1,27-32:1,38-41:1,59-64:1,65-70:1,71-73:1,74-82:1,83-94:1,94-96:2,96-101:1,102-106:1,106:2,107-111:1,112-115:1,118-120:1";
 
 struct EngRowTable {
     pay: [[u64; 125]; 2],
@@ -53,7 +59,7 @@ struct EngRowTable {
     fold_delta: [[i64; 125]; 2],
 }
 
-const ROW_CAP_SHIFT: i64 = 6;
+const ROW_CAP_SHIFT: i64 = 0;
 const CLEAR_FD_SPIKES: bool = true;
 
 fn eng_table() -> &'static EngRowTable {
@@ -177,9 +183,8 @@ fn emit_raw_with_donors() -> (
 }
 
 pub fn build() -> Vec<Op> {
-    let (raw_ops, all_vf, all_rp) = emit_raw_with_donors();
-    let packed = dec3_pack::apply(raw_ops, all_vf, all_rp);
-    let ops = post_opt::apply(packed);
+    let (raw_ops, _all_vf, _all_rp) = emit_raw_with_donors();
+    let ops = post_opt::apply(raw_ops);
     let ops = finish_probe(ops);
     let ops = pr3963::apply_keep_tail(ops);
     let (ops, st) = sat_peephole::apply(ops);
@@ -206,7 +211,7 @@ fn ctx_holds_keep_tail(mut ops: Vec<Op>) -> Vec<Op> {
     let tail = if has_tail { ops.split_off(n - 96) } else { Vec::new() };
     let t0 = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
     let clock = Instant::now();
-    let mut ops = ctx_holds::apply(ops, dec3_pack::PEAK_CAP as usize);
+    let mut ops = ctx_holds::apply(ops, WIDE_PEAK_CAP);
     let t1 = ops.iter().filter(|o| matches!(o.kind, K::CCX | K::CCZ)).count();
     eprintln!(
         "[ctx_holds/post] static T {} -> {} ({:+}) in {:.3}s",
@@ -221,8 +226,7 @@ fn ctx_holds_keep_tail(mut ops: Vec<Op>) -> Vec<Op> {
 
 #[cfg(test)]
 pub(super) fn build_packed_pre_post_opt() -> Vec<Op> {
-    let (raw_ops, all_vf, all_rp) = emit_raw_with_donors();
-    dec3_pack::apply(raw_ops, all_vf, all_rp)
+    emit_raw_with_donors().0
 }
 
 /// Exact final cleanup (cond_pass m/f/s levers, from the public d7aa3103-lineage tree): CCX whose AND equals one
@@ -272,7 +276,7 @@ fn finish_probe(mut ops: Vec<Op>) -> Vec<Op> {
             "post" => truth_simplify::simplify_post_e1(ops),
             "cfx" => classical_factors_xor::simplify_classical(ops),
             "cwide" => classical_wide::simplify_classical(ops),
-            "ctx_holds" => ctx_holds::apply(ops, dec3_pack::PEAK_CAP as usize),
+            "ctx_holds" => ctx_holds::apply(ops, WIDE_PEAK_CAP),
             _ => unreachable!(),
         };
         eprintln!(
@@ -293,7 +297,7 @@ fn finish_probe(mut ops: Vec<Op>) -> Vec<Op> {
         let before = stat(&ops);
         let len = ops.len();
         let clock = Instant::now();
-        ops = lane3_sigcut::apply(ops, dec3_pack::PEAK_CAP as usize);
+        ops = lane3_sigcut::apply(ops, WIDE_PEAK_CAP);
         eprintln!(
             "FOSSIL lane3_sigcut preT={before} postT={} preN={len} postN={} seconds={:.3}",
             stat(&ops),

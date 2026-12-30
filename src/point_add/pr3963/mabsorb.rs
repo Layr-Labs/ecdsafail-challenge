@@ -68,7 +68,7 @@ pub fn absorb_chunks(chunks: Chunks, pool: &Pool) -> (Chunks, String) {
     if nq == 0 {
         return (chunks, "MABSORB skipped (empty)".to_string());
     }
-    // op indices are u32; fresh bits are BitId(nb + q) and must stay below NO_BIT (Carbon review 5 C3-5)
+    // op indices are u32; fresh bits are BitId(nb + q) and must stay below NO_BIT
     assert!(chunks.n < u32::MAX as u64 - 1, "mabsorb: stream too long");
     assert!(
         nb.checked_add(nq).is_some_and(|m| m < u64::MAX),

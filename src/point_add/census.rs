@@ -40,7 +40,7 @@ const MAX_K: u32 = 64;
 /// Exact failing shot IDs retained per candidate (must be > MAX_K for exact sets).
 const MAX_RECORDED_SHOTS: usize = (MAX_K as usize) + 1;
 /// Minimum marginal `T / lambda` threshold for greedy cluster set-cover.
-const MIN_TPL: f64 = 620.0;
+const MIN_TPL: f64 = 350.0;
 /// Regularization penalty per `err_cls_ok` firing to prevent small-sample overlap overfit.
 const ALPHA: f64 = 0.05;
 /// Fail-ratio discount strength (`0.0` disables fail-ratio discounting; strictly beats `1.0` on 300s at 33.55M).
@@ -101,7 +101,7 @@ fn sim64_odc(
             11 => { if let Some(v) = stack.pop() { base = v; } continue; }
             _ => {}
         }
-        let eff = if c.cb == u16::MAX { base } else { base & bs[c.cb as usize] };
+        let eff = if c.cb == u32::MAX { base } else { base & bs[c.cb as usize] };
         let (t, c1, c2) = (c.t as usize, c.c1 as usize, c.c2 as usize);
         match c.k {
             1 => qs[t] ^= eff,
@@ -130,7 +130,7 @@ fn sim64_odc(
                 let rv = sm(&mut rng);
                 phase ^= qs[t] & rv & eff;
                 qs[t] &= !eff;
-                if c.k == 6 && c.tb != u16::MAX {
+                if c.k == 6 && c.tb != u32::MAX {
                     let b = &mut bs[c.tb as usize];
                     *b = (*b & !eff) ^ (rv & eff);
                 }
@@ -256,11 +256,11 @@ fn probe_odc_cls0(p: &Prep, n_ops: usize, cands: &[(usize, u8, &[u64])]) -> Hash
 #[derive(Clone, Copy)]
 struct Cop {
     k: u8,
-    t: u16,
-    c1: u16,
-    c2: u16,
-    cb: u16,
-    tb: u16,
+    t: u32,
+    c1: u32,
+    c2: u32,
+    cb: u32,
+    tb: u32,
     g: u32,
 }
 
@@ -317,7 +317,7 @@ struct Prep {
     gate_anc_safe: Vec<bool>,
     nq: usize,
     nb: usize,
-    regs: Vec<Vec<(bool, u16)>>,
+    regs: Vec<Vec<(bool, u32)>>,
     output_q_mask: Vec<bool>,
 }
 
@@ -334,9 +334,9 @@ fn prep(ops: &[Op]) -> Prep {
                     if ri < 2 {
                         output_q_mask[q.0 as usize] = true;
                     }
-                    v.push((true, q.0 as u16));
+                    v.push((true, q.0 as u32));
                 }
-                QubitOrBit::Bit(b) => v.push((false, b.0 as u16)),
+                QubitOrBit::Bit(b) => v.push((false, b.0 as u32)),
             }
         }
         regs.push(v);
@@ -357,9 +357,9 @@ fn prep(ops: &[Op]) -> Prep {
         }
     }
 
-    let dq = nq as u16;
-    let q = |x: QubitId| if x == NO_QUBIT { dq } else { x.0 as u16 };
-    let b = |x: BitId| if x == NO_BIT { u16::MAX } else { x.0 as u16 };
+    let dq = nq as u32;
+    let q = |x: QubitId| if x == NO_QUBIT { dq } else { x.0 as u32 };
+    let b = |x: BitId| if x == NO_BIT { u32::MAX } else { x.0 as u32 };
     let mut cops = Vec::with_capacity(ops.len());
     let mut gates = Vec::new();
     let mut gate_is_ccz = Vec::new();
@@ -547,7 +547,7 @@ fn sim_fast(
             _ => {}
         }
         let (t, c1, c2) = (c.t as usize, c.c1 as usize, c.c2 as usize);
-        if stack.is_empty() && c.cb == u16::MAX {
+        if stack.is_empty() && c.cb == u32::MAX {
             match c.k {
                 1 => { let x = &mut qs[t]; for w in 0..WB { x[w] = !x[w]; } }
                 2 => { let a = qs[c1]; let x = &mut qs[t]; for w in 0..WB { x[w] ^= a[w]; } }
@@ -556,7 +556,7 @@ fn sim_fast(
                 4 => { qs.swap(c1, t); }
                 5 | 6 => {
                     let x = &mut qs[t];
-                    if c.k == 6 && c.tb != u16::MAX {
+                    if c.k == 6 && c.tb != u32::MAX {
                         let bv = &mut bs[c.tb as usize];
                         for w in 0..WB { let r = sm(&mut rng); phase[w] ^= x[w] & r; x[w] = 0; bv[w] = r; }
                     } else {
@@ -573,7 +573,7 @@ fn sim_fast(
             }
             continue;
         }
-        if c.cb != u16::MAX {
+        if c.cb != u32::MAX {
             let bv = &bs[c.cb as usize];
             for w in 0..WB { eff[w] = base[w] & bv[w]; }
         } else {
@@ -596,7 +596,7 @@ fn sim_fast(
                     let r = sm(&mut rng);
                     phase[w] ^= x[w] & r & eff[w];
                     x[w] &= !eff[w];
-                    if c.k == 6 && c.tb != u16::MAX {
+                    if c.k == 6 && c.tb != u32::MAX {
                         let bv = &mut bs[c.tb as usize][w];
                         *bv = (*bv & !eff[w]) ^ (r & eff[w]);
                     }
@@ -662,7 +662,7 @@ fn run_s1_block(
             }
             _ => {}
         }
-        if c.cb != u16::MAX {
+        if c.cb != u32::MAX {
             let bv = &bs[c.cb as usize];
             for w in 0..WB { eff[w] = base[w] & bv[w]; }
         } else {
@@ -718,7 +718,7 @@ fn run_s1_block(
                 for w in 0..WB {
                     let r = sm(&mut rng);
                     x[w] &= !eff[w];
-                    if c.k == 6 && c.tb != u16::MAX {
+                    if c.k == 6 && c.tb != u32::MAX {
                         let bv = &mut bs[c.tb as usize][w];
                         *bv = (*bv & !eff[w]) ^ (r & eff[w]);
                     }
@@ -767,7 +767,7 @@ fn run_s2_single_pass_block(
             _ => {}
         }
         let (t, c1, c2) = (c.t as usize, c.c1 as usize, c.c2 as usize);
-        if stack.is_empty() && c.cb == u16::MAX {
+        if stack.is_empty() && c.cb == u32::MAX {
             match c.k {
                 1 => { let x = &mut qs[t]; for w in 0..WB { x[w] = !x[w]; } }
                 2 => { let a = qs[c1]; let x = &mut qs[t]; for w in 0..WB { x[w] ^= a[w]; } }
@@ -853,7 +853,7 @@ fn run_s2_single_pass_block(
                 4 => { qs.swap(c1, t); }
                 5 | 6 => {
                     let x = &mut qs[t];
-                    if c.k == 6 && c.tb != u16::MAX {
+                    if c.k == 6 && c.tb != u32::MAX {
                         let bv = &mut bs[c.tb as usize];
                         for w in 0..WB { let r = sm(&mut rng); phase[w] ^= x[w] & r; x[w] = 0; bv[w] = r; }
                     } else {
@@ -870,7 +870,7 @@ fn run_s2_single_pass_block(
             }
             continue;
         }
-        if c.cb != u16::MAX {
+        if c.cb != u32::MAX {
             let bv = &bs[c.cb as usize];
             for w in 0..WB { eff[w] = base[w] & bv[w]; }
         } else {
@@ -974,7 +974,7 @@ fn run_s2_single_pass_block(
                     let r = sm(&mut rng);
                     phase[w] ^= x[w] & r & eff[w];
                     x[w] &= !eff[w];
-                    if c.k == 6 && c.tb != u16::MAX {
+                    if c.k == 6 && c.tb != u32::MAX {
                         let bv = &mut bs[c.tb as usize][w];
                         *bv = (*bv & !eff[w]) ^ (r & eff[w]);
                     }
@@ -1162,6 +1162,7 @@ pub(super) fn cut(ops: Vec<Op>) -> Vec<Op> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+        .min(32)
         .min(BLOCKS);
 
     // Stage 1: full-gate prefilter on S1_BLOCKS
@@ -1228,8 +1229,17 @@ pub(super) fn cut(ops: Vec<Op>) -> Vec<Op> {
     }
     drop(s1);
 
-    // Stage 2: fast single-pass 16.78M-shot rare-event census
+    // Stage 2: fast single-pass 33.55M-shot rare-event census
     let nc = cands.len();
+    eprintln!(
+        "[census/s1] nq={} ng={} n_cand_gates={} nc={} threads={} s1_secs={:.2}",
+        p.nq, ng, n_cand_gates, nc, threads, s1_secs
+    );
+    assert!(
+        nc <= 300_000,
+        "census/s1: nc={} unexpectedly huge (stream likely corrupted before census!)",
+        nc
+    );
     let next2 = AtomicUsize::new(0);
     let parts2: Vec<(Vec<CandStat>, Tally)> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads)

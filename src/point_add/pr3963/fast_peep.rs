@@ -57,8 +57,8 @@ pub fn clifford_cancel_chunks(mut chunks: Chunks) -> (Chunks, String) {
         return (chunks, "CLIFF_CANCEL skipped".to_string());
     }
     let nq = max_qubit_chunks(&chunks).max(1);
-    // keys pack qubit ids as u16 and op indices as u32 (Carbon review 5 C3-4/5)
-    assert!(nq < u16::MAX as usize && n < u32::MAX as usize - 1, "clifford_cancel: ids out of range");
+    // keys pack qubit ids as u32 and op indices as u32
+    assert!(nq < u32::MAX as usize && n < u32::MAX as usize - 1, "clifford_cancel: ids out of range");
     let mut del = vec![0u64; n / 64 + 1];
     let set_del = |d: &mut Vec<u64>, idx: u32| d[idx as usize >> 6] |= 1u64 << (idx & 63);
     let is_del = |d: &Vec<u64>, idx: u32| (d[idx as usize >> 6] >> (idx & 63)) & 1 == 1;
@@ -73,9 +73,9 @@ pub fn clifford_cancel_chunks(mut chunks: Chunks) -> (Chunks, String) {
     let mut last_cx_d = if dense { vec![u32::MAX; nq * nq] } else { Vec::new() };
     let mut last_cz_d = if dense { vec![u32::MAX; nq * nq] } else { Vec::new() };
     let mut last_sw_d = if dense { vec![u32::MAX; nq * nq] } else { Vec::new() };
-    let mut last_cx: HashMap<(u16, u16), u32> = HashMap::default();
-    let mut last_cz: HashMap<(u16, u16), u32> = HashMap::default();
-    let mut last_sw: HashMap<(u16, u16), u32> = HashMap::default();
+    let mut last_cx: HashMap<(u32, u32), u32> = HashMap::default();
+    let mut last_cz: HashMap<(u32, u32), u32> = HashMap::default();
+    let mut last_sw: HashMap<(u32, u32), u32> = HashMap::default();
 
     let (mut dx, mut dcx, mut dz, mut dcz, mut dsw) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut depth = 0usize;
@@ -128,7 +128,7 @@ pub fn clifford_cancel_chunks(mut chunks: Chunks) -> (Chunks, String) {
                             last_cx_d[slot] = i;
                         }
                     } else {
-                        let key = (c1 as u16, t as u16);
+                        let key = (c1 as u32, t as u32);
                         let mut hit = false;
                         if let Some(&pi) = last_cx.get(&key) {
                             if !is_del(&del, pi)
@@ -176,7 +176,7 @@ pub fn clifford_cancel_chunks(mut chunks: Chunks) -> (Chunks, String) {
                             last_cz_d[slot] = i;
                         }
                     } else {
-                        let key = (a as u16, b as u16);
+                        let key = (a as u32, b as u32);
                         let mut hit = false;
                         if let Some(&pi) = last_cz.get(&key) {
                             if !is_del(&del, pi)
@@ -213,7 +213,7 @@ pub fn clifford_cancel_chunks(mut chunks: Chunks) -> (Chunks, String) {
                             last_sw_d[slot] = i;
                         }
                     } else {
-                        let key = (a as u16, b as u16);
+                        let key = (a as u32, b as u32);
                         let mut hit = false;
                         if let Some(&pi) = last_sw.get(&key) {
                             if !is_del(&del, pi)
@@ -354,8 +354,8 @@ struct Dec {
     i: u32,
     j: u32,
     rule: u8, // 0=a, 1=b, 2=c
-    x: u16,   // b: t2; c: b (the control CX targets)
-    y: u16,   // c: c (the control of CCX_i)
+    x: u32,   // b: t2; c: b (the control CX targets)
+    y: u32,   // c: c (the control of CCX_i)
     f0: u8,   // a/b: fa (flip on smaller control a); c: fs (flip on shared control s)
     f1: u8,   // a/b: fb (flip on larger control b);  c: fb (flip on b)
 }
@@ -366,7 +366,7 @@ const SLOTS_TC: usize = 4;
 #[derive(Clone, Copy)]
 struct CtrlSlot {
     idx: u32,
-    t: u16,
+    t: u32,
     fa: u8,
     fb: u8,
 }
@@ -379,7 +379,7 @@ impl Default for CtrlSlot {
 #[derive(Clone, Copy)]
 struct TcSlot {
     idx: u32,
-    other: u16,
+    other: u32,
     fs: u8,
 }
 impl Default for TcSlot {
@@ -503,8 +503,8 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
 
     let n = chunks.n as usize;
     let nq = max_qubit_chunks(&chunks).max(1);
-    // slots pack qubit ids as u16 and op indices as u32 (Carbon review 5 C3-4/5)
-    assert!(nq < u16::MAX as usize && n < u32::MAX as usize - 1, "x_peep: ids out of range");
+    // slots pack qubit ids as u32 and op indices as u32
+    assert!(nq < u32::MAX as usize && n < u32::MAX as usize - 1, "x_peep: ids out of range");
     let mut used = vec![0u64; n / 64 + 1];
     let is_used = |u: &Vec<u64>, idx: u32| (u[idx as usize >> 6] >> (idx & 63)) & 1 == 1;
     let set_used = |u: &mut Vec<u64>, idx: u32| u[idx as usize >> 6] |= 1u64 << (idx & 63);
@@ -529,8 +529,8 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
     } else {
         Vec::new()
     };
-    let mut by_ctrl_map: HashMap<(u16, u16), [CtrlSlot; SLOTS_CTRL]> = HashMap::default();
-    let mut by_tc_map: HashMap<(u16, u16), [TcSlot; SLOTS_TC]> = HashMap::default();
+    let mut by_ctrl_map: HashMap<(u32, u32), [CtrlSlot; SLOTS_CTRL]> = HashMap::default();
+    let mut by_tc_map: HashMap<(u32, u32), [TcSlot; SLOTS_TC]> = HashMap::default();
 
     let mut decs: Vec<Dec> = Vec::new();
     let (mut na, mut nb, mut nc, mut nx_helped) = (0u64, 0u64, 0u64, 0u64);
@@ -567,7 +567,7 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
             let slots = if dense {
                 by_ctrl_dense[a * stride + b]
             } else {
-                by_ctrl_map.get(&(a as u16, b as u16)).copied().unwrap_or_default()
+                by_ctrl_map.get(&(a as u32, b as u32)).copied().unwrap_or_default()
             };
             // Prefer rule (a) (-2 T) over rule (b) (-1 T)
             let mut best_b: Option<(CtrlSlot, u8, u8)> = None;
@@ -593,7 +593,7 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
             }
             if !done {
                 if let Some((sl, fa, fb)) = best_b {
-                    decs.push(Dec { i: sl.idx, j: i, rule: 1, x: t as u16, y: 0, f0: fa, f1: fb });
+                    decs.push(Dec { i: sl.idx, j: i, rule: 1, x: t as u32, y: 0, f0: fa, f1: fb });
                     nb += 1;
                     if fa != 0 || fb != 0 {
                         nx_helped += 1;
@@ -610,7 +610,7 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
                     let slots = if dense {
                         by_tc_dense[t * stride + sh]
                     } else {
-                        by_tc_map.get(&(t as u16, sh as u16)).copied().unwrap_or_default()
+                        by_tc_map.get(&(t as u32, sh as u32)).copied().unwrap_or_default()
                     };
                     for sl in slots {
                         if sl.idx == u32::MAX || is_used(&used, sl.idx) || !ok_ab(sl.idx) {
@@ -628,8 +628,8 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
                             i: sl.idx,
                             j: i,
                             rule: 2,
-                            x: other as u16,
-                            y: cc as u16,
+                            x: other as u32,
+                            y: cc as u32,
                             f0: fs,
                             f1: fb,
                         });
@@ -646,7 +646,7 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
             }
 
             if !done {
-                let cslot = CtrlSlot { idx: i, t: t as u16, fa: flip[a], fb: flip[b] };
+                let cslot = CtrlSlot { idx: i, t: t as u32, fa: flip[a], fb: flip[b] };
                 if dense {
                     let s = &mut by_ctrl_dense[a * stride + b];
                     for m in (1..SLOTS_CTRL).rev() {
@@ -658,20 +658,20 @@ pub fn x_peep_chunks(mut chunks: Chunks, pool: &Pool, reverse: bool) -> (Chunks,
                         for m in (1..SLOTS_TC).rev() {
                             ts[m] = ts[m - 1];
                         }
-                        ts[0] = TcSlot { idx: i, other: other as u16, fs: flip[sh] };
+                        ts[0] = TcSlot { idx: i, other: other as u32, fs: flip[sh] };
                     }
                 } else {
-                    let s = by_ctrl_map.entry((a as u16, b as u16)).or_default();
+                    let s = by_ctrl_map.entry((a as u32, b as u32)).or_default();
                     for m in (1..SLOTS_CTRL).rev() {
                         s[m] = s[m - 1];
                     }
                     s[0] = cslot;
                     for (sh, other) in [(a, b), (b, a)] {
-                        let ts = by_tc_map.entry((t as u16, sh as u16)).or_default();
+                        let ts = by_tc_map.entry((t as u32, sh as u32)).or_default();
                         for m in (1..SLOTS_TC).rev() {
                             ts[m] = ts[m - 1];
                         }
-                        ts[0] = TcSlot { idx: i, other: other as u16, fs: flip[sh] };
+                        ts[0] = TcSlot { idx: i, other: other as u32, fs: flip[sh] };
                     }
                 }
             }
@@ -861,7 +861,7 @@ pub fn onion_peel_chunks(chunks: Chunks, pool: &Pool) -> (Chunks, String) {
         return (chunks, "ONION_PEEL skipped".to_string());
     }
     let nq = max_qubit_chunks(&chunks).max(1);
-    // keys pack three qubit ids into 20-bit fields and op indices as u32 (Carbon review 5 C3-3/5)
+    // keys pack three qubit ids into 20-bit fields and op indices as u32
     assert!(nq <= 1 << 20 && n < u32::MAX as usize - 1, "onion_peel: ids out of range");
 
     let mut dead = vec![0u64; n / 64 + 1];

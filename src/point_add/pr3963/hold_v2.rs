@@ -29,9 +29,9 @@ use std::collections::{BTreeSet, BinaryHeap};
 use std::time::Instant;
 
 const NONE: u32 = u32::MAX;
-const NO_WIRE: u16 = u16::MAX;
+const NO_WIRE: u32 = u32::MAX;
 /// Sentinel `src_wire` for Vorchöchli dirty-target hold sources (CCX redirected into idle wire `h`, then `CX(h -> t)`).
-const MAT_WIRE: u16 = u16::MAX;
+const MAT_WIRE: u32 = u32::MAX;
 const ONE: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834;
 const TZ_BLOCK: usize = 1 << 16;
 
@@ -140,8 +140,8 @@ impl Default for HoldV2Cfg {
 enum LoanKind {
     Zero,
     Const1,
-    Dup { donor: u16, neg: bool },
-    Xor2 { d1: u16, d2: u16, neg: bool },
+    Dup { donor: u32, neg: bool },
+    Xor2 { d1: u32, d2: u32, neg: bool },
     XorK { off: u32, len: u8, neg: bool },
 }
 
@@ -234,14 +234,14 @@ impl LinVec {
 }
 
 struct NullWatch {
-    q: u16,
+    q: u32,
     s: u32,
     kind: LoanKind,
     active: bool,
 }
 
 #[inline]
-fn xor_sorted_u16(a: &[u16], b: &[u16], out: &mut Vec<u16>) {
+fn xor_sorted_u32(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
     out.clear();
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
@@ -275,7 +275,7 @@ fn find_nullspace_deps(
     last_write: &[u32],
     has_watch: &[bool],
     atom_freq: &mut HashMap<u32, u32>,
-    out_deps: &mut Vec<(u16, Vec<u16>, bool)>,
+    out_deps: &mut Vec<(u32, Vec<u32>, bool)>,
 ) {
     out_deps.clear();
     atom_freq.clear();
@@ -297,7 +297,7 @@ fn find_nullspace_deps(
     // Collect surviving wires in deterministic priority order:
     // non-loanee wires first, then OLDEST last_write (longest-lived stable donors!),
     // then shorter LinVec (sparser donor combinations), then wire index.
-    let mut order: Vec<(u8, u32, u8, u16)> = Vec::new();
+    let mut order: Vec<(u8, u32, u8, u32)> = Vec::new();
     for w in 0..nq {
         let vw = val[w];
         if vw == 0 || vw == ONE || lv[w].len == 0 || has_watch[w] {
@@ -314,7 +314,7 @@ fn find_nullspace_deps(
             continue;
         }
         let grp = if open_live[w] != NONE { 1u8 } else { 0u8 };
-        order.push((grp, last_write[w], lv[w].len, w as u16));
+        order.push((grp, last_write[w], lv[w].len, w as u32));
     }
     if order.len() < 2 {
         return;
@@ -325,14 +325,14 @@ fn find_nullspace_deps(
     struct BasisRow {
         vec: Vec<u32>,
         c0: bool,
-        donors: Vec<u16>,
+        donors: Vec<u32>,
     }
     let mut basis: Vec<BasisRow> = Vec::with_capacity(order.len());
     let mut pivot_idx: HashMap<u32, usize> = HashMap::default();
     let mut cur_vec: Vec<u32> = Vec::with_capacity(32);
     let mut next_vec: Vec<u32> = Vec::with_capacity(32);
-    let mut cur_donors: Vec<u16> = Vec::with_capacity(16);
-    let mut next_donors: Vec<u16> = Vec::with_capacity(16);
+    let mut cur_donors: Vec<u32> = Vec::with_capacity(16);
+    let mut next_donors: Vec<u32> = Vec::with_capacity(16);
 
     for &(grp, _, _, wu) in &order {
         let w = wu as usize;
@@ -371,7 +371,7 @@ fn find_nullspace_deps(
             }
             std::mem::swap(&mut cur_vec, &mut next_vec);
             c0 ^= br.c0;
-            xor_sorted_u16(&cur_donors, &br.donors, &mut next_donors);
+            xor_sorted_u32(&cur_donors, &br.donors, &mut next_donors);
             std::mem::swap(&mut cur_donors, &mut next_donors);
         }
 
@@ -405,7 +405,7 @@ fn find_nullspace_deps(
 struct Interval {
     s: u32,
     e: u32,
-    q: u16,
+    q: u32,
     kind: LoanKind,
 }
 
@@ -426,7 +426,7 @@ struct Cand {
     r: u32,
     oe: u32,
     src: u32,
-    wire: u16,
+    wire: u32,
     tzero: bool,
     pol: u8,
 }
@@ -464,9 +464,9 @@ impl Filt {
 /// Intrusive doubly-linked list over qubits `0..nq` grouped by canonical value `u128`.
 /// Zero heap allocations per op!
 struct LiveBuckets {
-    head: HashMap<u128, u16>,
-    prev: Vec<u16>,
-    next: Vec<u16>,
+    head: HashMap<u128, u32>,
+    prev: Vec<u32>,
+    next: Vec<u32>,
     key: Vec<u128>,
     present: Vec<bool>,
 }
@@ -511,11 +511,11 @@ impl LiveBuckets {
         if k == 0 || k == ONE {
             return;
         }
-        let old_head = self.head.insert(k, q as u16).unwrap_or(NO_WIRE);
+        let old_head = self.head.insert(k, q as u32).unwrap_or(NO_WIRE);
         self.prev[q] = NO_WIRE;
         self.next[q] = old_head;
         if old_head != NO_WIRE {
-            self.prev[old_head as usize] = q as u16;
+            self.prev[old_head as usize] = q as u32;
         }
         self.key[q] = k;
         self.present[q] = true;
@@ -598,19 +598,19 @@ impl LiveBuckets {
 
 struct Entry {
     /// Live holders: (wire, holder_neg) where val[wire] == ck ^ (holder_neg * ONE)
-    holders: Vec<(u16, bool)>,
+    holders: Vec<(u32, bool)>,
     src: u32,
     src_pos: u32,
-    src_wire: u16,
+    src_wire: u32,
     src_neg: bool,
     last: u32,
 }
 
 struct Analysis {
     intervals: Vec<Interval>,
-    donor_pool: Vec<u16>,
+    donor_pool: Vec<u32>,
     cands: Vec<Cand>,
-    free: Vec<(u32, u16, u8)>, // (r, h, pol)
+    free: Vec<(u32, u32, u8)>, // (r, h, pol)
     n: u64,
     nq: usize,
     nb: u64,
@@ -742,7 +742,7 @@ fn subtract_closed_set(
 
 fn filter_dup_loans(
     raw_dups: Vec<Interval>,
-    donor_pool: &[u16],
+    donor_pool: &[u32],
     frames: &[(u32, u32)],
     nq: usize,
     min_len: u32,
@@ -910,7 +910,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
     let mut bits = vec![0u128; nb as usize + 1];
     struct FrameSnap {
         c_hash: u128,
-        saved_q: Vec<(u16, u128, LinVec)>,
+        saved_q: Vec<(u32, u128, LinVec)>,
         saved_b: Vec<(u32, u128)>,
     }
     let mut frames: Vec<FrameSnap> = Vec::new();
@@ -921,8 +921,8 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
     {
         let mut r = scan();
         while let Some(op) = r.next() {
-            // wherever it is declared (a register may be declared after the first gate; holdx fix 85f9858, Gemini 4
-            // Carbon review 5 C1-1: stopping at the first gate left later-declared classical input bits at a known 0)
+            // wherever it is declared (a register may be declared after the first gate; stopping at
+            // the first gate would leave later-declared classical input bits at a known 0)
             if op.kind == OperationType::AppendToRegister && op.c_target.0 != u64::MAX && bits[op.c_target.0 as usize] == 0 {
                 bits[op.c_target.0 as usize] = fresh();
             }
@@ -965,22 +965,22 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
     let mut filt = Filt::new(28);
     let mut intervals: Vec<Interval> = Vec::new();
     let mut raw_dups: Vec<Interval> = Vec::new();
-    let mut donor_pool: Vec<u16> = Vec::new();
+    let mut donor_pool: Vec<u32> = Vec::new();
     let mut watches: Vec<NullWatch> = Vec::new();
     let mut watch_by_loanee: Vec<Vec<u32>> = vec![Vec::new(); nq];
     let mut watch_by_donor: Vec<Vec<u32>> = vec![Vec::new(); nq];
     let mut has_watch: Vec<bool> = vec![false; nq];
     let mut atom_freq: HashMap<u32, u32> = HashMap::default();
-    let mut null_deps_buf: Vec<(u16, Vec<u16>, bool)> = Vec::new();
+    let mut null_deps_buf: Vec<(u32, Vec<u32>, bool)> = Vec::new();
     let mut n_null_raw = 0u64;
     let mut n_const1_loans = 0u64;
     let mut n_sub_dup = 0u64;
     let mut n_sub_xor2 = 0u64;
-    let mut xor_hint: Vec<(u16, u16)> = vec![(NO_WIRE, NO_WIRE); nq];
-    let mut xor_deps: Vec<[u16; 4]> = vec![[NO_WIRE; 4]; nq];
+    let mut xor_hint: Vec<(u32, u32)> = vec![(NO_WIRE, NO_WIRE); nq];
+    let mut xor_deps: Vec<[u32; 4]> = vec![[NO_WIRE; 4]; nq];
 
     let mut cands: Vec<Cand> = Vec::new();
-    let mut free: Vec<(u32, u16, u8)> = Vec::new();
+    let mut free: Vec<(u32, u32, u8)> = Vec::new();
     let mut n_pol_cands = 0u64;
     let mut n_pol_free = 0u64;
 
@@ -1166,7 +1166,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                                 if let Some(slot) = e.holders.iter_mut().find(|h| h.0 as usize == w) {
                                     slot.1 = nneg;
                                 } else {
-                                    e.holders.push((w as u16, nneg));
+                                    e.holders.push((w as u32, nneg));
                                 }
                                 acq[w] = i;
                                 e.last = i;
@@ -1402,7 +1402,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
             }
             if open_zero[w] != NONE {
                 if ins > open_zero[w] {
-                    intervals.push(Interval { s: open_zero[w], e: ins, q: w as u16, kind: LoanKind::Zero });
+                    intervals.push(Interval { s: open_zero[w], e: ins, q: w as u32, kind: LoanKind::Zero });
                 }
                 open_zero[w] = NONE;
             }
@@ -1412,7 +1412,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                     let vw = val[w];
                     if vw == ONE {
                         if cfg.enable_const1_loans {
-                            intervals.push(Interval { s, e: ins, q: w as u16, kind: LoanKind::Const1 });
+                            intervals.push(Interval { s, e: ins, q: w as u32, kind: LoanKind::Const1 });
                             n_const1_loans += 1;
                         }
                     } else if vw != 0 {
@@ -1424,8 +1424,8 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                                 raw_dups.push(Interval {
                                     s,
                                     e: ins,
-                                    q: w as u16,
-                                    kind: LoanKind::Dup { donor: d as u16, neg },
+                                    q: w as u32,
+                                    kind: LoanKind::Dup { donor: d as u32, neg },
                                 });
                                 got_dup = true;
                             }
@@ -1446,7 +1446,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                                     raw_dups.push(Interval {
                                         s,
                                         e: ins,
-                                        q: w as u16,
+                                        q: w as u32,
                                         kind: LoanKind::Xor2 { d1, d2, neg: vw != x },
                                     });
                                     got_dup = true;
@@ -1460,8 +1460,8 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                                 raw_dups.push(Interval {
                                     s,
                                     e: ins,
-                                    q: w as u16,
-                                    kind: LoanKind::Xor2 { d1: d1 as u16, d2: d2 as u16, neg },
+                                    q: w as u32,
+                                    kind: LoanKind::Xor2 { d1: d1 as u32, d2: d2 as u32, neg },
                                 });
                             }
                         }
@@ -1529,7 +1529,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                         let fid = frame_ids[d];
                         if q_stamp[d][w] != fid {
                             q_stamp[d][w] = fid;
-                            frames[d].saved_q.push((w as u16, val[w], lv[w]));
+                            frames[d].saved_q.push((w as u32, val[w], lv[w]));
                         }
                     }
                 }
@@ -1684,7 +1684,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
             }
             if nck != 0 && nck != ONE && filt.may(nck) {
                 if let Some(e) = ent.get_mut(&nck) {
-                    e.holders.push((w as u16, nneg));
+                    e.holders.push((w as u32, nneg));
                     acq[w] = i;
                     e.last = i;
                 }
@@ -1709,7 +1709,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                             e.src = rel;
                             rel += 1;
                             e.src_pos = ins;
-                            e.src_wire = w as u16;
+                            e.src_wire = w as u32;
                             e.src_neg = oneg;
                             e.last = i;
                             inplace.push(false);
@@ -1737,9 +1737,9 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                             raw_dups.push(Interval {
                                 s,
                                 e: ins,
-                                q: w as u16,
+                                q: w as u32,
                                 kind: LoanKind::Dup {
-                                    donor: d as u16,
+                                    donor: d as u32,
                                     neg: ov != val[w],
                                 },
                             });
@@ -1775,7 +1775,7 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                             raw_dups.push(Interval {
                                 s,
                                 e: ins,
-                                q: w as u16,
+                                q: w as u32,
                                 kind: LoanKind::Xor2 { d1, d2, neg: vw != x },
                             });
                             n_sub_xor2 += 1;
@@ -1793,14 +1793,14 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
             if vt != 0 && vt != ONE && vc != 0 && vc != ONE {
                 let (ct, _) = canon(vt);
                 if let Some(d1) = buckets.find_donor_excl2(ct, t, c, u32::MAX, &last_write) {
-                    xor_hint[t] = (d1 as u16, c as u16);
+                    xor_hint[t] = (d1 as u32, c as u32);
                     for dep in [d1, c] {
                         let sl = &mut xor_deps[dep];
-                        if !sl.contains(&(t as u16)) {
+                        if !sl.contains(&(t as u32)) {
                             sl[3] = sl[2];
                             sl[2] = sl[1];
                             sl[1] = sl[0];
-                            sl[0] = t as u16;
+                            sl[0] = t as u32;
                         }
                     }
                 } else {
@@ -1881,13 +1881,13 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
     }
     for w in 0..nq {
         if open_zero[w] != NONE && end_u32 > open_zero[w] {
-            intervals.push(Interval { s: open_zero[w], e: end_u32, q: w as u16, kind: LoanKind::Zero });
+            intervals.push(Interval { s: open_zero[w], e: end_u32, q: w as u32, kind: LoanKind::Zero });
         }
         if open_live[w] != NONE && end_u32 > open_live[w] && end_u32 - open_live[w] >= cfg.min_loan_len {
             let vw = val[w];
             if vw == ONE {
                 if cfg.enable_const1_loans {
-                    intervals.push(Interval { s: open_live[w], e: end_u32, q: w as u16, kind: LoanKind::Const1 });
+                    intervals.push(Interval { s: open_live[w], e: end_u32, q: w as u32, kind: LoanKind::Const1 });
                     n_const1_loans += 1;
                 }
             } else if vw != 0 {
@@ -1899,8 +1899,8 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                         raw_dups.push(Interval {
                             s: open_live[w],
                             e: end_u32,
-                            q: w as u16,
-                            kind: LoanKind::Dup { donor: d as u16, neg },
+                            q: w as u32,
+                            kind: LoanKind::Dup { donor: d as u32, neg },
                         });
                         got_dup = true;
                     }
@@ -1912,8 +1912,8 @@ fn analyze_inner<I: Iterator<Item = Op>, F: Fn() -> I>(
                         raw_dups.push(Interval {
                             s: open_live[w],
                             e: end_u32,
-                            q: w as u16,
-                            kind: LoanKind::Xor2 { d1: d1 as u16, d2: d2 as u16, neg },
+                            q: w as u32,
+                            kind: LoanKind::Xor2 { d1: d1 as u32, d2: d2 as u32, neg },
                         });
                     }
                 }
@@ -2016,10 +2016,10 @@ impl Seg {
 
 struct Plan {
     intervals: Vec<Interval>,
-    donor_pool: Vec<u16>,
-    free: Vec<(u32, u16, u8)>,
-    copies: Vec<(u32, u32, u16)>,
-    inpl: Vec<(u32, u32, u16)>,
+    donor_pool: Vec<u32>,
+    free: Vec<(u32, u32, u8)>,
+    copies: Vec<(u32, u32, u32)>,
+    inpl: Vec<(u32, u32, u32)>,
     deliv: Vec<(u32, u32, bool, bool, u8)>, // (r, src, fin, tzero, pol)
     nq: usize,
     nb: u64,
@@ -2093,7 +2093,7 @@ fn run_select_order(
 fn select(mut a: Analysis) -> Plan {
     let t0 = Instant::now();
     let n = a.n as usize;
-    let mut c: Vec<i16> = vec![0; n + 1];
+    let mut c: Vec<i32> = vec![0; n + 1];
     for iv in &a.intervals {
         c[iv.s as usize] += 1;
         c[iv.e as usize] -= 1;
@@ -2101,8 +2101,8 @@ fn select(mut a: Analysis) -> Plan {
     let mut run = 0i32;
     for x in c.iter_mut() {
         run += *x as i32;
-        assert!(run >= 0 && run < 32000);
-        *x = run as i16;
+        assert!(run >= 0 && run < 1_000_000);
+        *x = run;
     }
 
     let mut xs: Vec<u32> = Vec::with_capacity(3 * a.cands.len() + 2);
@@ -2153,8 +2153,8 @@ fn select(mut a: Analysis) -> Plan {
         run_select_order(&a.cands, &a.inplace, &pred, &cmin, &xs, &feas_indices);
     acc.sort_unstable_by_key(|&(j, _)| a.cands[j].r);
 
-    let mut copies: Vec<(u32, u32, u16)> = vec![];
-    let mut inpl: Vec<(u32, u32, u16)> = vec![];
+    let mut copies: Vec<(u32, u32, u32)> = vec![];
+    let mut inpl: Vec<(u32, u32, u32)> = vec![];
     let mut deliv: Vec<(u32, u32, bool, bool, u8)> = vec![];
     {
         let mut first: HashMap<u32, bool> = HashMap::default();
@@ -2218,7 +2218,7 @@ fn emit_loan_toggle<O: FnMut(Op)>(
     em: &mut Em<'_, O>,
     q: usize,
     kind: LoanKind,
-    donor_pool: &[u16],
+    donor_pool: &[u32],
 ) {
     match kind {
         LoanKind::Zero => {}
@@ -2309,10 +2309,10 @@ fn rewrite<C: Iterator<Item = Op>, O: FnMut(Op)>(pl: Plan, input: C, out: &mut O
     let mut ikind: Vec<LoanKind> = vec![LoanKind::Zero; nq];
     let mut loan_active: Vec<bool> = vec![false; nq];
 
-    let mut hold_wire: HashMap<u32, u16> = HashMap::default();
-    let mut pool_zero: BTreeSet<(u32, u16)> = BTreeSet::new();
-    let mut pool_loan: BTreeSet<(u32, u16)> = BTreeSet::new();
-    let mut heap: BinaryHeap<Reverse<(u32, u16)>> = BinaryHeap::new();
+    let mut hold_wire: HashMap<u32, u32> = HashMap::default();
+    let mut pool_zero: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut pool_loan: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
 
     let (mut ii, mut ci, mut di, mut fi, mut ipi) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut em = Em { out, cnt: Counts::default() };
@@ -2372,9 +2372,9 @@ fn rewrite<C: Iterator<Item = Op>, O: FnMut(Op)>(pl: Plan, input: C, out: &mut O
                 if held[q] != NONE {
                     need.push((q, held[q]));
                 } else if loan_active[q] || ikind[q] == LoanKind::Zero {
-                    pool_zero.remove(&(e, q as u16));
+                    pool_zero.remove(&(e, q as u32));
                 } else {
-                    pool_loan.remove(&(e, q as u16));
+                    pool_loan.remove(&(e, q as u32));
                 }
                 if loan_active[q] {
                     ending_restore.push(q);
@@ -2508,7 +2508,7 @@ fn rewrite<C: Iterator<Item = Op>, O: FnMut(Op)>(pl: Plan, input: C, out: &mut O
                 held[h] = NONE;
                 hold_wire.remove(&src);
                 assert!(iend[h] > i);
-                pool_zero.insert((iend[h], h as u16));
+                pool_zero.insert((iend[h], h as u32));
             } else {
                 em.emit(mk_op(OperationType::CX, t, h, usize::MAX));
                 emit_pol_fixups(&mut em, t, ca, cb, pol);
@@ -2520,7 +2520,7 @@ fn rewrite<C: Iterator<Item = Op>, O: FnMut(Op)>(pl: Plan, input: C, out: &mut O
             em.emit(mk_op(OperationType::CX, op.q_target.0 as usize, h, usize::MAX));
         } else if fi < free.len() && free[fi].0 == i && loan_active[free[fi].1 as usize] {
             // Pfandschwund: the witness wire is out on loan (dup / xor2 loans span witness reads, which analysis does
-            // not count as uses; Gemini 4 Carbon review 5 C2), so it holds the loan's contents. Keep the original
+            // not count as uses), so it holds the loan's contents. Keep the original
             // Toffoli: its wires are touched here, so none of them is on loan.
             assert_eq!(op.kind, OperationType::CCX);
             em.emit(op);
@@ -2704,7 +2704,7 @@ mod tests {
         eprintln!("hold_v2_exact_randomized_6q: 100/100 exact, total_saved_T={total_saved}");
         assert!(total_saved > 0);
 
-        // Carbon A2 + Vorchöchli + polarity-flip + PushCondition/nested-frame fuzzer (100 trials)
+        // Alias-chain + polarity-flip + PushCondition/nested-frame fuzzer (100 trials)
         let mut cond_saved = 0i64;
         for trial in 0..100 {
             let mut ops = Vec::new();

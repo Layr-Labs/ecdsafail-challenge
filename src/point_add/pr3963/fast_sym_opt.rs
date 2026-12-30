@@ -22,7 +22,7 @@ use std::hash::Hash;
 use std::time::Instant;
 
 const ONE: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834;
-const NO_WIRE: u16 = u16::MAX;
+const NO_WIRE: u32 = u32::MAX;
 
 #[inline]
 fn mix(mut z: u128) -> u128 {
@@ -80,9 +80,9 @@ fn and_hash(x: u128, y: u128) -> u128 {
 
 /// Zero-heap-per-op intrusive doubly-linked-list bucket map for `nq` live wires.
 struct LiveMap<K: Copy + Eq + Hash> {
-    head: HashMap<K, u16>,
-    prev: Vec<u16>,
-    next: Vec<u16>,
+    head: HashMap<K, u32>,
+    prev: Vec<u32>,
+    next: Vec<u32>,
     key: Vec<K>,
     present: Vec<bool>,
 }
@@ -124,11 +124,11 @@ impl<K: Copy + Eq + Hash> LiveMap<K> {
     #[inline]
     fn insert(&mut self, q: usize, k: K) {
         debug_assert!(!self.present[q]);
-        let old = self.head.insert(k, q as u16).unwrap_or(NO_WIRE);
+        let old = self.head.insert(k, q as u32).unwrap_or(NO_WIRE);
         self.prev[q] = NO_WIRE;
         self.next[q] = old;
         if old != NO_WIRE {
-            self.prev[old as usize] = q as u16;
+            self.prev[old as usize] = q as u32;
         }
         self.key[q] = k;
         self.present[q] = true;
@@ -375,8 +375,8 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool, cfg: SymOptCfg) -> (Chunks, Strin
     let (nq_u64, nb_u64, _, regs) = analyze_ops(chunks.v.iter().flat_map(|c| c.iter()));
     let nq = nq_u64 as usize;
     let nb = nb_u64 as usize;
-    // wire ids are stored as u16 with NO_WIRE = u16::MAX (Carbon review 5 C3-2)
-    assert!(nq < NO_WIRE as usize, "fast_sym_opt: qubit ids must fit below u16::MAX");
+    // wire ids are stored as u32 with NO_WIRE = u32::MAX
+    assert!(nq < NO_WIRE as usize, "fast_sym_opt: qubit ids must fit below u32::MAX");
     let mbit = BitId(nb_u64);
 
     let mut qin = vec![false; nq];
@@ -438,7 +438,7 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool, cfg: SymOptCfg) -> (Chunks, Strin
         c_hash: u128,
         c_truth: T,
         is_dead: bool,
-        saved_q: Vec<(u16, u128, T)>,
+        saved_q: Vec<(u32, u128, T)>,
         saved_b: Vec<(u32, u128, T)>,
     }
     let mut frames: Vec<FrameSnap> = Vec::new();
@@ -785,8 +785,8 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool, cfg: SymOptCfg) -> (Chunks, Strin
                             // Check u in {a, b, last_cx_src[t][0..4]} for after == u ^ w (or !),
                             // plus 3-wire after == a ^ b ^ w (or !).
                             let mut cands_u = [NO_WIRE; 6];
-                            cands_u[0] = a as u16;
-                            cands_u[1] = b as u16;
+                            cands_u[0] = a as u32;
+                            cands_u[1] = b as u32;
                             cands_u[2] = last_cx_src[t][0];
                             cands_u[3] = last_cx_src[t][1];
                             cands_u[4] = last_cx_src[t][2];
@@ -990,7 +990,7 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool, cfg: SymOptCfg) -> (Chunks, Strin
                     let fid = frame_ids[d];
                     if q_stamp[d][qq] != fid {
                         q_stamp[d][qq] = fid;
-                        frames[d].saved_q.push((qq as u16, val[qq], tq[qq]));
+                        frames[d].saved_q.push((qq as u32, val[qq], tq[qq]));
                     }
                 }
             }};
@@ -1055,11 +1055,11 @@ pub fn run_chunks(chunks: Chunks, pool: &Pool, cfg: SymOptCfg) -> (Chunks, Strin
                 let t = op.q_target.0 as usize;
                 if uncond {
                     let s = &mut last_cx_src[t];
-                    if s[0] != c as u16 {
+                    if s[0] != c as u32 {
                         s[3] = s[2];
                         s[2] = s[1];
                         s[1] = s[0];
-                        s[0] = c as u16;
+                        s[0] = c as u32;
                     }
                 }
                 let nh = val[t] ^ and_hash(kh, val[c]);

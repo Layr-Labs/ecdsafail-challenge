@@ -419,7 +419,7 @@ pub(super) fn pass_swap_elide(ops: Vec<Op>) -> Vec<Op> {
  * ========================================================================= */
 
 struct Epoch {
-    q: u16,
+    q: u32,
     end_op: u32,
     first_op: u32,
     anchor: u32,
@@ -471,7 +471,7 @@ pub(super) fn pass_mabsorb_multi(ops: Vec<Op>) -> (Vec<Op>, usize) {
                 let t = o.q_target.0 as usize;
                 if depth[i] == 0 && o.c_condition == NO_BIT {
                     let eid = epochs.len() as u32;
-                    epochs.push(Epoch { q: t as u16, end_op: iu, first_op: iu, anchor: iu, ccx_cnt: 0, valid: true, dep_head: u32::MAX });
+                    epochs.push(Epoch { q: t as u32, end_op: iu, first_op: iu, anchor: iu, ccx_cnt: 0, valid: true, dep_head: u32::MAX });
                     cur_ep[t] = eid;
                     op_target_ep[i] = eid;
                 } else {
@@ -648,8 +648,10 @@ pub(super) fn pass_mabsorb_multi(ops: Vec<Op>) -> (Vec<Op>, usize) {
 pub(super) fn pass_o1_cancel_fast(mut ops: Vec<Op>) -> Vec<Op> {
     let (nq, nb) = find_dims(&ops);
     if nq == 0 || ops.len() < 2 { return ops; }
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    struct O1Key { ktag: u8, a: u32, b: u32, c: u32, cc: u32 }
     const TMASK: usize = (1 << 17) - 1;
-    let mut tab = vec![(0u64, 0u32, 0u32, 0u32, 0u32, 0u32, 0usize); TMASK + 1];
+    let mut tab = vec![(O1Key::default(), 0u32, 0u32, 0u32, 0u32, 0u32, 0usize); TMASK + 1];
     let (mut wv, mut cv, mut tv, mut bv) = (vec![0u32; nq], vec![0u32; nq], vec![0u32; nq], vec![0u32; nb + 1]);
 
     for _ in 0..2 {
@@ -696,10 +698,16 @@ pub(super) fn pass_o1_cancel_fast(mut ops: Vec<Op>) -> Vec<Op> {
                         }
                         _ => unreachable!(),
                     };
-                    let cc = if o.c_condition == NO_BIT { 0xFFFFu64 } else { o.c_condition.0 };
+                    let cc = if o.c_condition == NO_BIT { u32::MAX } else { o.c_condition.0 as u32 };
                     let bcv = if o.c_condition == NO_BIT { 0 } else { bv[o.c_condition.0 as usize] };
-                    let key = ktag | (a << 3) | (b << 15) | (c << 27) | (cc << 39);
-                    let h = hash_u64(key ^ ((stk as u64) << 40)) as usize;
+                    let key = O1Key { ktag: ktag as u8, a: a as u32, b: b as u32, c: c as u32, cc };
+                    let mix = (ktag)
+                        ^ (a.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        ^ (b.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        ^ (c.wrapping_mul(0x94D0_49BB_1331_11EB))
+                        ^ ((cc as u64) << 17)
+                        ^ ((stk as u64) << 40);
+                    let h = hash_u64(mix) as usize;
                     let mut hit = false;
                     let mut put = h & TMASK;
                     for pr in 0..8 {
